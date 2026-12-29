@@ -42,7 +42,7 @@ class _PlayerPageState extends State<PlayerPage>
   bool _startedPlayerMode = false;
   bool _enteredPlayer = false;
   late final String? _entryTrack = _app.current?.key;
-  String? _lyricTrackKey, _sampledSource;
+  String? _lyricTrackKey, _sampledSource, _menuTrackKey;
   int? _lyricVersion;
   int _lyricRequest = 0;
   List<_Lyric> _lyrics = const [];
@@ -58,6 +58,32 @@ class _PlayerPageState extends State<PlayerPage>
       _app.page == PageId.player &&
       (_coveringRoute?.isDismissed ?? true) &&
       (_routeAnimation?.status.isCompleted ?? true);
+
+  Future<void> _discActions(Track track) async {
+    final host = _queueTransition(context);
+    if (_menuTrackKey != null ||
+        _app.current?.key != track.key ||
+        _app.page != PageId.player ||
+        host?._moving.value != null ||
+        host?.previewing.value != null ||
+        ModalRoute.isCurrentOf(context) == false) {
+      return;
+    }
+    final disc = host?.target.currentContext?.widget;
+    final origin = DiscMenuOrigin.player(
+      () => mounted && _app.current?.key == track.key
+          ? host?.target.currentContext
+          : null,
+      DiscRotation.of(context),
+      disc is _PlayingDisc ? disc.visible : _visibleDisc,
+    );
+    setState(() => _menuTrackKey = track.key);
+    try {
+      await showPlayingTrackActions(context, _app, track, phoneDisc: origin);
+    } finally {
+      if (mounted) setState(() => _menuTrackKey = null);
+    }
+  }
 
   void _refreshSurface(AnimationStatus _) {
     if (_routeAnimation?.isCompleted == true) _enteredPlayer = true;

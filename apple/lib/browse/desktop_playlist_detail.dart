@@ -145,9 +145,9 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
     }
   }
 
-  Future<void> _choose(int to) async {
+  Future<bool> _choose(int to) async {
     if (_request != null || widget.tracks.isEmpty || !_interactive) {
-      return;
+      return false;
     }
     final dest = to.clamp(0, _last);
     _target = dest;
@@ -158,23 +158,29 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
       try {
         await DiscFan.centerOn(_position, dest).orCancel;
       } on TickerCanceled {
-        return;
+        return false;
       }
     }
+    return true;
   }
 
   Future<void> _options(int index) async {
     if (_request != null || !_interactive) return;
-    final track = widget.tracks.elementAtOrNull(index);
+    final tracks = widget.tracks;
+    final track = tracks.elementAtOrNull(index);
     if (track == null) return;
-    await _choose(index);
+    final centered = await _choose(index);
     if (!mounted ||
         _request != null ||
         widget.app.page != PageId.library ||
         _target != index ||
         (_position.value - index).abs() > .001 ||
         widget.motion.status == AnimationStatus.reverse ||
-        widget.tracks.elementAtOrNull(index)?.key != track.key) {
+        widget.tracks.elementAtOrNull(index)?.key != track.key ||
+        (phoneLayout(context) &&
+            (!centered ||
+                _position.isAnimating ||
+                !identical(widget.tracks, tracks)))) {
       return;
     }
     _rushing.stop();

@@ -17,6 +17,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final reduce = MediaQuery.disableAnimationsOf(context);
     final active =
+        _menuTrackKey == null &&
         _hdrRouteReady &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.isCurrentOf(context) ?? true);
@@ -142,17 +143,23 @@ extension _PhonePlayerLayout on _PlayerPageState {
                           return Positioned.fromRect(
                             rect: discFrame(visible),
                             child: Opacity(
-                              opacity: transition?.previewing.value == art.key
+                              opacity:
+                                  transition?.previewing.value == art.key ||
+                                      _menuTrackKey == art.key
                                   ? 0
                                   : 1,
                               child: Semantics(
                                 label: _immersive ? '退出歌词聚焦' : '聚焦歌词',
                                 button: true,
                                 onTap: () => _setLyrics(!_immersive),
+                                onLongPress: () => _discActions(art),
                                 child: GestureDetector(
+                                  key: ValueKey(art.key),
                                   excludeFromSemantics: true,
                                   onTap: () => _setLyrics(!_immersive),
                                   onDoubleTap: () => app.go(PageId.chat),
+                                  onLongPress: () => _discActions(art),
+                                  onSecondaryTap: () => _discActions(art),
                                   child: _PlayingDisc(
                                     key: transition?.target,
                                     track: art,
@@ -201,6 +208,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
       child: _PhoneTransport(
         app: app,
         focused: _immersive,
+        onMore: _discActions,
         hasTranslation: _lyrics.any(_hasPhoneTranslation),
         onLyrics: () => _setLyrics(!_immersive),
       ),
@@ -280,16 +288,63 @@ class _TransportEntrance extends StatelessWidget {
   }
 }
 
+// Both the dock and the queue transport show a small, rotating print.
+// Measure the actual print on demand, outside any Hero or rotation transform.
+class _PhoneDiscActions extends StatefulWidget {
+  _PhoneDiscActions(this.app, this.track, {required this.child})
+    : super(key: ValueKey(track.key));
+  final Pipo app;
+  final Track track;
+  final Widget child;
+
+  @override
+  State<_PhoneDiscActions> createState() => _PhoneDiscActionsState();
+}
+
+class _PhoneDiscActionsState extends State<_PhoneDiscActions> {
+  bool _raised = false;
+
+  Future<void> _more() async {
+    final app = widget.app;
+    final track = widget.track;
+    if (_raised || app.current?.key != track.key) return;
+    setState(() => _raised = true);
+    try {
+      await showPlayingTrackActions(
+        context,
+        app,
+        track,
+        phoneDisc: DiscMenuOrigin.cover(
+          () => mounted && app.current?.key == track.key ? context : null,
+          turns: DiscRotation.of(context),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _raised = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onLongPress: _more,
+    onSecondaryTap: _more,
+    child: Opacity(opacity: _raised ? 0 : 1, child: widget.child),
+  );
+}
+
 class _PhoneTransport extends StatelessWidget {
   const _PhoneTransport({
     required this.app,
     required this.onLyrics,
+    this.onMore,
     this.onCloseQueue,
     this.focused = false,
     this.hasTranslation = false,
-  });
+  }) : assert(onMore != null || onCloseQueue != null);
 
   final Pipo app;
+  final ValueChanged<Track>? onMore;
   final VoidCallback? onCloseQueue;
   bool get queue => onCloseQueue != null;
   final bool focused, hasTranslation;
@@ -322,11 +377,15 @@ class _PhoneTransport extends StatelessWidget {
     final identity = Row(
       children: [
         if (queue && track != null) ...[
-          SizedBox.square(
-            dimension: 34,
-            child: RotationTransition(
-              turns: DiscRotation.visibleTurns(context),
-              child: DiscFace(track, resolution: 128),
+          _PhoneDiscActions(
+            app,
+            track,
+            child: SizedBox.square(
+              dimension: 34,
+              child: RotationTransition(
+                turns: DiscRotation.visibleTurns(context),
+                child: DiscFace(track, resolution: 128),
+              ),
             ),
           ),
           const SizedBox(width: 10),
@@ -365,7 +424,7 @@ class _PhoneTransport extends StatelessWidget {
             ),
           _PlayerButton(
             '歌曲操作',
-            () => showPlayingTrackActions(context, app, track),
+            () => onMore!(track),
             color: ink,
             icon: Icons.more_horiz_rounded,
           ),

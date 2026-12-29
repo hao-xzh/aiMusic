@@ -35,7 +35,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   (int, int)? _focus, _hero;
   // Keep outgoing cases above their neighbours until the title has faded.
   final _liftOrder = <(int, int)>{};
-  final _caseFaces = <(int, int), (Object, Widget)>{};
+  final _caseFaces = <(int, int), (Object, Widget, GlobalKey?)>{};
   final _wallGlass = _WallGlass();
   final _wallFocus = FocusNode(debugLabel: '推荐 CD 盒墙');
   final _homeStage = GlobalKey();
@@ -418,8 +418,26 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     }
   }
 
-  Future<void> _more(Track track, {Offset? at}) async {
+  Future<void> _more(
+    Track track, {
+    Offset? at,
+    (int, int)? cell,
+    GlobalKey? sleeve,
+  }) async {
     if (_showingMenu) return;
+    DiscMenuOrigin? phoneDisc;
+    if (_phone) {
+      if (_dragging || _selecting || _wallPointers.length > 1) return;
+      // A list item already points at its next track during the sleeve flip.
+      if (sleeve != null && _flip.isAnimating) return;
+      // The same track can occupy several slots. Measure exactly the pressed
+      // case, including the wall's perspective, glide, lift or sleeve rotation.
+      final step = _step;
+      final anchor = cell == null
+          ? sleeve
+          : _caseFaces[(cell.$1 + step.$2, cell.$2 + step.$1)]?.$3;
+      phoneDisc = DiscMenuOrigin.cover(() => anchor?.currentContext);
+    }
     final owner = _libraryOwner(app);
     final button = !_phone && _cases ? _moreAnchor.currentContext : null;
     if (button != null || _phone) {
@@ -433,6 +451,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         app,
         track,
         menuAnchor: button == null ? null : (button: button, point: at),
+        phoneDisc: phoneDisc,
         onNotInterested: () {
           if (!mounted || owner != _libraryOwner(app)) return;
           app.dislike(track);
@@ -823,7 +842,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
                   if (hit == null) return;
                   if (_phone) {
                     _pointerDown = false;
-                    unawaited(_more(hit.$1));
+                    unawaited(_more(hit.$1, cell: hit.$2));
                     return;
                   }
                   setState(() {
@@ -840,7 +859,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
                 }),
                 onSecondaryTapUp: (event) {
                   final hit = _hit(grid, event.localPosition);
-                  if (hit != null) _more(hit.$1, at: event.globalPosition);
+                  if (hit != null) {
+                    _more(hit.$1, at: event.globalPosition, cell: hit.$2);
+                  }
                 },
                 onPanStart: desktop ? _beginDrag : null,
                 onPanUpdate: !desktop
@@ -1095,7 +1116,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
             track.artist,
           ].where((s) => s.isNotEmpty).join('，'),
           onTap: () => _playTile(track, cell),
-          onLongPress: () => _more(track),
+          onLongPress: () => _more(track, cell: cell),
           child: grid.desktop ? const SizedBox.expand() : face,
         );
         if (grid.desktop) {

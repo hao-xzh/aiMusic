@@ -607,7 +607,7 @@ class _DiscFlight extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ClipRect(
-      clipper: _TurntableClip(
+      clipper: DiscArcClip(
         ui.lerpDouble(1, visible, _lyricReveal(progress, .18, 1))!,
       ),
       child: DiscPlane.flight(
@@ -617,18 +617,4 @@ class _DiscFlight extends StatelessWidget {
       ),
     );
   }
-}
-
-class _TurntableClip extends CustomClipper<Rect> {
-  const _TurntableClip(this.amount);
-  final double amount;
-  @override
-  Rect getClip(Size size) => Rect.fromLTRB(
-    -size.width * .22,
-    -size.height * .22,
-    size.width * 1.22,
-    size.height * amount,
-  );
-  @override
-  bool shouldReclip(_TurntableClip oldClipper) => oldClipper.amount != amount;
 }

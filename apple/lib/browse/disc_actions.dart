@@ -1,15 +1,59 @@
 part of '../browse.dart';
 
+// Reserve the icon and its label before sizing the phone disc. Moving
+// the entire orbit keeps adjacent actions apart near a screen edge.
+class _PhoneOrbit {
+  _PhoneOrbit(BuildContext context, DiscMenuOrigin origin) {
+    final size = MediaQuery.sizeOf(context);
+    final safe = MediaQuery.viewPaddingOf(
+      context,
+    ).deflateRect(Offset.zero & size);
+    final width = math.max(1.0, safe.width - 16);
+    buttonWidth = (width * .31).clamp(76.0, 124.0);
+    final spanX = math.max(0.0, (width - buttonWidth) / 2);
+    // The 48px icon is centered 24px below the top of its 75px action.
+    final spanY = math.max(0.0, (safe.height - 16 - 75) / 2);
+    final radius = math.min(200.0, math.min(spanX, spanY));
+    final extent = math.max(1.0, radius - math.min(34.0, radius * .34));
+    final center = safe.center - const Offset(0, 13.5);
+    final preferred = origin.frame?.center ?? center;
+    final rx = math.min(spanX, radius + 9);
+    final ry = math.min(spanY, radius + 18);
+    final offset = preferred - center;
+    final hub =
+        center +
+        Offset(
+          offset.dx.clamp(rx - spanX, spanX - rx),
+          offset.dy.clamp(ry - spanY, spanY - ry),
+        );
+    disc = Rect.fromCircle(center: hub, radius: extent);
+    reach = Offset(rx, ry);
+  }
+
+  late final double buttonWidth;
+  late final Rect disc;
+  late final Offset reach;
+
+  Offset anchor(int index, int count) {
+    final angle =
+        (index + (count.isEven ? .5 : 0)) * 2 * math.pi / count - math.pi / 2;
+    return disc.center +
+        Offset(math.cos(angle) * reach.dx, math.sin(angle) * reach.dy);
+  }
+}
+
 /// The raised face follows its original moving plane. The buttons use its
 /// resting outline so the pointer never has to chase a swaying hit target.
 class _DiscActionOrbit extends StatelessWidget {
   const _DiscActionOrbit({
     required this.rim,
+    required this.phoneDisc,
     required this.track,
     required this.actions,
     this.status,
   });
-  final DiscMenuLayer rim;
+  final DiscMenuLayer? rim;
+  final DiscMenuOrigin? phoneDisc;
   final Track track;
   final List<Widget> actions;
   final Widget? status;
@@ -18,7 +62,12 @@ class _DiscActionOrbit extends StatelessWidget {
   Widget build(BuildContext context) {
     final animation = ModalRoute.of(context)!.animation!;
     final size = MediaQuery.sizeOf(context);
-    final plane = rim.measure();
+    final origin = phoneDisc;
+    final phone = origin == null ? null : _PhoneOrbit(context, origin);
+    final plane = phone == null
+        ? rim!.measure()
+        : (edge: DiscMenuOrigin.edge(phone.disc), diameter: phone.disc.width);
+    final buttonWidth = phone?.buttonWidth ?? 148.0;
     final curve = plane?.edge.computeMetrics().firstOrNull;
     if (curve == null || plane == null) {
       return GestureDetector(
@@ -38,13 +87,24 @@ class _DiscActionOrbit extends StatelessWidget {
       final normal = Offset(tangent.vector.dy, -tangent.vector.dx);
       final edge = tangent.position;
       final outer = edge + normal * (lift + math.max(0, -normal.dy) * 10);
-      final target = Offset(
-        outer.dx.clamp(77.0, math.max(77.0, size.width - 77)),
-        outer.dy.clamp(65.0, math.max(65.0, size.height - 58)),
-      );
+      final target =
+          phone?.anchor(i, actions.length) ??
+          Offset(
+            outer.dx.clamp(77.0, math.max(77.0, size.width - 77)),
+            outer.dy.clamp(65.0, math.max(65.0, size.height - 58)),
+          );
       anchors.add((edge, target, fraction));
     }
-    void dismiss() => Navigator.maybePop(context);
+    void dismiss() {
+      if (animation.status != AnimationStatus.reverse &&
+          ModalRoute.isCurrentOf(context) == true) {
+        Navigator.maybePop(context);
+      }
+    }
+
+    final statusWidth = phone == null
+        ? 264.0
+        : math.min(264.0, phone.disc.width * .8);
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -54,13 +114,19 @@ class _DiscActionOrbit extends StatelessWidget {
           onTap: dismiss,
           onSecondaryTap: dismiss,
         ),
-        rim.foreground(track, plane.diameter, animation),
+        if (phone != null)
+          origin!.foreground(track, phone.disc, animation)
+        else
+          rim!.foreground(track, plane.diameter, animation),
         for (final (i, child) in actions.indexed)
           AnimatedBuilder(
             animation: animation,
             child: child,
             builder: (_, action) {
-              final (from, to, fraction) = anchors[i];
+              final (edge, to, fraction) = anchors[i];
+              final from = phone == null
+                  ? edge
+                  : origin!.movingEdge(edge, phone.disc, animation.value);
               final delay = (.72 * fraction - .045).clamp(.0, .57);
               final t = ((animation.value - delay) / .43).clamp(0.0, 1.0);
               final reveal = Curves.easeOutCubic.transform(t);
@@ -70,9 +136,9 @@ class _DiscActionOrbit extends StatelessWidget {
                   Offset.lerp(from, to, slide)! +
                   Offset(lift.dy, -lift.dx) * (.14 * math.sin(t * math.pi));
               return Positioned(
-                left: point.dx - 74,
+                left: point.dx - buttonWidth / 2,
                 top: point.dy - 24,
-                width: 148,
+                width: buttonWidth,
                 height: 75,
                 child: IgnorePointer(
                   ignoring:
@@ -88,24 +154,33 @@ class _DiscActionOrbit extends StatelessWidget {
           ),
         if (status case final message?)
           Positioned(
-            left: bounds.center.dx - 132,
-            top: bounds.center.dy - 30,
-            width: 264,
-            height: 60,
+            left: (phone?.disc.center.dx ?? bounds.center.dx) - statusWidth / 2,
+            top:
+                (phone?.disc.center.dy ?? bounds.center.dy) -
+                (phone == null ? 30 : 36),
+            width: statusWidth,
+            height: phone == null ? 60 : 72,
             child: Center(
-              child: Material(
-                color: discPanel,
-                borderRadius: BorderRadius.circular(16),
-                child: Padding(
-                  padding: const EdgeInsets.all(10),
-                  child: message,
-                ),
-              ),
+              child: phone == null
+                  ? _notice(message)
+                  : FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 264),
+                        child: IntrinsicWidth(child: _notice(message)),
+                      ),
+                    ),
             ),
           ),
       ],
     );
   }
+
+  Widget _notice(Widget message) => Material(
+    color: discPanel,
+    borderRadius: BorderRadius.circular(16),
+    child: Padding(padding: const EdgeInsets.all(10), child: message),
+  );
 }
 
 class _DiscActionButton extends StatefulWidget {
@@ -212,23 +287,25 @@ class _DiscActionButtonState extends State<_DiscActionButton> {
                   ),
                 ),
                 const SizedBox(height: 7),
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    style: TextStyle(
-                      color: lit ? DesktopPalette.gold : discInk,
-                      fontSize: 13,
-                      height: 1.22,
-                      fontWeight: FontWeight.w600,
-                      shadows: const [
-                        Shadow(
-                          color: Colors.black,
-                          blurRadius: 7,
-                          offset: Offset(0, 1),
-                        ),
-                      ],
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      style: TextStyle(
+                        color: lit ? DesktopPalette.gold : discInk,
+                        fontSize: 13,
+                        height: 1.22,
+                        fontWeight: FontWeight.w600,
+                        shadows: const [
+                          Shadow(
+                            color: Colors.black,
+                            blurRadius: 7,
+                            offset: Offset(0, 1),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

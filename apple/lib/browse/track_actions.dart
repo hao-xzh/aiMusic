@@ -8,18 +8,22 @@ Future<void> _trackActions(
   VoidCallback? onChanged,
   VoidCallback? onNotInterested,
   DiscMenuLayer? rim,
+  DiscMenuOrigin? phoneDisc,
   _SongMenuAnchor? menuAnchor,
   VoidCallback? removeFromQueue,
 }) async {
-  // Small screens keep the existing touch sheet with full-width actions.
-  final layer = phoneLayout(context) ? null : rim;
+  final origin =
+      phoneDisc ??
+      (rim != null && phoneLayout(context) ? DiscMenuOrigin.fan(rim) : null);
+  if (rim?.presenting == true) return;
   final content = _TrackActions(
     app,
     track,
     catalog: catalog,
     onChanged: onChanged,
     onNotInterested: onNotInterested,
-    rim: layer,
+    rim: rim,
+    phoneDisc: origin,
     desktopMenu: menuAnchor != null,
     removeFromQueue: removeFromQueue,
   );
@@ -27,11 +31,10 @@ Future<void> _trackActions(
     await _showSongMenu(context, menuAnchor, content);
     return;
   }
-  if (layer == null) {
+  if (rim == null && origin == null) {
     await _browseModal<void>(context, (_) => content);
     return;
   }
-  if (layer.presenting) return;
   final route = RawDialogRoute<void>(
     barrierDismissible: true,
     barrierColor: const Color(0xbc080e20),
@@ -42,25 +45,33 @@ Future<void> _trackActions(
     transitionBuilder: (_, animation, secondary, child) => child,
     pageBuilder: (_, animation, secondary) => content,
   );
-  layer.value = track.key;
+  origin?.measure();
+  rim?.value = track.key;
   try {
-    final popped = Navigator.of(context, rootNavigator: true).push(route);
+    // Cover the phone's own page so native HDR artwork and lyric overlays
+    // yield to the menu and Android Back closes the menu before the page.
+    final popped = Navigator.of(
+      context,
+      rootNavigator: origin == null,
+    ).push(route);
     // Keep the projection on top until the return animation has finished.
     route.animation?.addStatusListener((status) {
-      if (status == AnimationStatus.dismissed) layer.lower();
+      if (status == AnimationStatus.reverse) origin?.measure();
+      if (status == AnimationStatus.dismissed) rim?.lower();
     });
     await popped;
     await route.completed;
   } finally {
-    layer.lower();
+    rim?.lower();
   }
 }
 
 Future<void> showPlayingTrackActions(
   BuildContext context,
   Pipo app,
-  Track track,
-) => _trackActions(context, app, track);
+  Track track, {
+  required DiscMenuOrigin phoneDisc,
+}) => _trackActions(context, app, track, phoneDisc: phoneDisc);
 
 Future<void> showQueueDiscActions(
   BuildContext context,
@@ -78,6 +89,7 @@ class _TrackActions extends StatefulWidget {
     this.onChanged,
     this.onNotInterested,
     this.rim,
+    this.phoneDisc,
     this.desktopMenu = false,
     this.removeFromQueue,
   });
@@ -86,7 +98,9 @@ class _TrackActions extends StatefulWidget {
   final _GroupCatalog? catalog;
   final VoidCallback? onChanged, onNotInterested;
   final DiscMenuLayer? rim;
+  final DiscMenuOrigin? phoneDisc;
   final bool desktopMenu;
+  bool get orbit => rim != null || phoneDisc != null;
   final VoidCallback? removeFromQueue;
 
   @override
@@ -100,7 +114,11 @@ class _TrackActionsState extends State<_TrackActions> {
   String? _message;
   Future<void> Function()? _retry;
 
-  void _close() => Navigator.pop(context);
+  void _close() {
+    if (widget.phoneDisc == null || ModalRoute.isCurrentOf(context) != false) {
+      Navigator.pop(context);
+    }
+  }
 
   void _backToMenu() => setState(() {
     _choosing = false;
@@ -164,8 +182,7 @@ class _TrackActionsState extends State<_TrackActions> {
     final canRemove =
         widget.catalog?.writable.any((p) => p.provider == track.provider) ??
         false;
-    final rim = widget.rim;
-    final orbit = rim != null;
+    final orbit = widget.orbit;
     final actions = <Widget>[
       if (app.externalPlayback && !apple)
         _action(Icons.add_rounded, '加入房间队列', () {
@@ -251,7 +268,8 @@ class _TrackActionsState extends State<_TrackActions> {
         canPop: !_busy,
         child: _DiscActionOrbit(
           track: track,
-          rim: rim,
+          rim: widget.rim,
+          phoneDisc: widget.phoneDisc,
           actions: actions,
           status: _busy
               ? const SizedBox.square(
@@ -265,6 +283,7 @@ class _TrackActionsState extends State<_TrackActions> {
               ? null
               : _Notice(
                   _message!,
+                  inline: widget.phoneDisc != null,
                   action: _retry == null ? null : '重试',
                   onAction: _retry == null ? null : () => _perform(_retry!),
                 ),
@@ -325,7 +344,11 @@ class _TrackActionsState extends State<_TrackActions> {
         Align(
           alignment: Alignment.centerLeft,
           child: TextButton.icon(
-            onPressed: _busy ? null : () => setState(() => _choosing = false),
+            onPressed: _busy
+                ? null
+                : widget.phoneDisc != null
+                ? _backToMenu
+                : () => setState(() => _choosing = false),
             icon: const Icon(Icons.arrow_back_rounded, size: 18),
             label: const Text('返回'),
           ),
@@ -351,8 +374,12 @@ class _TrackActionsState extends State<_TrackActions> {
         child: const Text('关闭'),
       ),
     ]);
+    final phoneChooser = widget.phoneDisc != null && _choosing;
     return PopScope(
-      canPop: !_busy,
+      canPop: !_busy && !phoneChooser,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && !_busy && phoneChooser) _backToMenu();
+      },
       child: orbit
           ? Dialog(
               backgroundColor: _recordMenus ? null : discPanel,
@@ -379,7 +406,7 @@ class _TrackActionsState extends State<_TrackActions> {
               ? const Icon(Icons.chevron_right_rounded, size: 18)
               : null,
         )
-      : widget.rim != null && !_choosing
+      : widget.orbit && !_choosing
       ? _DiscActionButton(
           icon: icon,
           label: label,

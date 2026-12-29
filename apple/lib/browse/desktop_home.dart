@@ -280,6 +280,7 @@ extension _DesktopHome on _HomePageState {
     bool raised,
     bool opening, {
     (int, int)? slot,
+    GlobalKey? sleeve,
     required String? currentKey,
     required bool playing,
   }) {
@@ -295,6 +296,7 @@ extension _DesktopHome on _HomePageState {
     );
     final cached = _caseFaces[slot];
     if (cached != null && cached.$1 == visual) return cached.$2;
+    final anchor = _phone ? sleeve ?? cached?.$3 ?? GlobalKey() : null;
     final face = TickerMode(
       enabled: !opening,
       child: TweenAnimationBuilder<double>(
@@ -307,7 +309,7 @@ extension _DesktopHome on _HomePageState {
           if (!raised && slot != null) _liftOrder.remove(slot);
         },
         child: SizedBox.expand(
-          key: opening ? _caseAnchor : null,
+          key: opening ? _caseAnchor : anchor,
           child: RepaintBoundary(
             child: _JewelCase(
               width: side,
@@ -394,7 +396,7 @@ extension _DesktopHome on _HomePageState {
         ),
       ),
     );
-    if (slot != null) _caseFaces[slot] = (visual, face);
+    if (slot != null) _caseFaces[slot] = (visual, face, anchor);
     return face;
   }
 
@@ -424,6 +426,7 @@ extension _DesktopHome on _HomePageState {
             separatorBuilder: (_, _) => const SizedBox(width: gap),
             itemBuilder: (context, index) {
               final track = _tracks[index];
+              final sleeve = _phone ? GlobalKey() : null;
               return Center(
                 child: SizedBox.square(
                   dimension: side,
@@ -432,9 +435,12 @@ extension _DesktopHome on _HomePageState {
                     label: '播放${track.title}，${track.artist}',
                     child: InkWell(
                       onTap: () => _playTile(track, null),
-                      onSecondaryTapUp: (event) =>
-                          _more(track, at: event.globalPosition),
-                      onLongPress: () => _more(track),
+                      onSecondaryTapUp: (event) => _more(
+                        track,
+                        at: event.globalPosition,
+                        sleeve: sleeve,
+                      ),
+                      onLongPress: () => _more(track, sleeve: sleeve),
                       onHover: (value) {
                         if (!_selecting) _hover.value = value ? track : null;
                       },
@@ -469,6 +475,7 @@ extension _DesktopHome on _HomePageState {
                               side,
                               _hover.value?.key == track.key,
                               _openingIndex == index,
+                              sleeve: sleeve,
                               currentKey: app.current?.key,
                               playing: app.playing,
                             ),

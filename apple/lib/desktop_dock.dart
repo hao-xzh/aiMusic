@@ -194,16 +194,24 @@ class DesktopDock extends StatelessWidget {
         ),
       ),
     );
+    final phone = phoneLayout(context);
+    final artwork = Hero(
+      tag: 'mini:${track.key}',
+      transitionOnUserGestures: phone,
+      createRectTween: (a, b) => RectTween(begin: a, end: b),
+      child: disc,
+    );
     final info = Row(
       children: [
-        Hero(
-          tag: 'mini:${track.key}',
-          transitionOnUserGestures: phoneLayout(context),
-          createRectTween: (a, b) => RectTween(begin: a, end: b),
-          child: disc,
-        ),
+        if (phone) _PhoneDiscActions(app, track, child: artwork) else artwork,
         const SizedBox(width: 11),
-        Expanded(child: _title()),
+        Expanded(
+          child: phone
+              ? ExcludeSemantics(
+                  child: DesktopHint(message: '打开播放器', child: _title()),
+                )
+              : _title(),
+        ),
       ],
     );
     void openPlayer() {
@@ -211,20 +219,20 @@ class DesktopDock extends StatelessWidget {
       open(PageId.player);
     }
 
+    final tap = InkWell(
+      onTap: openPlayer,
+      excludeFromSemantics: phone,
+      borderRadius: BorderRadius.circular(12),
+      hoverColor: const Color(0x10ffffff),
+      child: info,
+    );
     return Semantics(
       button: true,
       label: '打开播放器，${track.title}，${track.artist}',
-      excludeSemantics: true,
+      excludeSemantics: !phone,
       onTap: openPlayer,
-      child: DesktopHint(
-        message: '打开播放器',
-        child: InkWell(
-          onTap: openPlayer,
-          borderRadius: BorderRadius.circular(12),
-          hoverColor: const Color(0x10ffffff),
-          child: info,
-        ),
-      ),
+      // Keep the phone tooltip off the CD's long-press recognizer.
+      child: phone ? tap : DesktopHint(message: '打开播放器', child: tap),
     );
   }
 

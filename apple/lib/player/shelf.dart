@@ -595,19 +595,30 @@ class _QueueShelfState extends State<_QueueShelf>
   }
 
   Future<void> _discActions(int index, {List<Track>? displayedQueue}) async {
-    if (_selecting) return;
+    final phone = phoneLayout(context);
+    if (_selecting || (phone && _transitioning)) return;
     final slots = widget.slots;
     if (displayedQueue != null && !identical(displayedQueue, slots.tracks)) {
       return;
     }
     final track = slots.tracks.elementAtOrNull(index);
     if (track == null) return;
-    await _center(index);
+    final playing = phone ? (_app.index, _app.current?.key) : null;
+    final centered = _center(index);
+    final operation = _operation;
+    await centered;
     if (!mounted ||
         _selecting ||
         _focus != index ||
         !identical(widget.slots, slots) ||
         (displayedQueue != null && !identical(_app.queue, displayedQueue)) ||
+        (phone &&
+            (_transitioning ||
+                _operation != operation ||
+                _position.isAnimating ||
+                (_position.value - index).abs() > .001 ||
+                playing != (_app.index, _app.current?.key) ||
+                !identical(_app.queue, slots.tracks))) ||
         ModalRoute.isCurrentOf(context) != true) {
       return;
     }

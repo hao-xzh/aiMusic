@@ -62,6 +62,7 @@ class _View {
     centerCap: 1,
   );
   static const flat = _View(lens: 0, pitch: 0, tilt: 0);
+  static const focused = _View(y: .01266);
   static _View mix(_View a, _View b, double t) => _View(
     yaw: ui.lerpDouble(a.yaw, b.yaw, t)!,
     pitch: ui.lerpDouble(a.pitch, b.pitch, t)!,
@@ -204,11 +205,7 @@ class DiscPlane extends StatelessWidget {
     required double progress,
     required bool fromDisc,
   }) => DiscPlane._(
-    _View.mix(
-      fromDisc ? const _View(y: .01266) : _View.flat,
-      _View.player,
-      progress,
-    ),
+    _View.mix(fromDisc ? _View.focused : _View.flat, _View.player, progress),
     child: child,
   );
   final Widget child;
@@ -559,6 +556,7 @@ class DiscMenuLayer extends ValueNotifier<String?> {
   final BuildContext context;
   final bool queue;
   final _link = LayerLink();
+  late final _phoneFan = GlobalKey();
 
   bool get presenting => value != null;
   void lower() {
@@ -566,6 +564,13 @@ class DiscMenuLayer extends ValueNotifier<String?> {
   }
 
   ({Path edge, double diameter})? measure() => DiscFan._menuRim(context);
+
+  static Widget _raised(Widget print) => RepaintBoundary(
+    child: CustomPaint(
+      foregroundPainter: const _PencilRing(1, highlighted: true),
+      child: DiscPlane._surface(print, raised: true),
+    ),
+  );
 
   Widget foreground(Track track, double diameter, Animation<double> animation) {
     final print = DiscFace(
@@ -587,12 +592,7 @@ class DiscMenuLayer extends ValueNotifier<String?> {
             animation: animation,
             // The hover has traced the outline already. Keep both paths
             // complete, even for keyboard access or an immediate right click.
-            child: RepaintBoundary(
-              child: CustomPaint(
-                foregroundPainter: const _PencilRing(1, highlighted: true),
-                child: DiscPlane._surface(print, raised: true),
-              ),
-            ),
+            child: _raised(print),
             builder: (_, surface) {
               final t = animation.value;
               return Transform.scale(
@@ -601,6 +601,129 @@ class DiscMenuLayer extends ValueNotifier<String?> {
               );
             },
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class DiscArcClip extends CustomClipper<Rect> {
+  const DiscArcClip(this.amount);
+  final double amount;
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(
+    -size.width * .22,
+    -size.height * .22,
+    size.width * 1.22,
+    size.height * amount,
+  );
+  @override
+  bool shouldReclip(DiscArcClip oldClipper) => oldClipper.amount != amount;
+}
+
+/// Mobile sources can be a cropped player, a small sleeve or an inset fan.
+/// Lift the same print and finish into the room available for touch targets.
+class DiscMenuOrigin {
+  DiscMenuOrigin.cover(this._anchor, {this.turns})
+    : _view = _View.flat,
+      _visible = null,
+      _resolution = DiscFace.gallerySize;
+  DiscMenuOrigin.player(this._anchor, this.turns, this._visible)
+    : _view = _View.player,
+      _resolution = DiscFace.gallerySize;
+  DiscMenuOrigin.fan(DiscMenuLayer layer)
+    : _anchor = (() => layer._phoneFan.currentContext),
+      _visible = null,
+      turns = null,
+      _view = _View.focused,
+      _resolution = layer.queue ? DiscFace.rackSize : DiscFace.gallerySize;
+
+  final ValueGetter<BuildContext?> _anchor;
+  final Animation<double>? turns;
+  final _View _view;
+  final int _resolution;
+  final double? _visible;
+  Rect? _frame;
+  Rect? get frame => _frame;
+
+  // Measure only at departure and return. A rotation can move the source
+  // between the two, and the rack camera excludes the header and controls.
+  void measure() {
+    _frame = null;
+    final context = _anchor();
+    if (context == null || !context.mounted) return;
+    final box = context.findRenderObject();
+    if (box is! RenderBox ||
+        !box.attached ||
+        !box.hasSize ||
+        box.size.isEmpty) {
+      return;
+    }
+    final local = identical(_view, _View.focused)
+        ? DiscFan.focusBounds(box.size, phone: true)
+        : Offset.zero & box.size;
+    final frame = MatrixUtils.transformRect(box.getTransformTo(null), local);
+    if (frame.isFinite && !frame.isEmpty) _frame = frame;
+  }
+
+  static Path edge(Rect target) => DiscFan._projectRim(
+    Matrix4.translationValues(target.center.dx, target.center.dy, 0)
+      ..multiply(_View.focused.project(target.width)),
+    target.width,
+  );
+
+  double _lift(double progress) =>
+      Curves.easeOutCubic.transform((progress / .78).clamp(0.0, 1.0));
+
+  // Buttons leave the print itself, including during a lift from the dock.
+  Offset movingEdge(Offset edge, Rect target, double progress) {
+    final from = frame;
+    if (from == null || progress >= .78) return edge;
+    final start =
+        from.center +
+        (edge - target.center) * (from.shortestSide / target.width);
+    return Offset.lerp(start, edge, _lift(progress))!;
+  }
+
+  Widget foreground(Track track, Rect target, Animation<double> animation) {
+    final print = DiscFace(track, resolution: _resolution);
+    return Positioned.fromRect(
+      rect: target,
+      child: IgnorePointer(
+        child: AnimatedBuilder(
+          animation: animation,
+          child: DiscMenuLayer._raised(
+            turns == null
+                ? print
+                : RotationTransition(turns: turns!, child: print),
+          ),
+          builder: (_, surface) {
+            final t = _lift(animation.value);
+            final from = frame ?? target;
+            final delta = (from.center - target.center) * (1 - t);
+            final scale = ui.lerpDouble(
+              from.shortestSide / target.width,
+              1,
+              t,
+            )!;
+            final view = _View.mix(_view, _View.focused, t);
+            final plane = Transform(
+              alignment: Alignment.center,
+              transform: view.project(target.width),
+              child: surface,
+            );
+            return Transform(
+              alignment: Alignment.center,
+              transform: Matrix4.translationValues(delta.dx, delta.dy, 0)
+                ..multiply(Matrix4.diagonal3Values(scale, scale, 1)),
+              child: _visible == null
+                  ? plane
+                  : ClipRect(
+                      clipper: DiscArcClip(ui.lerpDouble(_visible, 1.22, t)!),
+                      child: plane,
+                    ),
+            );
+          },
         ),
       ),
     );
@@ -858,19 +981,20 @@ class DiscFan extends StatefulWidget {
       ..multiply(Matrix4.translationValues(pose.center.dx, pose.center.dy, 0))
       ..multiply(Matrix4.diagonal3Values(pose.zoom, pose.zoom, 1))
       ..multiply(pose.view.project(camera.diameter));
-    final edge = Path()
-      ..addPolygon([
+    return (
+      edge: _projectRim(transform, camera.diameter),
+      diameter: camera.diameter,
+    );
+  }
+
+  static Path _projectRim(Matrix4 transform, double diameter) =>
+      Path()..addPolygon([
         for (var i = 0; i < 120; i++)
           MatrixUtils.transformPoint(
             transform,
-            Offset.fromDirection(
-              -1.45 + i * math.pi / 60,
-              camera.diameter * .516,
-            ),
+            Offset.fromDirection(-1.45 + i * math.pi / 60, diameter * .516),
           ),
       ], true);
-    return (edge: edge, diameter: camera.diameter);
-  }
 
   // An interactive pull starts before Navigator can take over the pointer.
   // The preview and the eventual Hero must agree on the same camera bounds.
@@ -937,6 +1061,8 @@ class _DiscFanState extends State<DiscFan> {
   static const _rimStep = Offset(.024, -.020);
   Timer? _wheelEnd;
   int _gesture = 0;
+  ({int pointer, int index, List<Track> tracks, int gesture})? _pressedDisc;
+  ({int pointer, int index, List<Track> tracks, int gesture})? _heldDisc;
   double? _lastPaintedPosition;
   final _textures = _RushPrints();
   Timer? _paletteDelay;
@@ -1019,6 +1145,16 @@ class _DiscFanState extends State<DiscFan> {
     if (_locked || _dragging) return;
     _wheelEnd?.cancel();
     widget.onMore?.call(index);
+  }
+
+  void _pressDisc(PointerDownEvent event, int index) {
+    if (event.buttons != kPrimaryButton || _locked || _dragging) return;
+    _pressedDisc = (
+      pointer: event.pointer,
+      index: index,
+      tracks: widget.tracks,
+      gesture: _gesture,
+    );
   }
 
   @override
@@ -1137,10 +1273,12 @@ class _DiscFanState extends State<DiscFan> {
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
+    key: phoneLayout(context) ? widget.menu._phoneFan : null,
     builder: (context, box) {
       if (_last < 0 || box.biggest.isEmpty) return const SizedBox.shrink();
       final size = box.biggest;
       final phone = phoneLayout(context);
+      final phoneLongPress = phone && widget.onMore != null;
       final camera = _DiscCamera(size, phone: phone);
       // During the numeric orbit only the counter moves. This cache lives
       // for a single layout, so a resize or newly loaded track replaces it.
@@ -1195,6 +1333,12 @@ class _DiscFanState extends State<DiscFan> {
       }
 
       return Listener(
+        onPointerDown: phoneLongPress
+            ? (event) {
+                if (_heldDisc?.pointer != event.pointer) _heldDisc = null;
+                if (_pressedDisc?.pointer != event.pointer) _pressedDisc = null;
+              }
+            : null,
         onPointerSignal: (event) {
           if (event is PointerScrollEvent && !_locked) {
             final d = wheelAxis(event.scrollDelta);
@@ -1217,6 +1361,26 @@ class _DiscFanState extends State<DiscFan> {
           onHorizontalDragUpdate: phone ? move : null,
           onHorizontalDragEnd: phone ? end : null,
           onHorizontalDragCancel: phone ? cancel : null,
+          // Keep the recognizer above both renderers while the pressed disc
+          // switches from a blurred print to its clear projection.
+          onLongPressDown: phoneLongPress
+              ? (_) {
+                  _heldDisc = _pressedDisc;
+                  _pressedDisc = null;
+                }
+              : null,
+          onLongPressCancel: phoneLongPress ? () => _heldDisc = null : null,
+          onLongPressStart: phoneLongPress
+              ? (_) {
+                  final held = _heldDisc;
+                  _heldDisc = null;
+                  if (held != null &&
+                      held.gesture == _gesture &&
+                      identical(widget.tracks, held.tracks)) {
+                    _options(held.index);
+                  }
+                }
+              : null,
           child: ClipRect(
             // The catalogue shares its edges with the window. Its outer
             // discs continue under the glass and title bar just like the
@@ -1299,6 +1463,9 @@ class _DiscFanState extends State<DiscFan> {
                                       onMore: widget.onMore == null
                                           ? null
                                           : _options,
+                                      onHoldDown: phoneLongPress
+                                          ? _pressDisc
+                                          : null,
                                     ),
                                   ),
                               ],
@@ -1537,6 +1704,9 @@ class _DiscFanState extends State<DiscFan> {
                 widget.onTap(i);
               },
               onMore: widget.onMore == null ? null : () => _options(i),
+              onHoldDown: camera.phone && widget.onMore != null
+                  ? (event) => _pressDisc(event, i)
+                  : null,
               busy: inMotion,
             );
       // All visible prints have invariant layout bounds. Translation and
@@ -1797,6 +1967,7 @@ class _DiscRush extends StatelessWidget {
     required this.textures,
     required this.onTap,
     required this.onMore,
+    required this.onHoldDown,
   });
   final AnimationController position;
   final ValueListenable<double> strength;
@@ -1807,6 +1978,7 @@ class _DiscRush extends StatelessWidget {
   final _RushPrints textures;
   final ValueChanged<int> onTap;
   final ValueChanged<int>? onMore;
+  final void Function(PointerDownEvent, int)? onHoldDown;
 
   @override
   Widget build(BuildContext context) {
@@ -1816,12 +1988,23 @@ class _DiscRush extends StatelessWidget {
       if (index != null) action?.call(index);
     }
 
-    return GestureDetector(
+    final hold = onHoldDown;
+    final gestures = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapUp: (event) => select(event.localPosition, onTap),
       onSecondaryTapUp: (event) => select(event.localPosition, onMore),
-      onLongPressStart: (event) => select(event.localPosition, onMore),
+      onLongPressStart: hold == null
+          ? (event) => select(event.localPosition, onMore)
+          : null,
       child: CustomPaint(painter: painter, willChange: true),
+    );
+    if (hold == null) return gestures;
+    return Listener(
+      onPointerDown: (event) {
+        final index = painter.pick(event.localPosition);
+        if (index != null) hold(event, index);
+      },
+      child: gestures,
     );
   }
 }
@@ -1962,6 +2145,7 @@ class _RackDisc extends StatefulWidget {
     required this.busy,
     required this.onActivate,
     required this.onMore,
+    required this.onHoldDown,
   });
   final Track track;
   final DiscMenuLayer? menu;
@@ -1971,6 +2155,7 @@ class _RackDisc extends StatefulWidget {
   final _View view;
   final VoidCallback onActivate, onReady;
   final VoidCallback? onMore;
+  final PointerDownEventListener? onHoldDown;
 
   @override
   State<_RackDisc> createState() => _RackDiscState();
@@ -2090,6 +2275,13 @@ class _RackDiscState extends State<_RackDisc>
         );
       },
     );
+    final hold = widget.onHoldDown;
+    final gestures = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onActivate,
+      onSecondaryTap: widget.onMore,
+      onLongPress: hold == null ? widget.onMore : null,
+    );
     final face = Stack(
       fit: StackFit.expand,
       clipBehavior: Clip.none,
@@ -2114,12 +2306,9 @@ class _RackDiscState extends State<_RackDisc>
                   });
                 }
               },
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: widget.onActivate,
-                onSecondaryTap: widget.onMore,
-                onLongPress: widget.onMore,
-              ),
+              child: hold == null
+                  ? gestures
+                  : Listener(onPointerDown: hold, child: gestures),
             ),
           ),
         ),
