@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "manifest_kind": "execution_control",
   "scope_id": "pipo-apple-flutter",
-  "objective": "沿用当前 android-native/app 的功能、交互和资源，使用 Flutter 开发 iPhone、iPad 和 Mac 版 Pipo，保留已完成的桌面 CD 盒墙、歌单和队列、播放与歌词、账号恢复、助手、性能优化和 Windows 独立源码交付。历史要求由原工作项保留。本批在现有 Mac 推荐引擎中接入安卓版按口味主动找歌、在线曲目核验和后台排序，保持首屏响应与既有播放行为，交付本机正式版。 本批在 apple/ 现有 iPhone 入口适配已确认的 8 张手机效果图和双向手势转场，保留桌面、iPad 宽屏和原生安卓。 2026-12-29 对现有 Flutter 全链路作无感优化和明确错误修复，保持画面、动画、音质和正常交互不变。 手机跟进 Windows 共享页面、两类队列与唱片转场，补齐原生歌词 HDR 和系统媒体控件，交付兼容更新的安卓试用包。 同步安卓原生歌词排版，清理旧插画，补齐手机及 Windows 弹窗，APK 只交付小米 17 Ultra 的 arm64 试用包。 手机 QQ 音乐登录默认扫码，另提供受限 QQ 唤起并核对原授权回调。 2026-12-29 起 Windows 并入 aiMusic 的 apple/ 多端工程，仅维护原仓库。手机保留扫码登录。",
+  "objective": "沿用当前 android-native/app 的功能、交互和资源，使用 Flutter 开发 iPhone、iPad 和 Mac 版 Pipo，保留已完成的桌面 CD 盒墙、歌单和队列、播放与歌词、账号恢复、助手、性能优化和 Windows 独立源码交付。历史要求由原工作项保留。本批在现有 Mac 推荐引擎中接入安卓版按口味主动找歌、在线曲目核验和后台排序，保持首屏响应与既有播放行为，交付本机正式版。 本批在 apple/ 现有 iPhone 入口适配已确认的 8 张手机效果图和双向手势转场，保留桌面、iPad 宽屏和原生安卓。 2026-12-29 对现有 Flutter 全链路作无感优化和明确错误修复，保持画面、动画、音质和正常交互不变。 手机跟进 Windows 共享页面、两类队列与唱片转场，补齐原生歌词 HDR 和系统媒体控件，交付兼容更新的安卓试用包。 同步安卓原生歌词排版，清理旧插画，补齐手机及 Windows 弹窗，APK 只交付小米 17 Ultra 的 arm64 试用包。 手机 QQ 音乐登录默认扫码，另提供受限 QQ 唤起并核对原授权回调。 2026-12-29 起 Windows 并入 aiMusic 的 apple/ 多端工程，仅维护原仓库。手机保留扫码登录。 iPhone 和安卓手机横屏参考 Mac 的侧栏、底部控制与全宽内容，沿用共享页面、数据和动画，保持竖屏、桌面及 iPad 原有体验。 横屏源码推送到 aiMusic/main 后交付小米 17 Ultra 安卓试用包。 一并核查 Flutter 安卓与 iPhone 的平台差异，统一界面、歌词动效和可共享的行为，保留系统必需的原生实现。",
   "canonical_execution_manifest": "docs/apple/execution-manifest.json",
   "work_queue_status": "complete",
   "items": [
@@ -1342,7 +1342,188 @@
       "result_ref": "docs/apple/validation.md",
       "audit_ref": null,
       "updated_at": "2026-12-29T21:51:27+08:00"
+    },
+    {
+      "item_id": "LS_GEOMETRY",
+      "title": "手机横屏、侧栏、安全区与播放条尺寸约定",
+      "source_ref": "apple/lib/core.dart",
+      "contract_ref": "apple/lib/desktop_bar.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已统一手机横屏判定，横向预留安全区与 Mac 侧栏宽度，底部只保留迷你条和系统留白。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:40:18+08:00"
+    },
+    {
+      "item_id": "LS_SHELL",
+      "title": "Mac 式左侧导航、底部迷你条及页面联动",
+      "source_ref": "apple/lib/phone_navigation.dart",
+      "contract_ref": "apple/lib/desktop_bar.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已共用 Mac 侧栏并按宽度安排迷你条、返回手势和队列定位。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:50:34+08:00"
+    },
+    {
+      "item_id": "LS_BROWSE",
+      "title": "横向封面墙、歌单盒和弧形详情",
+      "source_ref": "apple/lib/browse/desktop_home.dart",
+      "contract_ref": "apple/lib/browse/desktop_library.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "横屏封面墙、资料库以及详情按可用宽高布局，保留抽盘与回位。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:50:34+08:00"
+    },
+    {
+      "item_id": "LS_PLAYER",
+      "title": "横屏播放、歌词和队列共用底部控制",
+      "source_ref": "apple/lib/player/phone.dart",
+      "contract_ref": "apple/lib/player/desktop.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复用 Mac 舞台和横向控制，队列、进度、前景盘与歌词高亮随旋转更新。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:50:34+08:00"
+    },
+    {
+      "item_id": "LS_ENTRY",
+      "title": "横屏欢迎、登录和设置",
+      "source_ref": "apple/lib/entry/surface.dart",
+      "contract_ref": "apple/lib/entry/welcome.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "欢迎、登录、扫码和设置已按短横屏和键盘适配。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:50:34+08:00"
+    },
+    {
+      "item_id": "LS_TOOLS",
+      "title": "横屏搜索、口味和助手",
+      "source_ref": "apple/lib/browse/search.dart",
+      "contract_ref": "apple/lib/assistant/surfaces.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "搜索、音乐口味及助手已适配横向分区和键盘。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T23:50:34+08:00"
+    },
+    {
+      "item_id": "LS_CHECK",
+      "title": "横竖屏切换和跨页面联动核对",
+      "source_ref": "apple/lib/main.dart",
+      "contract_ref": "apple/lib/core.dart",
+      "depends_on": [
+        "LS_SHELL",
+        "LS_BROWSE",
+        "LS_PLAYER",
+        "LS_ENTRY",
+        "LS_TOOLS"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "横竖屏共用组件，已核对左右安全区、飞盘落点、队列和进度拖动失效处理。Dart 检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:01:52+08:00"
+    },
+    {
+      "item_id": "PHONE_UI_PARITY",
+      "title": "两端统一歌词动效、转屏入口和账号提示",
+      "source_ref": "apple/lib/player/lyric_motion.dart",
+      "contract_ref": "apple/lib/player/screen.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "统一逐字高亮时机、滚动、扫码页返回和转场、横屏返回竖屏。设备显示差异单列。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:01:52+08:00"
+    },
+    {
+      "item_id": "PHONE_VOICE_PARITY",
+      "title": "助手语音输出和中断处理的一致性",
+      "source_ref": "apple/lib/assistant/voice.dart",
+      "contract_ref": "apple/lib/assistant/surfaces.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机通话共用接通、免提、打断和释放逻辑，按实际输出显示入口。Dart 分析和 Swift 语法检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:01:52+08:00"
+    },
+    {
+      "item_id": "PHONE_SESSION_PARITY",
+      "title": "音频会话、播放设置和系统桥接区分",
+      "source_ref": "apple/lib/engine.dart",
+      "contract_ref": "apple/lib/engine/media.dart",
+      "depends_on": [
+        "LS_GEOMETRY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "统一手机并播说明及系统媒体会话判断，保留按系统音频焦点和中断协议处理的部分。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:01:52+08:00"
+    },
+    {
+      "item_id": "LS_PREVIEW",
+      "title": "核对远端源码并交付横屏安卓试用包",
+      "source_ref": "apple/android/app/build.gradle.kts",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "LS_CHECK",
+        "PHONE_UI_PARITY",
+        "PHONE_VOICE_PARITY",
+        "PHONE_SESSION_PARITY"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "从已推送的 5013d04 构建小米 17 Ultra 第 69 版，已核对发布模式、包名、架构、签名和 16 KB 对齐，保留本地试用包。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:05:41+08:00"
     }
   ],
-  "updated_at": "2026-12-29T21:51:27+08:00"
+  "updated_at": "2026-12-30T00:05:41+08:00"
 }
