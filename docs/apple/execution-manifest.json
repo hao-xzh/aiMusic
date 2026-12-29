@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "manifest_kind": "execution_control",
   "scope_id": "pipo-apple-flutter",
-  "objective": "沿用当前 android-native/app 的功能、交互和资源，使用 Flutter 开发 iPhone、iPad 和 Mac 版 Pipo，保留已完成的桌面 CD 盒墙、歌单和队列、播放与歌词、账号恢复、助手、性能优化和 Windows 独立源码交付。历史要求由原工作项保留。本批在现有 Mac 推荐引擎中接入安卓版按口味主动找歌、在线曲目核验和后台排序，保持首屏响应与既有播放行为，交付本机正式版。 本批在 apple/ 现有 iPhone 入口适配已确认的 8 张手机效果图和双向手势转场，保留桌面、iPad 宽屏和原生安卓。 2026-12-29 对现有 Flutter 全链路作无感优化和明确错误修复，保持画面、动画、音质和正常交互不变。 手机跟进 Windows 共享页面、两类队列与唱片转场，补齐原生歌词 HDR 和系统媒体控件，交付兼容更新的安卓试用包。 同步安卓原生歌词排版，清理旧插画，补齐手机及 Windows 弹窗，APK 只交付小米 17 Ultra 的 arm64 试用包。 手机 QQ 音乐登录默认扫码，另提供受限 QQ 唤起并核对原授权回调。 2026-12-29 起 Windows 并入 aiMusic 的 apple/ 多端工程，仅维护原仓库。手机保留扫码登录。 iPhone 和安卓手机横屏参考 Mac 的侧栏、底部控制与全宽内容，沿用共享页面、数据和动画，保持竖屏、桌面及 iPad 原有体验。 横屏源码推送到 aiMusic/main 后交付小米 17 Ultra 安卓试用包。 一并核查 Flutter 安卓与 iPhone 的平台差异，统一界面、歌词动效和可共享的行为，保留系统必需的原生实现。",
+  "objective": "沿用当前 android-native/app 的功能、交互和资源，使用 Flutter 开发 iPhone、iPad 和 Mac 版 Pipo，保留已完成的桌面 CD 盒墙、歌单和队列、播放与歌词、账号恢复、助手、性能优化和 Windows 独立源码交付。历史要求由原工作项保留。本批在现有 Mac 推荐引擎中接入安卓版按口味主动找歌、在线曲目核验和后台排序，保持首屏响应与既有播放行为，交付本机正式版。 本批在 apple/ 现有 iPhone 入口适配已确认的 8 张手机效果图和双向手势转场，保留桌面、iPad 宽屏和原生安卓。 2026-12-29 对现有 Flutter 全链路作无感优化和明确错误修复，保持画面、动画、音质和正常交互不变。 手机跟进 Windows 共享页面、两类队列与唱片转场，补齐原生歌词 HDR 和系统媒体控件，交付兼容更新的安卓试用包。 同步安卓原生歌词排版，清理旧插画，补齐手机及 Windows 弹窗，APK 只交付小米 17 Ultra 的 arm64 试用包。 手机 QQ 音乐登录默认扫码，另提供受限 QQ 唤起并核对原授权回调。 2026-12-29 起 Windows 并入 aiMusic 的 apple/ 多端工程，仅维护原仓库。手机保留扫码登录。 iPhone 和安卓手机横屏参考 Mac 的侧栏、底部控制与全宽内容，沿用共享页面、数据和动画，保持竖屏、桌面及 iPad 原有体验。 横屏源码推送到 aiMusic/main 后交付小米 17 Ultra 安卓试用包。 一并核查 Flutter 安卓与 iPhone 的平台差异，统一界面、歌词动效和可共享的行为，保留系统必需的原生实现。 修复 iPhone 与 iPad 歌词停滞和点选曲目错位，调整手机横屏唱片、歌词和歌单信息，交付安卓试用包并通知远端原对话更新 TestFlight 内测。 恢复手机普通智能无缝的预备、择段与单播放器接续。",
   "canonical_execution_manifest": "docs/apple/execution-manifest.json",
   "work_queue_status": "complete",
   "items": [
@@ -1523,7 +1523,129 @@
       "result_ref": "docs/apple/validation.md",
       "audit_ref": null,
       "updated_at": "2026-12-30T00:05:41+08:00"
+    },
+    {
+      "item_id": "MOBILE_AUDIO",
+      "title": "iPhone 与 iPad 点播身份和播放时钟保护",
+      "source_ref": "apple/lib/engine.dart",
+      "contract_ref": "apple/lib/engine/media.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "移动端按下锁住实际曲目。iOS 复核原生索引、音源和结束事件，Swift 类型检查通过，设备原路径待复测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:25+08:00"
+    },
+    {
+      "item_id": "MOBILE_LYRICS",
+      "title": "歌词进度恢复和浏览手势释放",
+      "source_ref": "apple/lib/player/lyric_view.dart",
+      "contract_ref": "apple/lib/player/lyric_clock.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "共用实播时钟，补齐时长暂为零、进度恢复和手势取消。Dart 分析通过，逐字效果待设备复测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:25+08:00"
+    },
+    {
+      "item_id": "WIDE_PLAYER",
+      "title": "手机横屏左侧大唱片和右侧歌词",
+      "source_ref": "apple/lib/player/phone.dart",
+      "contract_ref": "apple/lib/player/desktop.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机横屏左下大唱片与右侧歌词分栏，聚焦保留盘沿。已核对落点和反向路径，真机显示待复核。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:25+08:00"
+    },
+    {
+      "item_id": "WIDE_DETAIL",
+      "title": "手机横屏歌单详情信息位置",
+      "source_ref": "apple/lib/browse/desktop_playlist_detail.dart",
+      "contract_ref": "apple/lib/desktop_disc_catalog.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机横屏标题与返回同排，元数据上移并适配短屏。已完成源码与静态检查。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:25+08:00"
+    },
+    {
+      "item_id": "MOBILE_SEAM",
+      "title": "手机普通智能无缝预热与动态接续",
+      "source_ref": "apple/lib/engine/media.dart",
+      "contract_ref": "apple/lib/engine/normal_transition.dart",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机共用普通智能选段与预渲染，增加缓存补预热和原生可撤销切点。平台编译在出包项核验，实际听感待复测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:25+08:00"
+    },
+    {
+      "item_id": "MOBILE_SYNC",
+      "title": "核对改动并提交统一源码",
+      "source_ref": "apple/lib/main.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "MOBILE_AUDIO",
+        "MOBILE_LYRICS",
+        "WIDE_PLAYER",
+        "WIDE_DETAIL",
+        "MOBILE_SEAM"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "源码 5c070b42ed55d92b7cdb6e01205bf407b9923c37 已推送 aiMusic/main 并回读一致。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:40:44+08:00"
+    },
+    {
+      "item_id": "MOBILE_ANDROID",
+      "title": "小米 17 Ultra 试用包",
+      "source_ref": "apple/android/app/build.gradle.kts",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "MOBILE_SYNC"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已从 5c070b4 构建小米 17 Ultra 的 0.4.34+70，签名与 +69 一致，arm64、16 KB 对齐及桥接命令检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:45:46+08:00"
+    },
+    {
+      "item_id": "MOBILE_TF",
+      "title": "通知远端原发布对话更新 TestFlight 并核对回执",
+      "source_ref": "apple/ios/Runner/AppDelegate.swift",
+      "contract_ref": "apple/ios/Runner/Info.plist",
+      "depends_on": [
+        "MOBILE_SYNC"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已送达 5c070b4 和更新指令，收到预合并与 102 状态回执。远端分发需原对话人工确认，103 尚未归档上传。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-30T00:49:23+08:00"
     }
   ],
-  "updated_at": "2026-12-30T00:05:41+08:00"
+  "updated_at": "2026-12-30T00:49:23+08:00"
 }

@@ -51,7 +51,7 @@
 
 **适用范围。** 普通智能无缝要求当前曲以完整文件启动，两曲可解码、同采样率、双声道并及时完成准备。首曲从网络流启动时先保证当前缓冲，再预取下一首，原音自然播完后对已缓存的下一首启用新通路。不在播放途中强切音轨。格式不支持或预渲染未及时完成时使用原音。Apple Music、杜比和已有 Mixtape 使用各自原有的播放路径。
 
-**歌词。** [歌词时钟](../../apple/lib/player/lyric_clock.dart)使用已播出帧或[流媒体时间基准](../../apple/macos/Runner/PipoSeamless.swift)，暂停、缓冲及跳转时停止外推。主歌词、底栏和预览使用原曲时间，按逐字时标和实际排版宽度[扫色](../../apple/lib/player/lyric_sweep.dart)。取消单份歌词按推测起音整体平移的做法。仅在现有响应同时含有可比的 TTML 和 YRC 时，使用同一录音辅助选源，不额外联网。
+**歌词。** [歌词时钟](../../apple/lib/player/lyric_clock.dart)使用已播出帧或[流媒体时间基准](../../apple/darwin/PipoSeamless.swift)，暂停、缓冲及跳转时停止外推。主歌词、底栏和预览使用原曲时间，按逐字时标和实际排版宽度[扫色](../../apple/lib/player/lyric_sweep.dart)。取消单份歌词按推测起音整体平移的做法。仅在现有响应同时含有可比的 TTML 和 YRC 时，使用同一录音辅助选源，不额外联网。
 
 **本批检查。** Dart 全库分析、修改文件格式与差异检查、Swift 定向类型检查和 Xcode 工程文件语法检查通过。与首页主动找歌共用一次 Mac arm64 Release 0.4.34（63）构建、覆盖安装和重启。安装目录的主程序和 App.framework 与本批构建逐字节一致，包含 PipoPCM、pcmStage、_MacStreamClock 和 DesktopLyricClock。启动后保留 24 首播放队列。核对时尚无新包的 Playback 切点记录，未主动改变播放状态，未运行自动化测试。
 
@@ -61,7 +61,7 @@
 
 **点播和续播。** [Mac 歌单详情](../../apple/lib/browse/desktop_playlist_detail.dart)点唱片、回车或在普通歌单的「曲目」中点歌，都会把整张歌单交给[播放器](../../apple/lib/engine.dart)，从所选下标开播。按本次确认，A、B、C、D 点 C，顺播接 D，上一首保留 B。安卓普通歌单会把 C 提到 A 前面，这一点按用户选择保留差异。手动点播沿用用户模式。参考 [Android 常规播放器](../../android-native/app/src/main/java/app/pipo/nativeapp/playback/PlayerViewModel.kt)，[AI 续播](../../apple/lib/engine/continuation.dart)在待播不超过 3 首时往队尾补歌。自然到尾尚无新歌就回到首曲，手动下一首先尝试补歌。切出 AI 停止补歌并保留本轮来源，新点播清除旧来源。退出随机时只还原剩余随机槽位，保留手动插入和拖动。连续跳歌纠偏只针对 AI 待播推荐。
 
-**无缝衔接。** [预排](../../apple/lib/engine/media.dart)和[提交](../../apple/lib/engine/mac_seamless.dart)复核当前曲和下一项的队列身份。仅在队尾补歌时可以复用有效过渡。临近切点拖动、手动进入过渡段时回到原音。[Mac 预加载播放器](../../apple/macos/Runner/PipoSeamless.swift)按实际当前项过滤晚到的结束通知，过渡段和原曲尾共用一个队列位置。[桥接头](../../apple/macos/Runner/Runner-Bridging-Header.h)声明了当前 just_audio 0.10.6 的内部结束通知方法，升级依赖时需复核该方法及末项暂停行为。
+**无缝衔接。** [预排](../../apple/lib/engine/media.dart)和[提交](../../apple/lib/engine/mac_seamless.dart)复核当前曲和下一项的队列身份。仅在队尾补歌时可以复用有效过渡。临近切点拖动、手动进入过渡段时回到原音。[Mac 预加载播放器](../../apple/darwin/PipoSeamless.swift)按实际当前项过滤晚到的结束通知，过渡段和原曲尾共用一个队列位置。[桥接头](../../apple/macos/Runner/Runner-Bridging-Header.h)声明了当前 just_audio 0.10.6 的内部结束通知方法，升级依赖时需复核该方法及末项暂停行为。
 
 **歌词。** [同步时钟](../../apple/lib/player/lyric_clock.dart)供主歌词、底栏和进度预览共用。用当前实际片段映射到原曲时间，保留歌词预滚和点句动画，跳转、暂停、缓冲和换曲时重新校准。Mac 沿用[本地起音分析](../../apple/lib/engine/lyric_alignment.dart)并加强小偏移置信度判断。歌词请求仍使用原有渠道，未增加跨平台检索。
 
@@ -77,7 +77,7 @@
 
 **高速滚轮补充。** 歌单详情收到滚轮或拖动事件时就按设备时间戳和实际位移估算速度，直接更新位置。停滚吸附、键盘跳转和程序动画不参与测速。单次小幅输入保持清晰，大幅跳动可立即触发拖影。连续滚动时约每秒 16 张进入模糊，降至约每秒 9 张以下退出。强度由速度连续映射，方向反转直接跟随。无新输入 40 毫秒后开始淡出，淡出时长为 32 毫秒。开启「减少动态效果」时跳过模糊。唱片架展开后从现有缓存取色，未命中时使用主题色，预绘三种模糊程度的 192 × 120 小纹理。滚动时沿原相机轨迹混合绘制，刻度跟随真实位置，曲目信息最多每 64 毫秒刷新一次，退出时立即同步。门槛为初始调校值。
 
-[主播放器](../../apple/lib/engine.dart)、[音源](../../apple/lib/engine/media.dart)、[无缝衔接](../../apple/lib/engine/mac_seamless.dart)、[歌词对齐](../../apple/lib/engine/lyric_alignment.dart)和 [Mac 原生桥](../../apple/macos/Runner/PipoSeamless.swift)沿用原音质和单播放器。普通队列继续提前解析、排入下一首。当前曲本地可用、有约 25 秒缓冲或剩余部分基本缓冲完成时，可在智能衔接分析之前主动预热下一首。重选同一缓存键且文件正在写入时，新播放项复用已有写入器的字节流和下载进度。正常网络曲目中途等待时，按实际增长速度与剩余时长计算需要的缓冲，原生层复核播放项、等待原因、进度与连续可播范围，单个播放片段最多主动恢复一次。预渲染衔接仍用当前原曲、已合成衔接段、下一首原曲余段顺序播放。
+[主播放器](../../apple/lib/engine.dart)、[音源](../../apple/lib/engine/media.dart)、[无缝衔接](../../apple/lib/engine/mac_seamless.dart)、[歌词对齐](../../apple/lib/engine/lyric_alignment.dart)和 [Mac 原生桥](../../apple/darwin/PipoSeamless.swift)沿用原音质和单播放器。普通队列继续提前解析、排入下一首。当前曲本地可用、有约 25 秒缓冲或剩余部分基本缓冲完成时，可在智能衔接分析之前主动预热下一首。重选同一缓存键且文件正在写入时，新播放项复用已有写入器的字节流和下载进度。正常网络曲目中途等待时，按实际增长速度与剩余时长计算需要的缓冲，原生层复核播放项、等待原因、进度与连续可播范围，单个播放片段最多主动恢复一次。预渲染衔接仍用当前原曲、已合成衔接段、下一首原曲余段顺序播放。
 
 **验证和安装。** Dart 全库分析及最后调整的缓存、歌词调用链分析通过，Swift 与 Mac arm64 Release 编译成功。构建报告 107.8 MB，版本 0.4.34（63）。旧接口和工具链搜索路径有警告。已确认发布包包含在途缓存读取、滚动封面与缓冲恢复代码。按用户要求正常退出原 Pipo，覆盖安装至 `/Applications/Pipo.app` 并打开，新进程已完成启动。主程序和 App.framework 与构建包一致，本地临时签名深度严格校验通过，授权与 Release 配置匹配。未调整音质、音频设备或用户设置。未做更新后的听感对照、网络压测或帧率测量，未运行模拟器或自动化测试。
 
@@ -541,7 +541,7 @@ Mac 的首页、资料库、搜索、音乐口味和设置共用左侧图标栏�
 原 Pipo-Mac 的 Windows 入口已并入本仓库的 [Flutter 工程](../../apple/README.md)。iOS、Android、macOS 和 Windows 共用 `apple/lib/`。旧仓库保留原有历史，后续源码只更新 aiMusic。本文前面的 Windows 独立包记录对应迁移前的版本。
 
 - [原生窗口](../../apple/windows/runner)和[安装入口](../../apple/Install-Windows.cmd)保留应用名、存储目录、Windows 快捷键、WebView2 授权窗口、语音与封面导入。构建入口使用仓库里的共享 Rust 源与同一份 Cargo.lock。Windows 工作流以[未启用的源码模板](../../apple/tool/windows/windows.yml)保留。保留迁入源码的[原许可](../../apple/windows/LICENSE)和[第三方声明](../../apple/THIRD_PARTY_NOTICES.md)。
-- 共享桌面界面中的歌词、翻译与设置按钮同步到 Windows。Windows 播放页队列保留透明抽屉，从迷你条打开时保留小窗。播放预处理在[桌面引擎](../../apple/lib/engine/desktop_seamless.dart)复用，Windows 使用[平台切点](../../apple/lib/engine/windows_seamless.dart)，Mac 仍由原有 PCM 通道提交。
+- 共享桌面界面中的歌词、翻译与设置按钮同步到 Windows。Windows 播放页队列保留透明抽屉，从迷你条打开时保留小窗。播放预处理在[桌面引擎](../../apple/lib/engine/normal_seamless.dart)复用，Windows 使用[平台切点](../../apple/lib/engine/queue_seamless.dart)，Mac 仍由原有 PCM 通道提交。
 - 已离线解析依赖，核对 Windows 插件注册、播放补丁、DLL 路径和平台通道。合并后 `dart analyze --fatal-infos lib`、Git 空白检查、变更的 JSON 及 iOS Info.plist 语法检查通过。按要求只做源码和静态检查，没有构建、运行测试、触发 GitHub Actions 或发布安装程序。上文第 67 版 APK 是合并前的产物。
 - Windows 运行效果尚未实测。后续可按[安装说明](../../apple/docs/windows.md)检查登录恢复、Ctrl+F、歌单封面、播放器和迷你条队列、歌词翻译、切歌与系统媒体控件。Mac 重点核对暂停恢复、拖动和无缝衔接，手机核对扫码返回、音频避让与歌词聚焦。
 
@@ -575,3 +575,29 @@ Mac 的首页、资料库、搜索、音乐口味和设置共用左侧图标栏�
 2. 选择有逐字时间的同一首歌，从迷你条进入播放页，点歌词聚焦并退出。跟唱时看首行、逐字高亮、模糊消退和盘沿。拖动进度时转屏再松手，核对没有误定位。横屏点「返回竖屏」，握直后再旋转。
 3. 在播放页打开全屏队列，滑动浏览、点歌并返回。再从首页迷你条打开小窗，拖动中途取消，核对焦点、唱片和实际曲目。
 4. 设置中进入 QQ 音乐扫码，截图、切出后返回，核对原码与返回手势。播放时切换「允许与其他应用同时播放」，检查耳机断开和中断恢复。进入助手通话，切换听筒与免提，接入耳机，挂断或切后台后重新进入，核对音乐与设备路由。
+
+## 2026 年 12 月 30 日 · 移动端点歌、横屏与智能无缝
+
+### 本轮调整
+
+- [手机横屏](../../apple/lib/player/phone.dart)在系统安全区内放大左下唱片，右侧歌词保持首行锚点，聚焦时唱片下沉并保留可点的盘沿。转场和队列回飞仍以实际唱片为目标。[歌单详情](../../apple/lib/browse/desktop_playlist_detail.dart)将标题放到返回按钮同一行，歌手、时长和专辑上移，短横屏复用紧凑排版。保留竖屏与桌面几何。
+- [唱片架](../../apple/lib/desktop_disc.dart)和[首页](../../apple/lib/browse/home.dart)在移动端按下时记录实际命中的曲目。手势取消、列表更换或新的操作会使旧点击失效。快滑时未缓存的唱片沿用原盘底纹，避免画出另一首歌的封面。
+- [iOS 原生队列](../../apple/darwin/PipoSeamless.swift)按当前播放器、音源和真实条目处理事件，新曲目广播前更新位置。[引擎](../../apple/lib/engine.dart)核对播放事件索引与当前分段，iOS 点播开始推进后再预排邻曲。时长临时为零时使用原生时间锚点及原曲或分段长度。[歌词](../../apple/lib/player/lyric_view.dart)在前台可见且有效进度恢复时唤醒刷新，音源或歌词更换时释放旧的拖动状态。Mac 继续使用原 PCM、暂停恢复和拖动逻辑。
+- 手机普通播放原来只有 A、B 初始均为本地文件才会尝试固定 2.8 秒淡变。现复用[过渡调度](../../apple/lib/engine/normal_seamless.dart)和[选段](../../apple/lib/engine/normal_transition.dart)，沿用同一播放缓存等待在线原曲完成，在缓冲允许时预热下一首。结构可用时结合人声、节奏、和声及响度选择 2.6 至 5.5 秒窗口。资料不足时仍可按已有策略作短淡变。预热复用播放器的下载，不能对已发出的整首请求独立限速。
+- [队列提交](../../apple/lib/engine/queue_seamless.dart)仅在距实际切点 20 至 4 秒时尝试。iOS 用 AVQueuePlayer，Android 在构建目录为 just_audio 0.10.6 接入 [Media3 动态裁剪](../../apple/android/just_audio_patch/com/ryanheise/just_audio/PipoClippingMediaSource.java)，不修改公共插件缓存。两端都检查当前音源、过渡和原曲续播段。换序、关闭开关或临近切点拖动时撤回旧安排。保留单曲循环、连续专辑、杜比、受限格式、准备超时及没有安全窗口时的原音，保留已制作混音的既有逻辑。
+- 手机源码与原生安卓的实际输出链仍有区别。缺少设备日志时无法把这次点歌异常、停滞或听感判定为某一条已证实的设备故障。可分别核对过渡规划、渲染结果、提交和实际进入桥段的运行事件。渲染返回的重叠时长也不能替代实际试听。
+
+### 验证与交付
+
+- 本机已检查 16 个变更 Dart 文件格式，执行 `dart analyze --fatal-infos lib` 和 Git 差异检查。使用本机 iOS 模拟器 SDK 并以 iOS 15 为部署目标检查 Swift 类型，另对 macOS 13 目标做类型检查，均通过，iOS 编译器报告原有 Core Image 内核弃用警告。已核对 iOS、macOS 两个 Runner 的 Sources 各引用共享实现一次。未重启或覆盖正在使用的 Mac Pipo，未动原生安卓工程。
+- [本轮源码 5c070b4](https://github.com/hao-xzh/aiMusic/commit/5c070b42ed55d92b7cdb6e01205bf407b9923c37) 已推送并回读 `aiMusic/main`。本机以 `flutter build apk --release --target-platform android-arm64 --no-pub --build-number=70` 构建。已核对插件生成的输入仅包含一次包装和一次动态切点调用，公共插件源码未改。构建成功后清理了本轮临时构建日志。
+- 本机安卓包 `release-apks/Pipo-Flutter-Xiaomi17Ultra-0.4.34-70-arm64-v8a.apk` 共 77,738,464 字节，应用名 `pipo`，包名 `app.pipo.flutter.preview`，版本 `0.4.34+70`。APK v2 调试签名与 +69 一致，只有 arm64-v8a，ZIP 和 8 个 ELF 库通过 16 KB 对齐核对。Rust 桥与本地既有编译产物一致。Dart 和 DEX 均含切点接口。副本与构建输出逐字节一致，SHA-256 为 `860922d06491582019fdc23350a9d39e8d1c8aa2a627983bc18c3c4eadfbde4c`。
+- 已通知用户指定的远端原发布对话，取得预合并回执。对方已核对 `5c070b4`、原有 iPad 适配和 Apple 后台。歌词、音频引擎与 Xcode 工程可合并，唱片点击及长按处理存在一处冲突，已定位兼容方案。远端需要用户在原对话确认内测组，当前仍是 1.0.2（102）内测，计划的 1.0.3（103）尚未归档或上传。此处记录发送与预合并结果，不能据此认定新构建可安装。
+- 本机未运行自动化测试、模拟器或真机，未做 iOS、macOS 或 Windows 整包构建，未操作 App Store 审核或外测。安卓覆盖安装、录音与播放路由、横屏实际效果、逐字刷新、切点听感与 iPad 合并后的表现需要设备复核。
+
+### 设备复核路径
+
+1. 在小米 17 Ultra 覆盖安装 +70。iPhone 与 iPad 使用含本批修复的 TestFlight 版本。先播 B，在首页、歌单和队列分别点 A，再试快滑后点盘与连续点 A、C。核对实际声音、标题、封面、队列高亮、歌词和系统正在播放是否指向最后点中的曲目。
+2. 在有逐字歌词的曲目上切后台再返回，试缓冲恢复、暂停后前后拖动、拖歌词时切歌。检查逐字高亮和首行锚点是否继续前进。iPad 同时核对横竖屏切换和长按菜单。
+3. iPhone 和安卓手机横屏进入资料库的歌单详情，检查标题、歌手、时长及专辑与唱片的距离。进入播放页，检查左下唱片、右侧歌词和底部控制。点盘进入并退出歌词聚焦，打开队列点歌，再收起播放器，检查飞入与反向落点。
+4. 在「设置 → 播放」开启「智能无缝接歌」，选三首不同专辑、支持拼接的普通立体声歌曲。分别从在线首播和缓存开始，让歌曲自然连续播放。听前后两个切点，核对过渡、下一首原声和歌词。再单独试曲尾改队列、手动点下一首、拖过切点及关闭开关，确认不会播到旧过渡或漏掉原曲尾部。
