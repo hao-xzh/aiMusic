@@ -1,5 +1,5 @@
 import { pwaInvoke } from "./api";
-import type { AiConfigPublic, LyricData, PlaylistInfo, TrackInfo, UserProfile } from "@/lib/tauri";
+import type { AiConfigPublic, LyricData, PlaylistInfo, TrackInfo, UserProfile } from "@/lib/pwa/bridge-types";
 
 export type NativeTrack = {
   id: string; neteaseId?: number; title: string; artist: string; album: string;

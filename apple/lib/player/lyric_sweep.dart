@@ -1,0 +1,488 @@
+part of '../player.dart';
+
+// As in NativeRowSweepBand, each visual line has one continuous front. Word
+// and letter transforms never change the location or timing of that front.
+class _SweepStep {
+  const _SweepStep(this.start, this.end, this.from, this.to);
+  final int start, end;
+  final double from, to;
+
+  double at(int time) =>
+      from + (to - from) * ((time - start) / (end - start)).clamp(0.0, 1.0);
+}
+
+typedef _SweepCell = ({int start, int end, double edge, double lead});
+
+class _SweepBand {
+  _SweepBand(
+    this.bounds,
+    this.rtl,
+    this.feather,
+    List<_SweepCell> cells,
+    this.ink,
+  ) {
+    cells.sort((a, b) => a.start.compareTo(b.start));
+    for (var i = 0; i < cells.length;) {
+      final start = cells[i].start;
+      var furthest = cells[i++];
+      var end = furthest.end;
+      while (i < cells.length && cells[i].start == start) {
+        final cell = cells[i++];
+        if (cell.edge > furthest.edge) furthest = cell;
+        end = math.max(end, cell.end);
+      }
+      final from = steps.lastOrNull?.at(start) ?? rest;
+      final to = i == cells.length
+          ? finish + feather
+          : furthest.edge + feather * furthest.lead;
+      steps.add(
+        _SweepStep(start, math.max(start + 1, end), from, math.max(from, to)),
+      );
+    }
+  }
+
+  final Rect bounds;
+  final bool rtl;
+  final double feather;
+  final List<_LyricInk> ink;
+  final steps = <_SweepStep>[];
+  double get rest => rtl ? -bounds.right : bounds.left;
+  double get finish => rtl ? -bounds.left : bounds.right;
+
+  double frontAt(int time) {
+    var low = 0, high = steps.length;
+    while (low + 1 < high) {
+      final middle = (low + high) ~/ 2;
+      if (steps[middle].start <= time) {
+        low = middle;
+      } else {
+        high = middle;
+      }
+    }
+    return steps[low].at(time);
+  }
+
+  ui.Image? _atlas;
+  double _density = 0;
+  Object _maskId = Object();
+
+  // Pack independently moving pieces with clear bearings into one mask. Both
+  // renderers sample the same ink and baseline, including before/after a word.
+  ui.Image atlas(_LyricFragment fragment, double density) {
+    if (_density == density && _atlas != null) return _atlas!;
+    dispose();
+    _density = density;
+    _maskId = Object();
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(density);
+    final style = fragment.inkStyle.copyWith(height: 1.7);
+    final pad = (fragment.scaler.scale(fragment.font) * .18 * density).ceil();
+    var x = 0, height = 1;
+    for (final piece in ink) {
+      final painter = TextPainter(
+        text: TextSpan(text: piece.text, style: style),
+        textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+        textScaler: fragment.scaler,
+        maxLines: 1,
+      )..layout();
+      final w = (painter.width * density).ceil() + pad * 2;
+      final h = (painter.height * density).ceil() + 2;
+      final baseline = painter.computeDistanceToActualBaseline(
+        TextBaseline.alphabetic,
+      );
+      piece.source = Rect.fromLTWH(x.toDouble(), 0, w.toDouble(), h.toDouble());
+      piece.target = Rect.fromLTWH(
+        (rtl ? piece.box.right - painter.width : piece.box.left) -
+            pad / density,
+        piece.baseline - baseline - 1 / density,
+        w / density,
+        h / density,
+      );
+      painter.paint(canvas, Offset((x + pad) / density, 1 / density));
+      painter.dispose();
+      x += w;
+      height = math.max(height, h);
+    }
+    final picture = recorder.endRecording();
+    try {
+      return _atlas = picture.toImageSync(x, height);
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  Future<ui.Image> mask(Object id) async {
+    final atlas = _atlas;
+    if (atlas == null || id != _maskId) throw Exception('Lyric layout expired');
+    return atlas.clone();
+  }
+
+  void dispose() {
+    _atlas?.dispose();
+    _atlas = null;
+  }
+}
+
+const _lyricEase = Cubic(.25, .1, .25, 1);
+const _lineSwitch = Cubic(.42, 0, .58, 1);
+const _wordEase = Cubic(0, 0, .58, 1);
+const _slowAttack = Cubic(.2, .4, .58, 1);
+const _slowRelease = Cubic(.3, 0, .58, 1);
+
+class _LyricInk {
+  _LyricInk(
+    this.text,
+    this.box,
+    this.baseline,
+    this.word, {
+    this.slowStart,
+    this.duration = 0,
+    this.ordinal = 0,
+    this.units = 1,
+  });
+
+  final String text;
+  final Rect box;
+  final double baseline;
+  final _Word word;
+  final int? slowStart;
+  final int duration, ordinal, units;
+  late Rect source, target;
+
+  // Return the transformed mask bounds and the independent glow/HDR envelope.
+  (Rect, double) pose(int time, bool animate) {
+    if (!animate) return (target, 0);
+    final elapsed = time - word.start;
+    if (slowStart == null) {
+      final t = (elapsed / math.max(1000, word.end - word.start)).clamp(
+        0.0,
+        1.0,
+      );
+      return (target.translate(0, -2 * _wordEase.transform(t)), 0);
+    }
+    final base = (elapsed / 600).clamp(0.0, 1.0);
+    final stagger = duration * .4 * ordinal / units;
+    final t = (time - slowStart! - stagger) / duration;
+    final phase = t.clamp(0.0, 1.0);
+    final emphasis = phase < .5
+        ? _slowAttack.transform(phase * 2)
+        : 1 - _slowRelease.transform(phase * 2 - 1);
+    final lift = math.sin(math.pi * (t / 1.4).clamp(0.0, 1.0));
+    // Android uses a fixed 22 px motion reference, independent of text size.
+    final dx = 22 * .015 * emphasis * (ordinal - (units - 1) / 2);
+    final dy =
+        -2 * base * base * (3 - 2 * base) -
+        22 * (.05 * lift + .0125 * emphasis);
+    final zoom = 1 + .05 * emphasis;
+    final center = box.center;
+    final origin = center + (target.topLeft - center) * zoom + Offset(dx, dy);
+    return (origin & (target.size * zoom), emphasis);
+  }
+}
+
+int _sweepLength(String text) =>
+    text.replaceAll(_lyricWhitespace, '').runes.length;
+
+List<_SweepBand> _sweepBands(_LyricFragment fragment) {
+  final result = <_SweepBand>[];
+  final em = fragment.scaler.scale(fragment.font);
+  final painter = fragment.painter;
+  final metrics = painter.computeLineMetrics();
+  if (metrics.isEmpty) return result;
+  var cells = <_SweepCell>[];
+  var pieces = <_LyricInk>[];
+  var bounds = Rect.zero;
+  var rtl = false;
+  void finish() {
+    if (cells.isEmpty) return;
+    result.add(_SweepBand(bounds, rtl, em * .8, cells, pieces));
+    cells = <_SweepCell>[];
+    pieces = <_LyricInk>[];
+  }
+
+  for (final token in fragment.selections) {
+    final word = token.word;
+    final visible = fragment.displayText.substring(
+      token.textStart,
+      token.textEnd,
+    );
+    final length = _sweepLength(visible);
+    final units = visible.characters.where((c) => c.trim().isNotEmpty).length;
+    var ordinal = 0;
+    for (final part in token.parts.isEmpty ? [token] : token.parts) {
+      final timing = part.word;
+      final duration = timing.end - timing.start;
+      final displayed = fragment.displayText.substring(
+        part.textStart,
+        part.textEnd,
+      );
+      final slow =
+          fragment.role == 0 &&
+          duration >= 1000 &&
+          part.sourceText.trimRight().characters.length <= 7;
+      final lead = length >= 1 && length <= 2
+          ? .5
+          : _sweepLength(displayed) < 3
+          ? .25
+          : .12;
+      var offset = part.textStart;
+      var start = offset, end = offset;
+      var area = Rect.zero;
+      var isRtl = false;
+      final letters = <(String, Rect, int)>[];
+      void addRun() {
+        if (area.isEmpty) return;
+        final row = metrics.firstWhere(
+          (m) => area.center.dy <= m.baseline + m.descent,
+          orElse: () => metrics.last,
+        );
+        // Match Android's shaped advance where it extends past the ink.
+        // An upstream caret keeps a wrapped run's end on its own row.
+        final caret = painter.getOffsetForCaret(
+          TextPosition(offset: end, affinity: TextAffinity.upstream),
+          Rect.zero,
+        );
+        final inkEdge = isRtl ? area.left : area.right;
+        final advanceEdge =
+            caret.dy >= row.baseline - row.ascent - 1 &&
+                caret.dy <= row.baseline + row.descent &&
+                (caret.dx - inkEdge).abs() <= em
+            ? caret.dx
+            : inkEdge;
+        final sweepArea = isRtl
+            ? Rect.fromLTRB(
+                math.min(area.left, advanceEdge),
+                area.top,
+                area.right,
+                area.bottom,
+              )
+            : Rect.fromLTRB(
+                area.left,
+                area.top,
+                math.max(area.right, advanceEdge),
+                area.bottom,
+              );
+        if (cells.isNotEmpty &&
+            (isRtl != rtl ||
+                (area.center.dy - bounds.center.dy).abs() > em * .5)) {
+          finish();
+        }
+        rtl = isRtl;
+        bounds = cells.isEmpty ? sweepArea : bounds.expandToInclude(sweepArea);
+        cells.add((
+          start: timing.start,
+          end: timing.end,
+          edge: rtl ? -sweepArea.left : sweepArea.right,
+          lead: lead,
+        ));
+        final baseline = row.baseline;
+        if (slow && letters.isNotEmpty) {
+          for (final (letter, box, index) in letters) {
+            pieces.add(
+              _LyricInk(
+                letter,
+                box,
+                baseline,
+                word,
+                slowStart: timing.start,
+                duration: duration,
+                ordinal: index,
+                units: math.max(1, units),
+              ),
+            );
+          }
+        } else {
+          pieces.add(
+            _LyricInk(
+              fragment.displayText.substring(start, end),
+              area,
+              baseline,
+              word,
+            ),
+          );
+        }
+        area = Rect.zero;
+        letters.clear();
+      }
+
+      // A single ordinary run can be measured whole, preserving ligatures
+      // even when a font provides no box for one constituent character.
+      final trimmed = displayed.trim();
+      if (trimmed.isEmpty) continue;
+      if (!slow) {
+        start = part.textStart + displayed.length - displayed.trimLeft().length;
+        end = start + trimmed.length;
+        final boxes = trimmed == displayed
+            ? part.boxes
+            : painter.getBoxesForSelection(
+                TextSelection(baseOffset: start, extentOffset: end),
+                boxHeightStyle: ui.BoxHeightStyle.max,
+              );
+        if (boxes.length == 1 && !boxes.first.toRect().isEmpty) {
+          area = boxes.first.toRect();
+          isRtl = boxes.first.direction == TextDirection.rtl;
+          addRun();
+          ordinal += trimmed.characters
+              .where((c) => c.trim().isNotEmpty)
+              .length;
+          continue;
+        }
+      }
+
+      // Measure the shaped paragraph only while preparing the plan. Spaces
+      // advance the next onset but never move the previous syllable's target.
+      for (final letter in displayed.characters) {
+        final first = offset;
+        offset += letter.length;
+        if (letter.trim().isEmpty) continue;
+        final boxes = painter.getBoxesForSelection(
+          TextSelection(baseOffset: first, extentOffset: offset),
+          boxHeightStyle: ui.BoxHeightStyle.max,
+        );
+        final index = ordinal++;
+        if (boxes.isEmpty) continue;
+        final box = boxes.first.toRect();
+        if (box.isEmpty) continue;
+        final reverse = boxes.first.direction == TextDirection.rtl;
+        if (!area.isEmpty &&
+            (reverse != isRtl ||
+                (box.center.dy - area.center.dy).abs() > em * .5)) {
+          addRun();
+        }
+        isRtl = reverse;
+        if (area.isEmpty) start = first;
+        end = offset;
+        area = area.isEmpty ? box : area.expandToInclude(box);
+        if (slow) letters.add((letter, box, index));
+      }
+      addRun();
+    }
+  }
+  finish();
+  return result;
+}
+
+const _sweepStops = <double>[0, .24, .48, .76, 1];
+final _sweepGlowBlur = ui.ImageFilter.blur(sigmaX: 5, sigmaY: 5);
+
+void _paintTimedLine(
+  Canvas canvas,
+  _LyricFragment fragment,
+  Offset origin,
+  int position,
+  _CoverPalette palette,
+  double restAlpha,
+  double focus,
+  List<PipoHdrLyricGlyph>? glyphs,
+  double scale, {
+  required bool animate,
+}) {
+  final foreground = palette.foreground;
+  final sung = foreground.withValues(
+    alpha: ui.lerpDouble(restAlpha, 1, focus)!,
+  );
+  final unsung = foreground.withValues(
+    alpha: ui.lerpDouble(restAlpha, .5, focus)!,
+  );
+  final accent = palette.accent;
+  final tint = _mixCoverColor(
+    foreground,
+    accent.withValues(alpha: 1),
+    .4 * accent.a * focus,
+  );
+  Color at(double stop, double strength) => _mixCoverColor(
+    foreground,
+    tint,
+    strength,
+  ).withValues(alpha: ui.lerpDouble(sung.a, unsung.a, stop)!);
+  final bands = fragment.bands;
+  if (bands.isEmpty) {
+    fragment.tinted(sung).paint(canvas, origin);
+    return;
+  }
+  final paint = Paint()..filterQuality = FilterQuality.low;
+  Paint? glowPaint;
+  for (final band in bands) {
+    final image = band.atlas(fragment, scale);
+    final front = band.frontAt(position);
+    final direction = band.rtl ? -1.0 : 1.0;
+    final start = origin.dx + (front - band.feather) * direction;
+    final end = origin.dx + front * direction;
+    final done = front >= band.finish + band.feather - .001;
+    final future = front <= band.rest;
+    final rect = band.bounds.shift(origin).inflate(band.feather * .6 + 5);
+    // Compose the glyphs first. The stationary gradient then coats all the
+    // moving letters exactly once, with no seams between timing fragments.
+    final coating = Paint()..filterQuality = FilterQuality.low;
+    if (done || future || focus <= 0) {
+      coating.colorFilter = ColorFilter.mode(
+        done ? sung : unsung,
+        BlendMode.srcIn,
+      );
+    } else {
+      coating.shader = ui.Gradient.linear(
+        Offset(start, rect.top),
+        Offset(end, rect.top),
+        [sung, at(.24, .42), at(.48, 1), at(.76, .42), unsung],
+        _sweepStops,
+      );
+    }
+    final poses = <(Rect, double)>[];
+    for (final piece in band.ink) {
+      final (target, emphasis) = piece.pose(position, animate);
+      final dst = target.shift(origin);
+      poses.add((dst, emphasis));
+      final glow = .4 * emphasis * focus;
+      if (glow > .004) {
+        canvas.drawImageRect(
+          image,
+          piece.source,
+          dst,
+          (glowPaint ??= Paint()..imageFilter = _sweepGlowBlur)
+            ..color = Colors.white.withValues(alpha: glow),
+        );
+      }
+    }
+    final ramp = coating.shader != null;
+    if (ramp) canvas.saveLayer(rect, Paint());
+    for (var i = 0; i < band.ink.length; i++) {
+      final piece = band.ink[i];
+      final (dst, emphasis) = poses[i];
+      canvas.drawImageRect(image, piece.source, dst, ramp ? paint : coating);
+      if (glyphs == null ||
+          focus <= .001 ||
+          future ||
+          (band.rtl ? dst.right <= end : dst.left >= end)) {
+        continue;
+      }
+      final ratio = dst.width / piece.source.width;
+      final atlasBounds =
+          (dst.topLeft - piece.source.topLeft * ratio) &
+          Size(image.width * ratio, image.height * ratio);
+      final id = band._maskId;
+      glyphs.add(
+        PipoHdrLyricGlyph(
+          id: id,
+          mask: () => band.mask(id),
+          bounds: atlasBounds,
+          opacity: focus,
+          completed: const [],
+          sweeps: [
+            PipoHdrLyricSweep(
+              rect: dst,
+              edge: (start + end) / 2,
+              feather: band.feather / 2,
+              rtl: band.rtl,
+              emphasis: emphasis,
+              tint: tint,
+            ),
+          ],
+        ),
+      );
+    }
+    if (ramp) {
+      canvas.drawRect(rect, coating..blendMode = BlendMode.srcIn);
+      canvas.restore();
+    }
+  }
+}

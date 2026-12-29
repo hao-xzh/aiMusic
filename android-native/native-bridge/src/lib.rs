@@ -1,4 +1,4 @@
-use jni::objects::{JObject, JString};
+use jni::objects::{JObject, JString, JValue};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use serde_json::{json, Value};
@@ -14,8 +14,36 @@ use tokio::runtime::Runtime;
 mod ai;
 mod audio;
 mod netease;
-
+mod studio_transform;
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn Java_app_pipo_nativeapp_data_studio_local_LocalStudioNative_transformNative(
+    mut env: JNIEnv, _this: JObject, args_json: JString,
+) -> jstring {
+    let args: Value = match env.get_string(&args_json).ok().and_then(|s| serde_json::from_str(&s.to_string_lossy()).ok()) {
+        Some(args) => args,
+        None => return string_or_null(&mut env, &json!({"ok":false,"message":"Invalid mobile audio request"}).to_string()),
+    };
+    let id = args["request_id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() { return string_or_null(&mut env, &json!({"ok":false,"message":"Missing request identity"}).to_string()); }
+    let cancelled = audio_feature_cancellation(&id);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| studio_transform::transform(&args, &cancelled)));
+    finish_audio_feature(&id);
+    let out = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"ok":false,"message":error.to_string()}),
+        Err(_) => json!({"ok":false,"message":"Native audio processing failed"}),
+    };
+    string_or_null(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_pipo_nativeapp_data_studio_local_LocalStudioNative_cancelNative(
+    mut env: JNIEnv, _this: JObject, request_id: JString,
+) {
+    if let Ok(id) = env.get_string(&request_id) { cancel_audio_feature(&id.to_string_lossy()); }
+}
 const RETIRED_AUDIO_FEATURE_REQUESTS: usize = 128;
 
 #[derive(Default)]
@@ -133,6 +161,81 @@ pub extern "system" fn Java_app_pipo_nativeapp_data_JsonRustPipoBridge_invokeNat
             )),
         };
     string_or_null(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_pipo_nativeapp_data_JsonRustPipoBridge_invokeToolChatNative(
+    mut env: JNIEnv,
+    _this: JObject,
+    args_json: JString,
+    on_text: JObject,
+) -> jstring {
+    let args = match env.get_string(&args_json) {
+        Ok(s) => serde_json::from_str::<Value>(&s.to_string_lossy()).unwrap_or(Value::Null),
+        Err(e) => return string_or_null(&mut env, &error_json(format!("read args: {e}"))),
+    };
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_tool_chat(
+            args,
+            Some(&mut |update| {
+                // Typed transport events keep native tool activity separate from model prose.
+                let update = serde_json::to_string(&update)?;
+                let active = env.with_local_frame(2, |env| -> jni::errors::Result<bool> {
+                    let text = JObject::from(env.new_string(&update)?);
+                    env.call_method(
+                        &on_text,
+                        "test",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&text)],
+                    )?
+                    .z()
+                })?;
+                anyhow::ensure!(active, "工具模型请求已取消");
+                Ok(())
+            }),
+        )
+    })) {
+        Ok(out) => out,
+        Err(payload) => error_json(format!(
+            "native panic in ai_chat_tools: {}",
+            panic_payload_message(payload)
+        )),
+    };
+    if env.exception_check().unwrap_or(false) {
+        return std::ptr::null_mut();
+    }
+    string_or_null(&mut env, &out)
+}
+
+fn dispatch_tool_chat(args: Value, on_text: Option<ai::openai_compat::TextSink<'_>>) -> String {
+    // Kotlin owns the schema and multi-turn loop. Native sends one model stage.
+    let (key, base_url, model, reasoning, diagnostics) = active_chat_request("ai_chat_tools", &args);
+    let messages = args.get("messages").cloned().unwrap_or_else(|| json!([]));
+    let tools = args.get("tools").cloned().unwrap_or_else(|| json!([]));
+    let temperature = args
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.7) as f32;
+    let max_tokens = args
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024) as u32;
+    run_ai_json(diagnostics, async move {
+        let key = key.ok_or_else(|| anyhow::anyhow!("missing API key"))?;
+        let base_url = base_url.ok_or_else(|| anyhow::anyhow!("missing API base URL"))?;
+        ai::openai_compat::chat_tools(
+            &key,
+            &base_url,
+            &model,
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            reasoning,
+            on_text,
+        )
+        .await
+    })
 }
 
 fn dispatch(command: &str, args: Value) -> String {
@@ -371,13 +474,6 @@ fn dispatch(command: &str, args: Value) -> String {
                 Ok(json!({ "ok": ok }))
             })
         }
-        "audio_cache_set_max_mb" => {
-            let mb = args.get("mb").and_then(Value::as_i64).unwrap_or(2048);
-            match audio_store().set_max_mb(mb) {
-                Ok(()) => "null".to_string(),
-                Err(e) => error_json(e.to_string()),
-            }
-        }
         "audio_cache_clear" => match audio_store().clear_cache() {
             Ok(()) => "null".to_string(),
             Err(e) => error_json(e.to_string()),
@@ -390,15 +486,7 @@ fn dispatch(command: &str, args: Value) -> String {
         },
         "audio_get_features" => {
             let track_id = args.get("trackId").and_then(Value::as_i64).unwrap_or(0);
-            let url = args
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let cache_bytes = args
-                .get("cacheBytes")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let source = audio_source(&args);
             let request_id = args
                 .get("requestId")
                 .and_then(Value::as_str)
@@ -415,7 +503,120 @@ fn dispatch(command: &str, args: Value) -> String {
             );
             let output = run_json(async move {
                 audio_store()
-                    .features_json(track_id, url, cache_bytes, &control)
+                    .features_json(track_id, source, &control)
+                    .await
+            });
+            finish_audio_feature(&request_id);
+            output
+        }
+        "audio_get_structure" => {
+            let track_id = args.get("trackId").and_then(Value::as_i64).unwrap_or(0);
+            let source = audio_source(&args);
+            let request_id = args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let max_work_ms = args
+                .get("maxWorkMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .clamp(1, 30_000);
+            let control = audio::AnalysisControl::new(
+                audio_feature_cancellation(&request_id),
+                Duration::from_millis(max_work_ms),
+            );
+            let output = run_json(async move {
+                audio_store()
+                    .structure_json(track_id, source, &control)
+                    .await
+            });
+            finish_audio_feature(&request_id);
+            output
+        }
+        "audio_render_splice" => {
+            let request_id = args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            // 整首 B 的解码 + 写盘：给到 90s。
+            let max_work_ms = args
+                .get("maxWorkMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(90_000)
+                .clamp(1, 90_000);
+            let control = audio::AnalysisControl::new(
+                audio_feature_cancellation(&request_id),
+                Duration::from_millis(max_work_ms),
+            );
+            let splice_args = args.clone();
+            let output = run_json(async move {
+                audio_store().render_splice_json(splice_args, &control).await
+            });
+            finish_audio_feature(&request_id);
+            output
+        }
+        "audio_decode_window" => {
+            // 人声分离用的窗口解码：{deck:{trackId,url,path?,startMs,gapless,gain}, endMs, outputPath}。
+            let request_id = args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let control = audio::AnalysisControl::new(
+                audio_feature_cancellation(&request_id),
+                Duration::from_millis(60_000),
+            );
+            let window_args = args.clone();
+            let output = run_json(async move {
+                audio_store().decode_window_json(window_args, &control).await
+            });
+            finish_audio_feature(&request_id);
+            output
+        }
+        "audio_edit_stem" => {
+            let request_id = args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let max_work_ms = args
+                .get("maxWorkMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .clamp(1, 30_000);
+            let cancelled = if request_id.is_empty() {
+                Arc::new(AtomicBool::new(false))
+            } else {
+                audio_feature_cancellation(&request_id)
+            };
+            let control = audio::AnalysisControl::new(cancelled, Duration::from_millis(max_work_ms));
+            let output = run_json(async move { audio::edit_stem_json(args, &control) });
+            if !request_id.is_empty() {
+                finish_audio_feature(&request_id);
+            }
+            output
+        }
+        "audio_render_transition" => {
+            let request_id = args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let max_work_ms = args
+                .get("maxWorkMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .clamp(1, 30_000);
+            let control = audio::AnalysisControl::new(
+                audio_feature_cancellation(&request_id),
+                Duration::from_millis(max_work_ms),
+            );
+            let render_args = args.clone();
+            let output = run_json(async move {
+                audio_store()
+                    .render_transition_json(render_args, &control)
                     .await
             });
             finish_audio_feature(&request_id);
@@ -446,18 +647,43 @@ fn dispatch(command: &str, args: Value) -> String {
             }
         }
         "ai_get_config" => {
-            let cfg = ai_store().snapshot();
+            let mut cfg = ai_store().snapshot();
+            let provider = cfg.provider;
+            let slot = slot_mut(&mut cfg, provider);
+            let chat_protocol = match slot.android_model_capability(provider, &slot.model).protocol {
+                ai::config::ReasoningProtocol::Responses => "responses",
+                _ => "chat_completions",
+            };
             let providers = vec![
                 provider_view(ai::config::Provider::Deepseek, &cfg.deepseek),
                 provider_view(ai::config::Provider::Openai, &cfg.openai),
-                provider_view(ai::config::Provider::XiaomiMimo, &cfg.xiaomi_mimo),
                 provider_view(ai::config::Provider::Custom, &cfg.custom),
             ];
             json!({
                 "activeProvider": provider_key(cfg.provider),
+                "activeChatProtocol": chat_protocol,
                 "providers": providers
             })
             .to_string()
+        }
+        "ai_live_credentials" => {
+            let cfg = ai_store().snapshot();
+            if cfg.provider != ai::config::Provider::Openai {
+                error_json("当前服务商不支持实时通话".to_string())
+            } else if cfg.openai.model.trim().is_empty() {
+                error_json("请先配置 OpenAI 模型".to_string())
+            } else {
+                match cfg
+                    .openai
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                {
+                    Some(api_key) => json!({ "apiKey": api_key }).to_string(),
+                    None => error_json("请先在 AI 设置中填写 OpenAI API Key".to_string()),
+                }
+            }
         }
         "ai_set_api_key" => {
             let provider = args
@@ -517,6 +743,37 @@ fn dispatch(command: &str, args: Value) -> String {
                 Err(e) => error_json(e),
             }
         }
+        "ai_set_base_url" => {
+            let provider = args["provider"].as_str().unwrap_or_default();
+            let base_url = args["baseUrl"].as_str().unwrap_or_default();
+            let result = parse_provider(provider).and_then(|provider| {
+                if provider != ai::config::Provider::Custom {
+                    return Err("只能修改自定义服务商的接口地址".into());
+                }
+                let base_url = ai::config::normalize_base_url(base_url)?;
+                ai_store()
+                    .update(|cfg| cfg.custom.base_url = Some(base_url))
+                    .map_err(|error| error.to_string())
+            });
+            match result {
+                Ok(()) => "null".to_string(),
+                Err(error) => error_json(error),
+            }
+        }
+        "ai_set_reasoning_effort" => {
+            let provider = args["provider"].as_str().unwrap_or_default();
+            let result = parse_provider(provider).and_then(|provider| {
+                let effort = serde_json::from_value(args["effort"].clone())
+                    .map_err(|_| "无效的思考强度".to_string())?;
+                ai_store()
+                    .try_update(|cfg| slot_mut(cfg, provider).set_reasoning_effort(provider, effort))
+                    .map_err(|error| error.to_string())
+            });
+            match result {
+                Ok(()) => "null".to_string(),
+                Err(error) => error_json(error),
+            }
+        }
         "ai_list_models" => {
             let provider = args
                 .get("provider")
@@ -531,25 +788,125 @@ fn dispatch(command: &str, args: Value) -> String {
                 Err(e) => error_json(e),
             }
         }
-        "ai_ping" => run_json(async {
-            let (key, base_url, model) = ai_store().active();
-            let key = key.ok_or_else(|| anyhow::anyhow!("missing API key"))?;
-            let base_url = base_url.ok_or_else(|| anyhow::anyhow!("missing API base URL"))?;
-            let reply = ai::openai_compat::chat(
-                &key,
-                &base_url,
-                &model,
-                &[ai::openai_compat::ChatMessage {
-                    role: "user".to_string(),
-                    content: "Say a very short hello as a music DJ.".to_string(),
-                }],
-                0.8,
-                80,
-            )
-            .await?;
-            Ok(json!(reply))
-        }),
+        "ai_fetch_models" => {
+            // 向服务商拉最新模型列表（OpenAI 兼容 GET /models）；写死的 known_models 只是兜底，
+            // 不拉的话模型退役/上新都看不到（2026-10-28 用户反馈）。
+            let provider = args
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match parse_provider(provider) {
+                Err(e) => error_json(e),
+                Ok(provider) => run_json(async move {
+                    let mut cfg = ai_store().snapshot();
+                    let slot = slot_mut(&mut cfg, provider).clone();
+                    let key = slot
+                        .api_key
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("还没填 API Key"))?;
+                    let base_url = ai::config::effective_base_url(provider, &slot)
+                        .ok_or_else(|| anyhow::anyhow!("还没填接口地址"))?;
+                    let catalog_requested = provider == ai::config::Provider::Openai
+                        && base_url == ai::config::default_base_url(provider);
+                    let documentation_requested = provider == ai::config::Provider::Deepseek
+                        && base_url == ai::config::default_base_url(provider);
+                    let (remote, catalog, documentation) = tokio::join!(
+                        ai::remote_models::fetch_provider_models(&key, &base_url, provider),
+                        async {
+                            if catalog_requested {
+                                ai::remote_models::fetch_openai_catalog().await.ok()
+                            } else {
+                                None
+                            }
+                        },
+                        async {
+                            if documentation_requested {
+                                ai::remote_models::fetch_deepseek_documentation().await.ok()
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    let remote = remote?;
+                    let capability_refresh_incomplete = remote.iter().any(|model| {
+                        model.reasoning.as_ref().map_or(true, |reasoning| !reasoning.efforts_declared)
+                            && (catalog_requested && catalog.is_none()
+                                || documentation_requested && documentation.as_ref()
+                                    .map_or(true, |documentation| documentation.refresh_incomplete_for(&model.id)))
+                    });
+                    let ids: Vec<String> = remote.iter().map(|model| model.id.clone()).collect();
+                    let fetched_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    ai_store().try_update(|cfg| {
+                        let current = slot_mut(cfg, provider);
+                        anyhow::ensure!(
+                            current.api_key == slot.api_key
+                                && ai::config::effective_base_url(provider, current).as_deref() == Some(base_url.as_str()),
+                            "账号或接口地址已变化，请重新刷新模型"
+                        );
+                        let capabilities = remote.iter().filter_map(|model| {
+                            online_model_capability(provider, current, model, catalog.as_ref(), documentation.as_ref(), &base_url, fetched_at)
+                        }).collect();
+                        current.import_android_model_capabilities(provider, &base_url, capabilities)
+                    })?;
+                    let known = ai::config::known_models(provider);
+                    // 已知模型按原顺序排前面（带中文说明），其余按字母序。
+                    let mut ordered: Vec<String> = known
+                        .iter()
+                        .map(|(id, _)| id.to_string())
+                        .filter(|id| ids.contains(id))
+                        .collect();
+                    let mut rest: Vec<String> = ids
+                        .iter()
+                        .filter(|id| !ordered.contains(id))
+                        .cloned()
+                        .collect();
+                    rest.sort();
+                    ordered.extend(rest);
+                    let models: Vec<Value> = ordered
+                        .iter()
+                        .map(|id| {
+                            let label = known
+                                .iter()
+                                .find(|(k, _)| k == id)
+                                .map(|(_, l)| l.to_string())
+                                .unwrap_or_else(|| id.clone());
+                            json!({ "id": id, "label": label })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "models": models, "fetchedAtMs": fetched_at, "baseUrl": base_url,
+                        "capabilityRefreshIncomplete": capability_refresh_incomplete,
+                    }))
+                }),
+            }
+        }
+        "ai_ping" => {
+            let (key, base_url, model, reasoning, diagnostics) = active_chat_request(command, &args);
+            run_ai_json(diagnostics, async move {
+                let key = key.ok_or_else(|| anyhow::anyhow!("missing API key"))?;
+                let base_url = base_url.ok_or_else(|| anyhow::anyhow!("missing API base URL"))?;
+                let reply = ai::openai_compat::chat(
+                    &key,
+                    &base_url,
+                    &model,
+                    &[ai::openai_compat::ChatMessage {
+                        role: "user".to_string(),
+                        content: "Say a very short hello as a music DJ.".to_string(),
+                    }],
+                    0.8,
+                    80,
+                    reasoning,
+                )
+                .await?;
+                Ok(json!(reply))
+            })
+        }
         "ai_chat" => {
+            let (key, base_url, model, reasoning, diagnostics) = active_chat_request(command, &args);
             let system = args
                 .get("system")
                 .and_then(Value::as_str)
@@ -564,8 +921,7 @@ fn dispatch(command: &str, args: Value) -> String {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.8) as f32;
             let max_tokens = args.get("maxTokens").and_then(Value::as_u64).unwrap_or(400) as u32;
-            run_json(async move {
-                let (key, base_url, model) = ai_store().active();
+            run_ai_json(diagnostics, async move {
                 let key = key.ok_or_else(|| anyhow::anyhow!("missing API key"))?;
                 let base_url = base_url.ok_or_else(|| anyhow::anyhow!("missing API base URL"))?;
                 let mut messages = Vec::new();
@@ -586,42 +942,13 @@ fn dispatch(command: &str, args: Value) -> String {
                     &messages,
                     temperature,
                     max_tokens,
+                    reasoning,
                 )
                 .await?;
                 Ok(json!(reply))
             })
         }
-        "ai_chat_tools" => {
-            // 原生 tool-calling 传输：Kotlin 侧驱动多轮循环，这里只发一轮。
-            // 入参 messages / tools 是原始 JSON 数组（schema 归 Kotlin 所有），
-            // 出参把 choices[0].message 原样回传（content + tool_calls）。
-            let messages = args.get("messages").cloned().unwrap_or_else(|| json!([]));
-            let tools = args.get("tools").cloned().unwrap_or_else(|| json!([]));
-            let temperature = args
-                .get("temperature")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.7) as f32;
-            let max_tokens = args
-                .get("maxTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(1024) as u32;
-            run_json(async move {
-                let (key, base_url, model) = ai_store().active();
-                let key = key.ok_or_else(|| anyhow::anyhow!("missing API key"))?;
-                let base_url = base_url.ok_or_else(|| anyhow::anyhow!("missing API base URL"))?;
-                let message = ai::openai_compat::chat_tools(
-                    &key,
-                    &base_url,
-                    &model,
-                    messages,
-                    tools,
-                    temperature,
-                    max_tokens,
-                )
-                .await?;
-                Ok(message)
-            })
-        }
+        "ai_chat_tools" => dispatch_tool_chat(args, None),
         "ai_embed" => {
             // 输入：{ "inputs": [..字符串..] }
             // 输出：[[f32..], [f32..], ...]，按输入顺序对齐
@@ -656,11 +983,54 @@ fn dispatch(command: &str, args: Value) -> String {
     }
 }
 
+// Keep each field's last useful evidence when an endpoint only declares part of a capability.
+fn online_model_capability(
+    provider: ai::config::Provider,
+    slot: &ai::config::ProviderSlot,
+    model: &ai::remote_models::RemoteModel,
+    catalog: Option<&Value>,
+    documentation: Option<&ai::remote_models::DeepseekDocumentation>,
+    base_url: &str,
+    fetched_at_ms: u64,
+) -> Option<ai::config::AndroidModelCapability> {
+    use ai::config::AndroidCapabilitySource::{OfficialCatalog, OfficialDocumentation, ProviderMetadata};
+    let previous = slot.android_model_capability(provider, &model.id);
+    let metadata = model.reasoning.as_ref();
+    let supplement = catalog.and_then(|catalog| ai::remote_models::catalog_reasoning(catalog, &model.id))
+        .or_else(|| documentation.and_then(|documentation| documentation.for_model(&model.id)));
+    let declared_efforts = metadata.filter(|reasoning| reasoning.efforts_declared);
+    let retain_provider = previous.source == ProviderMetadata;
+    let fresh_efforts = declared_efforts.or_else(|| {
+        if retain_provider { None } else { supplement.as_ref() }
+    });
+    let declared_protocol = metadata.and_then(|reasoning| reasoning.protocol);
+    if fresh_efforts.is_none() && declared_protocol.is_none() { return None; }
+    let mut capability = previous;
+    if let Some(reasoning) = fresh_efforts {
+        capability.efforts = reasoning.efforts.clone();
+        capability.default_effort = reasoning.default_effort;
+        capability.source = if declared_efforts.is_some() { ProviderMetadata }
+            else if provider == ai::config::Provider::Deepseek { OfficialDocumentation }
+            else { OfficialCatalog };
+        capability.source_url = Some(if declared_efforts.is_some() {
+            format!("{}/models", base_url.trim_end_matches('/'))
+        } else if provider == ai::config::Provider::Deepseek {
+            documentation.map(|documentation| documentation.source_url_for_model(&model.id))
+                .unwrap_or(ai::remote_models::DEEPSEEK_DOCUMENTATION_URL).to_string()
+        } else {
+            ai::remote_models::OPENAI_CATALOG_URL.to_string()
+        });
+        capability.fetched_at_ms = Some(fetched_at_ms);
+        if let Some(protocol) = reasoning.protocol { capability.protocol = protocol; }
+    }
+    if let Some(protocol) = declared_protocol { capability.protocol = protocol; }
+    Some(capability)
+}
+
 fn parse_provider(id: &str) -> Result<ai::config::Provider, String> {
     match id {
         "deepseek" => Ok(ai::config::Provider::Deepseek),
         "openai" => Ok(ai::config::Provider::Openai),
-        "xiaomi-mimo" => Ok(ai::config::Provider::XiaomiMimo),
         "custom" => Ok(ai::config::Provider::Custom),
         other => Err(format!("unknown provider: {other}")),
     }
@@ -679,6 +1049,7 @@ fn slot_mut(
 }
 
 fn provider_view(provider: ai::config::Provider, slot: &ai::config::ProviderSlot) -> Value {
+    let capability = slot.android_model_capability(provider, &slot.model);
     json!({
         "id": provider_key(provider),
         "label": provider_label(provider),
@@ -687,6 +1058,11 @@ fn provider_view(provider: ai::config::Provider, slot: &ai::config::ProviderSlot
         "model": slot.model,
         "baseUrl": ai::config::effective_base_url(provider, slot)
             .unwrap_or_else(|| slot.base_url.clone().unwrap_or_default()),
+        "reasoningEffort": slot.reasoning(provider).map(|settings| settings.effort)
+            .filter(|_| !slot.reasoning_options(provider).is_empty()),
+        "reasoningOptions": slot.reasoning_options(provider),
+        "reasoningSource": capability.source,
+        "reasoningFetchedAtMs": capability.fetched_at_ms,
     })
 }
 
@@ -717,6 +1093,25 @@ fn key_preview(key: &str) -> String {
     }
 }
 
+fn audio_source(args: &Value) -> audio::AudioSource {
+    audio::AudioSource {
+        path: args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(Into::into),
+        url: args
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        cache_only: args
+            .get("cacheOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
 fn run_json<F>(future: F) -> String
 where
     F: std::future::Future<Output = anyhow::Result<Value>>,
@@ -725,6 +1120,69 @@ where
         Ok(v) => v.to_string(),
         Err(e) => error_json(e.to_string()),
     }
+}
+
+// Transport arguments and diagnostic labels come from one immutable config snapshot.
+// Never include endpoint, credentials, provider response text or conversation content.
+fn active_chat_request(
+    command: &str,
+    args: &Value,
+) -> (
+    Option<String>,
+    Option<String>,
+    String,
+    Option<ai::config::ReasoningSettings>,
+    Value,
+) {
+    let mut cfg = ai_store().snapshot();
+    let provider = cfg.provider;
+    let slot = slot_mut(&mut cfg, provider);
+    let reasoning = slot.reasoning(provider);
+    let protocol = match slot.android_model_capability(provider, &slot.model).protocol {
+        ai::config::ReasoningProtocol::Responses => "responses",
+        _ => "chat_completions",
+    };
+    // Model IDs may be user-entered. Reject strings that could contain a URL,
+    // key or free text rather than letting them bypass log redaction.
+    let safe_model = !slot.model.is_empty()
+        && slot.model.len() <= 128
+        && !slot.model.to_ascii_lowercase().starts_with("sk-")
+        && slot.model.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+        && !slot.api_key.as_ref().is_some_and(|key| {
+            !key.is_empty() && slot.model.contains(key.as_str())
+        });
+    let diagnostics = json!({
+        "requestId": args.get("_pipoRequestId").and_then(Value::as_u64),
+        "stage": command,
+        "provider": provider_key(provider),
+        "model": if safe_model { slot.model.as_str() } else { "[redacted]" },
+        "protocol": protocol,
+        "reasoningEffort": reasoning.map(|settings| {
+            if settings.effort == ai::config::ReasoningEffort::Default { "provider_default" }
+            else { settings.effort.as_str() }
+        }).unwrap_or("not_applicable"),
+    });
+    (
+        slot.api_key.clone().filter(|key| !key.trim().is_empty()),
+        ai::config::effective_base_url(provider, slot),
+        slot.model.clone(),
+        reasoning,
+        diagnostics,
+    )
+}
+
+fn run_ai_json<F>(mut diagnostics: Value, future: F) -> String
+where
+    F: std::future::Future<Output = anyhow::Result<Value>>,
+{
+    let started = std::time::Instant::now();
+    let result = runtime().block_on(future);
+    diagnostics["nativeElapsedMs"] = json!(started.elapsed().as_millis() as u64);
+    let envelope = match result {
+        Ok(value) => json!({"_pipoAiRequest": diagnostics, "result": value}),
+        Err(error) => json!({"_pipoAiRequest": diagnostics, "error": error.to_string()}),
+    };
+    envelope.to_string()
 }
 
 fn error_json(message: String) -> String {

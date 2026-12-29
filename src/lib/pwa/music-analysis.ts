@@ -1,6 +1,6 @@
 "use client";
 
-import type { AudioFeatures } from "@/lib/tauri";
+import type { AudioFeatures } from "@/lib/pwa/bridge-types";
 import { pwaInvoke } from "./api";
 import { repository,type NativeTrack } from "./model";
 import { readRecord,writeRecord } from "./storage";

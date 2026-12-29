@@ -1,7 +1,7 @@
 # Pipo Native Android
 
-This is the native Android track for Pipo. It is intentionally separate from
-`src-tauri/gen/android` because Tauri can regenerate that directory.
+This is the native Android track for Pipo. The shared Rust modules in
+`native-bridge/src/` also serve the Apple app and PWA bridge.
 
 Current scope:
 
@@ -13,7 +13,7 @@ Current scope:
 - Repository boundary for Netease, lyrics, cache, settings, AI, and Rust/JNI reuse.
 - Rust JNI bridge for Netease login/playlists/search/song URLs/lyrics, AI provider config/chat, native audio cache stats, and Symphonia audio features.
 
-Parity map:
+Historical parity map (retired desktop UI):
 
 - `src/components/PlayerCard.tsx` -> `ui/PlayerScreen.kt`
 - `src/components/AiPet.tsx` and `AiPet.css` -> `ui/NativeAiPet.kt`
@@ -22,7 +22,7 @@ Parity map:
 - `src/app/settings/page.tsx` -> `ui/SettingsScreen`
 - `src/lib/player-state.tsx` -> `playback/PlayerViewModel.kt`
 - `src/lib/tauri.ts` command surface -> `data/PipoRepository.kt`
-- `src-tauri/src/netease/*`, `audio/*`, `ai/*` -> `data/RustBridgeRepository.kt`
+- `native-bridge/src/netease/*`, `audio/*`, `ai/*` -> `data/RustBridgeRepository.kt`
 
 Remaining migration slices:
 

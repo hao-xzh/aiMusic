@@ -17,5 +17,5 @@
     "paths": { "@/*": ["./src/*"] }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts", ".next-router/types/**/*.ts"],
-  "exclude": ["node_modules", "src-tauri"]
+  "exclude": ["node_modules"]
 }

@@ -1,15 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LyricColumn } from "@/components/PlayerCard";
+import { Lyrics } from "./Lyrics";
+import { useSoundClock } from "./Soundscape";
 import { parseLrc } from "@/lib/lrc";
-import type { YrcLine } from "@/lib/yrc";
 import { createDemoTracks } from "@/lib/pwa-demo";
 import { randomId } from "@/lib/pwa/id";
 import { putTracks, readLibrary, readSession, removeTrack, saveLyrics, saveSession, type PwaTrack } from "@/lib/pwa-library";
 import styles from "./pwa.module.css";
 
-const noYrc: YrcLine[] = [];
 const time = (value: number) => `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, "0")}`;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "操作失败，请重试。";
 
@@ -36,7 +35,16 @@ export default function PwaPage() {
   const [events, setEvents] = useState<string[]>([]);
   const current = tracks.find(track => track.id === currentId);
   const lines = useMemo(() => parseLrc(current?.lrc), [current?.lrc]);
-  const lyricMeta = useMemo(() => ({ lines, yrcLines: noYrc, instrumental: false, uncollected: false }), [lines]);
+  const stage = useRef<HTMLDivElement>(null);
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReduced(motion.matches);
+    update();
+    motion.addEventListener("change", update);
+    return () => motion.removeEventListener("change", update);
+  }, []);
+  const { clock } = useSoundClock(stage, audioRef, undefined, duration, playing, null, reduced);
 
   const record = useCallback((message: string) => {
     setEvents(previous => [`${new Date().toLocaleTimeString("zh-CN", { hour12: false })} ${message}`, ...previous].slice(0, 16));
@@ -222,7 +230,7 @@ export default function PwaPage() {
   };
 
   return (
-    <div className={styles.page}>
+    <div ref={stage} className={styles.page}>
       <audio ref={audioRef} preload="metadata" playsInline
         onLoadedMetadata={() => {
           const audio = audioRef.current!;
@@ -255,7 +263,7 @@ export default function PwaPage() {
             <h2>{current?.name || "从一首喜欢的歌开始"}</h2>
             <p className={styles.trackMeta}>{current ? `${(current.size / 1024 / 1024).toFixed(1)} MB · 本机音频 · 列表循环` : "导入音乐，或先用三段原创短音序试听"}</p>
             <div className={styles.lyrics}>
-              {lines.length ? <LyricColumn lines={lines} yrcLines={noYrc} positionSec={position} isPlaying={playing} sessionId={currentId || undefined} meta={lyricMeta} desktopAppleMotion={true} fgColor="#e9efff" fgDimColor="#8a93a8" fgUnsungColor="#6c7589" onSeekToSec={seek} />
+              {lines.length ? <Lyrics lines={lines} clock={clock} reduced={reduced} duration={duration} onSeek={seek} />
                 : <div className={styles.lyricEmpty}><span>♫</span><p>{current ? "让音乐自己说话" : "你的音乐，留在你的设备"}</p><small>{current ? "可导入 LRC 歌词，体验原有歌词动画" : "无需登录，也无需上传"}</small></div>}
             </div>
             <input className={styles.seek} aria-label="播放进度" type="range" min="0" max={duration || 1} step="0.1" value={Math.min(position, duration || position)} disabled={!duration} onChange={event => seek(Number(event.target.value))} />

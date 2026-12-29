@@ -1,0 +1,158 @@
+.lyrics {
+  --line-ease: cubic-bezier(.2, .73, .25, 1);
+  inline-size: 100%;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  container-type: size;
+}
+
+.list {
+  position: relative;
+  block-size: 100%;
+  overflow: hidden auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent, #000 19%, #000 77%, transparent);
+}
+
+.list::-webkit-scrollbar {
+  display: none;
+}
+
+.list[data-browsing], .list:has(:focus-visible) {
+  mask-image: linear-gradient(to bottom, transparent, #000 8%, #000 92%, transparent);
+}
+
+.flow {
+  padding-block: var(--lead, 0px) var(--tail, 0px);
+  padding-inline: 1px;
+}
+
+.flow .row {
+  display: block;
+  inline-size: 100%;
+  min-block-size: 44px;
+  padding: .48em .16em .5em 0;
+  border-radius: .16em;
+  color: inherit;
+  text-align: start;
+  font-size: clamp(1.4rem, 5.6vw, 2.65rem);
+  font-size: clamp(1.4rem, 7.4cqw, 2.65rem);
+  line-height: 1.25;
+  font-weight: 650;
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+  transition: none;
+}
+
+.text {
+  display: inline-block;
+  max-inline-size: 100%;
+  opacity: .22;
+  transform: scale(.94);
+  transform-origin: left center;
+  transition: opacity .32s var(--line-ease), transform .48s var(--line-ease);
+}
+
+.row[data-tone="near"] .text { opacity: .34; }
+.row[data-tone="previous"] .text { opacity: .44; transform: scale(.96); }
+.row[data-tone="next"] .text { opacity: .55; transform: scale(.97); }
+
+.row[data-tone="current"] .text {
+  opacity: 1;
+  transform: none;
+}
+
+@supports (background-clip: text) or (-webkit-background-clip: text) {
+  .row[data-tone="current"] .text {
+    --line-progress: clamp(0%, calc((var(--played, 0) * var(--line-rate, 0) - var(--line-offset, -1)) * 100%), 100%);
+    background-image: linear-gradient(93deg, #fff var(--line-progress), #ffffffcc calc(var(--line-progress) + 16%));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+.list[data-browsing] .row:not([aria-current="true"], :focus-visible) .text,
+.list:has(:focus-visible) .row:not([aria-current="true"], :focus-visible) .text {
+  opacity: .78;
+  transform: none;
+}
+
+@media (hover: hover) {
+  .flow .row:hover .text { opacity: 1; transform: none; }
+}
+
+.list .flow .row:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: 3px;
+}
+
+.flow .row:focus-visible .text { opacity: 1; transform: none; }
+
+.empty {
+  box-sizing: border-box;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: clamp(1rem, 4cqh, 1.55rem);
+  block-size: 100%;
+  padding-block-end: 5cqh;
+}
+
+.empty p {
+  margin: 0;
+  font-size: .875rem;
+  font-weight: 550;
+  letter-spacing: .045em;
+  opacity: .7;
+}
+
+.record {
+  position: relative;
+  inline-size: min(62vw, 15rem);
+  inline-size: min(72cqw, 59cqh, 17rem);
+  aspect-ratio: 1;
+  border: 1px solid #ffffff28;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, #ffffff42 0 1.5%, transparent 1.9% 12%, #ffffff26 12.5% 13%, transparent 13.5%),
+    repeating-radial-gradient(circle, transparent 0 3.5px, #ffffff24 4px, transparent 5px) center / 100% 100%,
+    radial-gradient(ellipse at 30% 15%, #ffffff1a, transparent 68%);
+  box-shadow: inset 0 0 2.6rem #ffffff12, 0 0 4rem #ffffff0e;
+  transform: scale(calc(1 + var(--energy, 0) * .055));
+}
+
+.orbit {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: conic-gradient(from -80deg, transparent 0 56%, #ffffff2a 69%, #ffffffbf 80%, transparent 81% 100%);
+  mask-image: radial-gradient(circle, transparent 0 39%, #000 39.5% 67%, transparent 71%);
+  opacity: calc(.3 + var(--energy, 0) * .36);
+  transform: rotate(calc(var(--played, 0) * 1turn));
+}
+
+.lyrics[data-reduced="true"] .text {
+  transform: none;
+  transition: none;
+}
+
+.lyrics[data-reduced="true"] .row[data-tone="current"] .text {
+  color: inherit;
+  background: none;
+}
+
+.lyrics[data-reduced="true"] :is(.record, .orbit) { transform: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .text { transform: none; transition: none; }
+  .row[data-tone="current"] .text { color: inherit; background: none; }
+  .record, .orbit { transform: none; }
+}
+
+@media (forced-colors: active) {
+  .row[data-tone="current"] .text { color: Highlight; background: none; }
+}

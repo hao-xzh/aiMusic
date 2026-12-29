@@ -9,7 +9,7 @@ import { pwaInvoke } from "@/lib/pwa/api";
 import { diagnostic,diagnosticText } from "@/lib/pwa/diagnostics";
 import { messageOf,writePreference } from "@/lib/pwa/storage";
 import type { NativeSettings } from "@/lib/pwa/model";
-import type { ModelOption } from "@/lib/tauri";
+import type { ModelOption } from "@/lib/pwa/bridge-types";
 import { Backdrop,IconButton } from "./Shared";
 
 export function PageScaffold({title,artistic=false,cover,onBack,children}:{title:string;artistic?:boolean;cover?:string|null;onBack:() => void;children:ReactNode}) {

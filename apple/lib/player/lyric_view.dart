@@ -1,0 +1,1587 @@
+part of '../player.dart';
+
+class _LyricsView extends StatefulWidget {
+  const _LyricsView({
+    super.key,
+    required this.app,
+    required this.lines,
+    required this.palette,
+    required this.translation,
+    required this.horizontal,
+    required this.rowReveal,
+    required this.loading,
+    required this.visible,
+    required this.hdrActive,
+    this.centered = false,
+  });
+
+  final Pipo app;
+  final List<_Lyric> lines;
+  final _CoverPalette palette;
+  final double rowReveal;
+  final bool translation, horizontal, loading, visible, hdrActive, centered;
+
+  @override
+  State<_LyricsView> createState() => _LyricsViewState();
+}
+
+class _LyricsViewState extends State<_LyricsView>
+    with SingleTickerProviderStateMixin {
+  final _time = Stopwatch()..start();
+  final _repaint = ValueNotifier<int>(0);
+  final _hdr = PipoHdrLyricsController();
+  late final Ticker _ticker;
+  late ValueNotifier<int> _clock;
+  List<_LyricSlot> _slots = [];
+  Object? _measureKey;
+  Set<_LyricSlot> _painted = {};
+  final _expansions = <(int, int)>[];
+  bool _clockRunning = false;
+  int _lastLayoutPosition = 0, _enterAt = -1000, _fadeUntil = 0;
+  double _entry = 1;
+  double _translationProgress = 0, _translationFrom = 0;
+  int _translationAt = -1000;
+  bool _reduced = false;
+
+  double _height = 0, _anchor = 0, _offset = 0, _target = 0;
+  final _cascade = _LyricCascade();
+  var _timeline = _LyricTimeline(const []);
+  Map<int, double> _held = const {};
+  double _uniformOrigin = 0;
+  List<double> _origins = const [];
+  int _active = -1, _transitionAt = 0, _transitionDuration = 350;
+  int _mediaAt = 0, _media = 0, _rawPosition = 0, _holdUntil = 0;
+  int _clockFrameAt = -1, _backstepAt = -1, _backstepDistance = 0;
+  int _clockRevision = 0;
+  DesktopLyricClock? _timing;
+  int _pendingSeek = -1, _confirmUntil = 0;
+  int? _seekTarget;
+  int _seekUntil = 0;
+  int _macSeekSlot = -1, _manualStartSlot = 0, _manualTail = 0;
+  bool _macSeekAcknowledged = false;
+  bool _dragging = false, _transition = false, _stagger = true;
+  FrictionSimulation? _fling;
+  int _flingAt = 0;
+
+  Pipo get _app => widget.app;
+  int get _now => _time.elapsedMilliseconds;
+  int get _position => _rawPosition;
+  List<_Lyric> get _desktopLines => identical(_timing?._document, widget.lines)
+      ? _timing!._lines
+      : widget.lines;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_frame);
+    _translationProgress = widget.translation ? 1 : 0;
+    if (widget.centered && widget.lines.isNotEmpty) _enterAt = _now;
+    _hdr.addListener(_repaintGlyphs);
+    _clock = _app.clock;
+    _updateLyricTiming();
+    _resetClock();
+    _clock.addListener(_readClock);
+    _updateTicker();
+  }
+
+  void _resetClock() {
+    _media = _clock.value;
+    _mediaAt = _now;
+    _clockFrameAt = _backstepAt = -1;
+    _clockRevision = _app.lyricClockRevision;
+    _clockRunning = _app.playing && !_app.loading;
+    _rawPosition = _timing?.audioTime ?? _media;
+  }
+
+  void _updateLyricTiming() {
+    final timing = widget.centered && widget.visible
+        ? DesktopLyricClock.of(_app)
+        : null;
+    if (_timing != timing) {
+      _timing?.removeListener(_onLyricTiming);
+      _timing = timing?..addListener(_onLyricTiming);
+    }
+    timing?._sync(widget.lines);
+  }
+
+  void _onLyricTiming() {
+    if (!mounted) return;
+    setState(() => _fadeUntil = _now + 260);
+    _updateTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LyricsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateLyricTiming();
+    final changedClock = _clock != _app.clock;
+    if (changedClock) {
+      _clock.removeListener(_readClock);
+      _clock = _app.clock;
+      _clock.addListener(_readClock);
+      _resetClock();
+      _holdUntil = 0;
+      _seekTarget = null;
+      _macSeekSlot = -1;
+      _fling = null;
+      _active = -1;
+      _follow(_mediaAt, direct: true);
+    }
+    if (widget.centered) {
+      final running = _app.playing && !_app.loading;
+      if (running != _clockRunning ||
+          (widget.visible && !oldWidget.visible) ||
+          (widget.lines.isNotEmpty && oldWidget.lines.isEmpty)) {
+        _resetClock();
+        _fadeUntil = _now + 260;
+      }
+      if (widget.translation != oldWidget.translation) {
+        _translationAt = _now;
+        _translationFrom = _translationProgress;
+      }
+      if (widget.lines.isNotEmpty && oldWidget.lines.isEmpty) _enterAt = _now;
+    }
+    _updateTicker();
+  }
+
+  @override
+  void dispose() {
+    _timing?.removeListener(_onLyricTiming);
+    _clock.removeListener(_readClock);
+    _ticker.dispose();
+    _hdr.removeListener(_repaintGlyphs);
+    _hdr.dispose();
+    _repaint.dispose();
+    for (final slot in _slots) {
+      slot.dispose();
+    }
+    super.dispose();
+  }
+
+  void _repaintGlyphs() => _repaint.value++;
+
+  void _updateTicker() {
+    final motion =
+        widget.visible &&
+        (_app.playing && !_app.loading && widget.lines.isNotEmpty ||
+            _transition ||
+            _fling != null ||
+            _holdUntil > 0 ||
+            _macSeekSlot >= 0 ||
+            (widget.centered &&
+                (_enterAt + 90 >= _now ||
+                    _translationAt + 600 >= _now ||
+                    _fadeUntil >= _now)) ||
+            _seekTarget != null);
+    if (motion && !_ticker.isActive) {
+      _ticker.start();
+    } else if (!motion && _ticker.isActive) {
+      _ticker.stop();
+    }
+  }
+
+  void _readClock() {
+    if (widget.centered && _app.lyricSeekPending) return;
+    final value = _clock.value;
+    final now = _now;
+    final selectedSeek =
+        _macSeekSlot >= 0 &&
+        !_macSeekAcknowledged &&
+        (value - _macSeekAudioStart(_macSeekSlot)).abs() <= 80;
+    final discontinuity =
+        widget.centered && _clockRevision != _app.lyricClockRevision;
+    final jump =
+        discontinuity || selectedSeek || (value - _rawPosition).abs() > 750;
+    _media = value;
+    _mediaAt = now;
+    if (_macPlayer &&
+        _macSeekSlot >= 0 &&
+        (jump || (value - _macSeekAudioStart(_macSeekSlot)).abs() <= 80)) {
+      _macSeekAcknowledged = true;
+    }
+    if (_seekTarget case final pending?) {
+      if ((value - pending).abs() > 350 && now < _seekUntil) return;
+      _seekTarget = null;
+    }
+    if (jump || !_app.playing) {
+      _clockRevision = _app.lyricClockRevision;
+      _rawPosition = _timing?.audioTime ?? value;
+      _clockFrameAt = _backstepAt = -1;
+      final previous = _active;
+      final reflowed = widget.centered && _reflow(now);
+      if (widget.centered && !_app.playing && !_reduced) {
+        _fadeUntil = now + 260;
+        _updateTicker();
+      }
+      _follow(now, direct: !_macPlayer && jump, jumped: jump);
+      if (reflowed || previous != _active) {
+        setState(() {});
+      } else {
+        _repaint.value++;
+      }
+    }
+  }
+
+  // Smooth ordinary clock corrections without moving the sweep backwards.
+  // An actual seek, a long frame gap or a confirmed step back reanchors it.
+  int _desktopPosition(int now) {
+    final last = _clockFrameAt;
+    _clockFrameAt = now;
+    if (_app.lyricSeekPending) {
+      _backstepAt = -1;
+      return _rawPosition;
+    }
+    if (!_app.playing || _app.loading) {
+      _backstepAt = -1;
+      return _media;
+    }
+    final dt = now - last;
+    // Sample the actual clip on this frame. The progress notifier can be
+    // hundreds of milliseconds old or silent while the queue is being staged.
+    final media = _timing?.audioTime ?? _media;
+    if (last < 0 || dt >= 500 || _clockRevision != _app.lyricClockRevision) {
+      _clockRevision = _app.lyricClockRevision;
+      _backstepAt = -1;
+      return media;
+    }
+    final behind = _rawPosition - media;
+    if (behind > 80) {
+      if (_backstepAt < 0) {
+        _backstepAt = now;
+        _backstepDistance = behind;
+      }
+      final held = now - _backstepAt;
+      final catchingUp =
+          _backstepDistance <= 1200 &&
+          held < 1200 &&
+          _backstepDistance - behind >= held * .5;
+      if (held < 140 || catchingUp) return _rawPosition;
+      _backstepAt = -1;
+      return media;
+    }
+    _backstepAt = -1;
+    final predicted = _rawPosition + dt;
+    final error = media - predicted;
+    if (dt > 64 || error.abs() > 48) {
+      return math.max(_rawPosition, media);
+    }
+    final filtered = predicted + error * (dt / 42).clamp(.18, 1.0);
+    final limit = math.min<int>(dt, 10);
+    return math.max(
+      _rawPosition,
+      filtered.round().clamp(media - limit, media + limit),
+    );
+  }
+
+  void _frame(Duration _) {
+    if (!mounted) return;
+    final now = _now;
+    final oldPosition = _position;
+    final oldAnchor = _active;
+    final oldSeekSlot = _macSeekSlot;
+    final layoutMoving = _transition || _fling != null;
+    final seek = _seekTarget;
+    if (seek != null && now >= _seekUntil) {
+      _seekTarget = null;
+      _rawPosition = _media;
+    }
+    final elapsed = _app.playing && !_app.loading
+        ? math.min(420, now - _mediaAt)
+        : 0;
+    final media = _media + elapsed;
+    _rawPosition = widget.centered
+        ? _desktopPosition(now)
+        : _seekTarget ?? math.max(_media, math.max(_rawPosition, media));
+    final reflowed = widget.centered && _reflow(now);
+    if (_fling case final fling?) {
+      final age = (now - _flingAt) / 1000;
+      final next = fling.x(age);
+      _offset = next.clamp(_minOffset, _maxOffset);
+      if (next != _offset || fling.isDone(age)) {
+        _fling = null;
+        _holdUntil = now + 3000;
+      }
+    }
+    if (!_dragging && _fling == null && _holdUntil > 0 && now >= _holdUntil) {
+      _holdUntil = 0;
+      if (widget.centered) _fadeUntil = now + 260;
+      if (!_macPlayer) _active = -1;
+      _follow(now, returning: true);
+    }
+    if (_holdUntil == 0 &&
+        !_dragging &&
+        _fling == null &&
+        _macSeekSlot < 0 &&
+        !(_macPlayer && _transition && !_cascade.active)) {
+      _follow(now);
+    }
+    if (_transition &&
+        (_cascade.active
+            ? _cascade.settled(now)
+            : now - _transitionAt >=
+                  _transitionDuration +
+                      (_macPlayer
+                          ? _manualTail
+                          : _stagger
+                          ? 240
+                          : 0))) {
+      _transition = false;
+      _cascade.clear();
+      _held = const {};
+      _offset = _target;
+      if (_macSeekSlot >= 0) _seekUntil = now + 500;
+    }
+    if (_macSeekSlot >= 0 &&
+        !_transition &&
+        (_macSeekAcknowledged ||
+            _timeline.follow(_position).slot == _macSeekSlot ||
+            now >= _seekUntil)) {
+      _macSeekSlot = -1;
+      _follow(now, jumped: true);
+    }
+    if (reflowed ||
+        layoutMoving ||
+        _transition ||
+        oldAnchor != _active ||
+        oldSeekSlot != _macSeekSlot) {
+      setState(() {});
+    } else if (oldPosition != _position || widget.centered) {
+      _repaint.value++;
+    }
+    _updateTicker();
+  }
+
+  double get _minOffset => -math.min(_height * .18, 70.0);
+  double get _maxOffset =>
+      (_slots.lastOrNull?.top ?? 0) + (widget.centered ? 0 : _height * .35);
+
+  int _focusAt(int position) {
+    if (_macPlayer) return _timeline.follow(position).slot;
+    if (_slots.isEmpty) return -1;
+    var low = 0, high = _slots.length;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      if (_slots[middle].line.start <= position) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return math.max(0, low - 1);
+  }
+
+  double _trackOffset(int index, int now) {
+    if (_cascade.active) return _cascade.offset(index, now);
+    if (_macPlayer) {
+      final held = _held[index] ?? 0;
+      if (!_transition) return _offset + held;
+      double eased(double elapsed) {
+        final t = (elapsed / _transitionDuration).clamp(0.0, 1.0);
+        return t < .5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+      }
+
+      final age = (now - _transitionAt).toDouble();
+      final delay = _manualTail == 0
+          ? 0.0
+          : _LyricCascade.delay(
+              index - _manualStartSlot,
+              math.max(2.5, (_active - _manualStartSlot).toDouble()),
+            );
+      return ui.lerpDouble(_uniformOrigin, _target, eased(age - delay))! +
+          held * (1 - eased(age));
+    }
+    if (!_transition ||
+        (_origins.isNotEmpty && _origins.length != _slots.length)) {
+      return _offset;
+    }
+    final age = now - _transitionAt;
+    final rank = math.max(0, index - _active);
+    final delay = _stagger
+        ? math.min(240.0, 840 * (1 - math.pow(1 / 1.05, rank)))
+        : 0.0;
+    final t = ((age - delay) / _transitionDuration).clamp(0.0, 1.0);
+    return ui.lerpDouble(
+      _origins.isEmpty ? _uniformOrigin : _origins[index],
+      _target,
+      Curves.easeOutCubic.transform(t),
+    )!;
+  }
+
+  void _follow(
+    int now, {
+    bool direct = false,
+    bool returning = false,
+    bool jumped = false,
+  }) {
+    final target = _focusAt(_position);
+    if (_macPlayer) {
+      if (target < 0 ||
+          _dragging ||
+          _fling != null ||
+          _holdUntil > now ||
+          _macSeekSlot >= 0 ||
+          (!returning && !direct && _transition && !_cascade.active)) {
+        return;
+      }
+      if (returning) {
+        _returnMac(now, target);
+        return;
+      }
+      if (_active == target && !direct && !jumped) return;
+      final distance = target - _active;
+      final window = math.min(_slots.length, (_height / 52).floor() + 8);
+      final to = _slots[target].top;
+      if (direct ||
+          !_app.playing ||
+          MediaQuery.disableAnimationsOf(context) ||
+          distance.abs() > window) {
+        _cascade.clear();
+        _active = target;
+        _offset = _target = to;
+        _transition = false;
+        _held = const {};
+        return;
+      }
+      final from = _cascade.active ? _cascade.center(now) : _offset;
+      final last = _timeline.follow(_position).last;
+      final stagger = !jumped && distance >= 0 && to > from + .5;
+      _cascade.follow(
+        to: to,
+        offset: from,
+        now: now,
+        anchor: stagger ? (last > target ? last : target - 1) : null,
+        tempo: _timeline.tempo(target),
+        reset: jumped || distance < 0,
+      );
+      _active = target;
+      _target = to;
+      _transition = true;
+      _updateTicker();
+      return;
+    }
+    if (target < 0 || (_active == target && !returning)) return;
+    final snap = direct || (target - _active).abs() > 8 && !returning;
+    if (!snap) {
+      // Only an interrupted stagger has a distinct starting offset per line.
+      _uniformOrigin = _offset;
+      _origins = _transition
+          ? [for (var i = 0; i < _slots.length; i++) _trackOffset(i, now)]
+          : const [];
+    }
+    _active = target;
+    _target = _slots[target].top;
+    if (snap) {
+      _held = const {};
+      _offset = _target;
+      _transition = false;
+      _origins = const [];
+      return;
+    }
+    _transition = true;
+    _stagger = !returning;
+    _transitionAt = now;
+    _transitionDuration = returning ? 350 : 330;
+    _updateTicker();
+  }
+
+  void _returnMac(int now, int target) {
+    if (_transition) _holdRows(now);
+    _active = target;
+    _target = _slots[target].top;
+    _uniformOrigin = _offset;
+    _manualStartSlot = _nearestRow(_offset);
+    _manualTail = _target > _offset
+        ? (240 / math.max(2.5, (_active - _manualStartSlot).toDouble())).round()
+        : 0;
+    if (MediaQuery.disableAnimationsOf(context) ||
+        (_held.isEmpty && (_target - _offset).abs() <= .5)) {
+      _offset = _target;
+      _held = const {};
+      _transition = false;
+      return;
+    }
+    _transition = true;
+    _transitionAt = now;
+    _transitionDuration = 350;
+    _updateTicker();
+  }
+
+  int _nearestRow(double offset) {
+    var low = 0, high = _slots.length - 1;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      final boundary = (_slots[middle].top + _slots[middle + 1].top) / 2;
+      if (offset > boundary) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  }
+
+  // Freeze only visible offsets when a pointer interrupts the stagger.
+  void _holdRows(int now, [int? selected]) {
+    if (!_transition || _slots.isEmpty) return;
+    final fallback = _active.clamp(0, _slots.length - 1);
+    final center = selected != null
+        ? _trackOffset(selected, now)
+        : _cascade.active
+        ? _cascade.center(now)
+        : _trackOffset(fallback, now);
+    final anchor = _nearestRow(center);
+    final radius = (_height / 52).ceil() + 3;
+    _held = {
+      for (
+        var i = math.max(0, anchor - radius);
+        i <= math.min(_slots.length - 1, anchor + radius);
+        i++
+      )
+        i: _trackOffset(i, now) - center,
+    };
+    _offset = center;
+    _cascade.clear();
+  }
+
+  void _startBrowse([int? selected]) {
+    if (_macPlayer) {
+      _holdRows(_now, selected);
+      _macSeekSlot = -1;
+    } else {
+      _offset = _slots.isEmpty ? 0 : _trackOffset(math.max(0, _active), _now);
+    }
+    _transition = false;
+    _fling = null;
+    _holdUntil = _now + 3000;
+  }
+
+  void _tap(int index) {
+    final now = _now;
+    if (_pendingSeek == index && now <= _confirmUntil) {
+      _seek(index);
+      return;
+    }
+    final oldHoldUntil = _holdUntil;
+    final browsing = oldHoldUntil > now;
+    _startBrowse(index);
+    _pendingSeek = index;
+    _confirmUntil = now + 2800;
+    _holdUntil = now + (browsing ? 2800 : 300);
+    if (_macPlayer) _holdUntil = math.max(oldHoldUntil, _holdUntil);
+    setState(() {});
+    _updateTicker();
+  }
+
+  int _selectedRow(int now) => _macSeekSlot >= 0
+      ? _macSeekSlot
+      : _holdUntil > now && now <= _confirmUntil
+      ? _pendingSeek
+      : -1;
+
+  int _macSeekAudioStart(int index) {
+    final line = _slots[index].line;
+    return math.max(0, _LyricTimeline.voiceStart(line));
+  }
+
+  void _seek(int index) {
+    final line = _slots[index].line;
+    if (line.interlude) return;
+    final now = _now;
+    if (_macPlayer) {
+      final audioStart = _macSeekAudioStart(index);
+      final current = _timeline.current(_position);
+      final previewingNext =
+          current == index + 1 &&
+          _timeline.isActive(index, _position) &&
+          _position < _timeline.start(current);
+      final seekPlayer =
+          audioStart > _rawPosition || (index != current && !previewingNext);
+      _startBrowse(index);
+      _pendingSeek = -1;
+      _holdUntil = 0;
+      _dragging = false;
+      if (seekPlayer) {
+        _macSeekSlot = index;
+        _macSeekAcknowledged = false;
+        _seekUntil = now + 500;
+        _returnMac(now, index);
+        unawaited(_app.seek(audioStart));
+      } else {
+        _follow(now, returning: true);
+      }
+      _updateTicker();
+      setState(() {});
+      return;
+    }
+    _pendingSeek = -1;
+    _holdUntil = 0;
+    _fling = null;
+    if (!(_position >= line.start && _position < line.end)) {
+      _seekTarget = line.start;
+      _seekUntil = now + 500;
+      _rawPosition = line.start;
+      unawaited(_app.seek(line.start));
+    }
+    _active = -1;
+    _follow(now, returning: true);
+    _updateTicker();
+    setState(() {});
+  }
+
+  bool _reflow(int now) {
+    final entry = _reduced
+        ? 1.0
+        : _lineSwitch.transform(((now - _enterAt) / 90).clamp(0.0, 1.0));
+    final entering = entry != _entry;
+    _entry = entry;
+    final t = _reduced ? 1.0 : ((now - _translationAt) / 600).clamp(0.0, 1.0);
+    final translation = ui.lerpDouble(
+      _translationFrom,
+      widget.translation ? 1 : 0,
+      t,
+    )!;
+    final old = _lastLayoutPosition;
+    _lastLayoutPosition = _position;
+    // Only a change within a companion's 400 ms reveal or a seek across
+    // it affects the row geometry. Never reshape paragraphs during a tick.
+    final move =
+        old != _position &&
+        _expansions.any(
+          (window) =>
+              math.min(old, _position) < window.$2 &&
+              math.max(old, _position) >= window.$1,
+        );
+    if (!move && translation == _translationProgress) return entering;
+    _translationProgress = translation;
+    if (_slots.isEmpty) return entering;
+    final anchor = _active.clamp(0, _slots.length - 1);
+    final previousTop = _slots[anchor].top;
+    var top = 0.0;
+    for (final slot in _slots) {
+      slot.reflow(top, _position, translation);
+      top += slot.height;
+    }
+    final shift = _slots[anchor].top - previousTop;
+    if (shift != 0 && !_dragging && _fling == null && _holdUntil <= now) {
+      _offset += shift;
+      _target += shift;
+      _uniformOrigin += shift;
+      _cascade.shift(shift);
+    }
+    return true;
+  }
+
+  void _measure(BoxConstraints box, TextScaler scaler) {
+    final font = widget.centered
+        ? math.min(box.maxWidth / 13.5, box.maxHeight / 16.2).clamp(20.0, 40.0)
+        : _macPlayer
+        ? math.min(box.maxWidth / 12.7, box.maxHeight / 14.0).clamp(25.0, 36.0)
+        : math.min(box.maxWidth / 10, box.maxHeight / 6).clamp(28.0, 34.0) *
+              (widget.horizontal ? .88 : 1.0);
+    final artist = widget.centered ? _app.current?.artist ?? '' : '';
+    final key = (
+      _desktopLines,
+      artist,
+      box.maxWidth,
+      box.maxHeight,
+      font,
+      scaler,
+      !widget.centered && widget.translation,
+      widget.horizontal,
+      widget.centered,
+    );
+    if (_measureKey == key) return;
+    _measureKey = key;
+    _height = box.maxHeight;
+    final padding = widget.centered
+        ? (box.maxHeight * .044).clamp(9.0, 31.0)
+        : _macPlayer
+        ? (box.maxHeight * .032).clamp(12.0, 28.0)
+        : widget.horizontal
+        ? 6.0
+        : 7.75;
+    _anchor = widget.centered
+        ? 0
+        : _macPlayer
+        ? math.max(
+            0.0,
+            box.maxHeight * .34 - padding - scaler.scale(font) * .60,
+          )
+        : widget.horizontal
+        ? 8
+        : 37;
+    final replacement = <_LyricSlot>[];
+    _expansions.clear();
+    _lastLayoutPosition = _position;
+    if (widget.centered) {
+      _entry = _reduced
+          ? 1
+          : _lineSwitch.transform(((_now - _enterAt) / 90).clamp(0.0, 1.0));
+    }
+    var top = 0.0;
+    final layoutLines = _macPlayer
+        ? identical(_timing?._document, widget.lines)
+              ? _desktopLines
+              : _LyricTimeline.layoutLines(_desktopLines, artist)
+        : widget.lines;
+    for (final line in layoutLines) {
+      final row = _LyricSlot(
+        line,
+        top,
+        box.maxWidth,
+        font,
+        padding,
+        scaler,
+        widget.translation,
+        widget.centered,
+      );
+      if (widget.centered) {
+        row.reflow(top, _position, _translationProgress);
+        if (line.interlude) _expansions.add((line.start, line.start + 100));
+        for (final child in row.vocals.skip(1)) {
+          _expansions.add((child.start - 400, child.start));
+        }
+      }
+      replacement.add(row);
+      top += row.height;
+    }
+    final previous = _slots;
+    _slots = replacement;
+    if (_macPlayer) {
+      _timeline = _LyricTimeline(replacement);
+      _macSeekSlot = -1;
+      _pendingSeek = -1;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final slot in previous) {
+        slot.dispose();
+      }
+    });
+    _active = _focusAt(_position);
+    _cascade.clear();
+    _held = const {};
+    _offset = _target = _active < 0 ? 0 : _slots[_active].top;
+    _transition = false;
+    _fling = null;
+    _holdUntil = 0;
+  }
+
+  void _browseBy(double delta) {
+    final min = _minOffset, max = _maxOffset;
+    final next = _offset + delta;
+    _offset = next < min
+        ? min + (next - min) * .25
+        : next > max
+        ? max + (next - max) * .25
+        : next;
+    _holdUntil = _now + 3000;
+    setState(() {});
+    _updateTicker();
+  }
+
+  // Use the viewport's existing mask for Android's staggered row reveal.
+  // This keeps the measured text and its cached paint colors unchanged.
+  ui.Shader _edgeMask(
+    Rect rect,
+    double fadeTop,
+    double fadeBottom,
+    List<(_LyricSlot, double, int)> rows,
+    bool browsing,
+  ) {
+    final reveal = widget.rowReveal * _entry;
+    final first = fadeTop / rect.height;
+    final last = 1 - fadeBottom;
+    if (widget.centered) {
+      return ui.Gradient.linear(
+        rect.topCenter,
+        rect.bottomCenter,
+        const [
+          Colors.transparent,
+          Color(0x61000000),
+          Colors.black,
+          Colors.black,
+          Color(0x73000000),
+          Colors.transparent,
+        ],
+        const [0, .02, .05, .90, .98, 1],
+      );
+    }
+    if (reveal >= .999 || rows.isEmpty) {
+      return ui.Gradient.linear(
+        rect.topCenter,
+        rect.bottomCenter,
+        const [
+          Colors.transparent,
+          Colors.black,
+          Colors.black,
+          Colors.transparent,
+        ],
+        [0, first, last, 1],
+      );
+    }
+    final stops = <double>[0];
+    final colors = <Color>[Colors.transparent];
+    for (final (slot, top, index) in rows) {
+      final distance = browsing ? 0 : (index - _active).abs();
+      final delay = math.min(.32, distance * .035);
+      final remaining = ((1 - reveal) / (1 - delay)).clamp(0.0, 1.0);
+      final ink = Colors.black.withValues(
+        alpha: 1 - remaining * remaining * remaining,
+      );
+      stops.add((top / rect.height).clamp(first, last));
+      stops.add(((top + slot.height) / rect.height).clamp(first, last));
+      colors
+        ..add(ink)
+        ..add(ink);
+    }
+    stops.add(1);
+    colors.add(Colors.transparent);
+    return ui.Gradient.linear(rect.topCenter, rect.bottomCenter, colors, stops);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.lines.isEmpty) {
+      return Center(
+        child: Text(
+          widget.loading ? '歌词加载中…' : '暂无歌词',
+          style: TextStyle(color: widget.palette.dim, fontSize: 15),
+        ),
+      );
+    }
+    _reduced = widget.centered && MediaQuery.disableAnimationsOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxHeight < 12 || box.maxWidth < 12) {
+          return const SizedBox.shrink();
+        }
+        _measure(box, scaler);
+        if (_slots.isEmpty) return const SizedBox.shrink();
+        final now = _now;
+        final browsing = _dragging || _fling != null || _holdUntil > now;
+        final rows = <(_LyricSlot, double, int)>[];
+        final offset = _transition
+            ? _trackOffset(math.max(0, _active), now)
+            : _offset;
+        final padding = _transition ? (_target - offset).abs() + _height : 0.0;
+        var first = 0, last = _slots.length;
+        while (first < last) {
+          final middle = (first + last) ~/ 2;
+          final slot = _slots[middle];
+          if (slot.top + slot.height < offset - _anchor - padding) {
+            first = middle + 1;
+          } else {
+            last = middle;
+          }
+        }
+        for (var i = first; i < _slots.length; i++) {
+          final slot = _slots[i];
+          if (slot.top > offset + box.maxHeight - _anchor + padding) break;
+          final y = slot.top - _trackOffset(i, now) + _anchor;
+          if (y < box.maxHeight && y + slot.height > 0) rows.add((slot, y, i));
+        }
+        if (widget.centered) {
+          final visible = rows.map((row) => row.$1).toSet();
+          for (final slot in _painted.difference(visible)) {
+            for (final fragment in slot.fragments) {
+              fragment.releaseAtlases();
+            }
+          }
+          _painted = visible;
+        }
+        final scale = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
+        final onMac = Theme.of(context).platform == TargetPlatform.macOS;
+        final topFade = widget.centered
+            ? box.maxHeight * .05
+            : onMac
+            ? box.maxHeight * .12
+            : widget.horizontal
+            ? box.maxHeight * .05
+            : math.min(box.maxHeight * .22, 38.0);
+        const bottomFade = .10;
+        final ink = CustomPaint(
+          painter: _LyricsPainter(
+            rows,
+            _active,
+            browsing,
+            widget.palette,
+            timeline: _timeline,
+            entry: widget.rowReveal * _entry,
+            selected: _selectedRow(now),
+            readTime: () => (_position, _now),
+            repaint: _repaint,
+            hdr: widget.hdrActive ? _hdr : null,
+            scale: scale,
+            centered: widget.centered,
+            animateFocus: widget.centered && !_reduced,
+          ),
+        );
+        final viewport = Listener(
+          onPointerSignal: (event) {
+            if (event is PointerScrollEvent) {
+              if (_holdUntil <= _now || _transition) _startBrowse();
+              _browseBy(event.scrollDelta.dy);
+            }
+          },
+          child: GestureDetector(
+            behavior: widget.centered
+                ? HitTestBehavior.translucent
+                : HitTestBehavior.opaque,
+            onVerticalDragStart: (_) {
+              _startBrowse();
+              _dragging = true;
+              _pendingSeek = -1;
+            },
+            onVerticalDragUpdate: (event) => _browseBy(-event.delta.dy),
+            onVerticalDragEnd: (event) {
+              _dragging = false;
+              final velocity = (-event.velocity.pixelsPerSecond.dy * .6).clamp(
+                -_height * 2.5,
+                _height * 2.5,
+              );
+              _offset = _offset.clamp(_minOffset, _maxOffset);
+              if (velocity.abs() > 24) {
+                _flingAt = _now;
+                _fling = FrictionSimulation(.045, _offset, velocity);
+              }
+              _holdUntil = _now + 3000;
+              _updateTicker();
+            },
+            onVerticalDragCancel: () {
+              _dragging = false;
+              _holdUntil = _now + 3000;
+              _updateTicker();
+            },
+            child: PipoHdrLyrics(
+              controller: _hdr,
+              active: widget.hdrActive && _entry >= .999,
+              fadeTop: topFade,
+              fadeBottom: box.maxHeight * bottomFade,
+              child: ShaderMask(
+                blendMode: BlendMode.dstIn,
+                shaderCallback: (rect) =>
+                    _edgeMask(rect, topFade, bottomFade, rows, browsing),
+                child: Stack(
+                  clipBehavior: Clip.hardEdge,
+                  fit: StackFit.expand,
+                  children: [
+                    if (widget.centered) RepaintBoundary(child: ink) else ink,
+                    for (final (slot, y, i) in rows)
+                      if (!slot.line.interlude &&
+                          (!widget.centered ||
+                              widget.rowReveal * _entry >= .995))
+                        Positioned(
+                          key: ValueKey(i),
+                          // Leave the exposed sides of the disc interactive.
+                          left: widget.centered ? slot.hitInset : 0,
+                          top: math.max(0.0, y),
+                          right: widget.centered ? slot.hitInset : 0,
+                          height:
+                              math.min(box.maxHeight, y + slot.height) -
+                              math.max(0.0, y),
+                          child: Semantics(
+                            container: true,
+                            button: true,
+                            label: slot.line.text,
+                            onTap: () => _seek(i),
+                            child: GestureDetector(
+                              excludeFromSemantics: true,
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _tap(i),
+                            ),
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        // A moving list of clipped button nodes can leave stale AX children
+        // on macOS. Give VoiceOver one stable lyrics element with seek actions.
+        if (!onMac) return viewport;
+        final current = _active.clamp(0, _slots.length - 1);
+        String spokenLine(int i) {
+          final line = _slots[i].line;
+          final text = line.macText ?? line.text;
+          return text.isEmpty ? '•••' : text;
+        }
+
+        return Semantics(
+          container: true,
+          excludeSemantics: true,
+          label: '歌词',
+          value: spokenLine(current),
+          increasedValue: current + 1 < _slots.length
+              ? spokenLine(current + 1)
+              : null,
+          decreasedValue: current > 0 ? spokenLine(current - 1) : null,
+          onIncrease: current + 1 < _slots.length
+              ? () => _seek(current + 1)
+              : null,
+          onDecrease: current > 0 ? () => _seek(current - 1) : null,
+          customSemanticsActions: {
+            for (final (slot, _, i) in rows)
+              if (!slot.line.interlude)
+                CustomSemanticsAction(
+                  label: '${i + 1} · ${slot.line.text}',
+                ): () =>
+                    _seek(i),
+          },
+          child: viewport,
+        );
+      },
+    );
+  }
+}
+
+class _TimedSelection {
+  const _TimedSelection(
+    this.word,
+    this.textStart,
+    this.textEnd, {
+    this.boxes = const [],
+    this.width = 0,
+    this.parts = const [],
+  });
+  final _Word word;
+  final List<ui.TextBox> boxes;
+  final double width;
+  final int textStart, textEnd;
+  final List<_TimedSelection> parts;
+  String get sourceText => word.text;
+}
+
+class _LyricFragment {
+  _LyricFragment(
+    this.text,
+    this.dy,
+    this.width,
+    this.font,
+    this.scaler,
+    this.alignment, {
+    this.role = 0,
+    this.voice,
+  }) {
+    final vocal = voice;
+    final words = vocal?.words ?? const <_Word>[];
+    if (_macPlayer && vocal != null) {
+      final layout = _macLyricLayout(
+        vocal.macText ?? text,
+        vocal.macWords ?? words,
+        width,
+        inkStyle,
+        scaler,
+      );
+      displayText = layout.text;
+      painter = _layout(Colors.white);
+      for (final span in layout.words) {
+        final parts = _macLyricPronunciationParts(
+          span.word,
+          displayText.substring(span.start, span.end),
+          span.start,
+        );
+        selections.add(
+          _TimedSelection(
+            span.word,
+            span.start,
+            span.end,
+            parts: [
+              for (final part in parts)
+                _TimedSelection(part.word, part.start, part.end),
+            ],
+          ),
+        );
+      }
+      return;
+    }
+    displayText = text;
+    painter = _layout(Colors.white);
+    var offset = 0;
+    for (final word in words) {
+      final end = offset + word.text.length;
+      selections.add(_selection((word: word, start: offset, end: end)));
+      offset = end;
+    }
+  }
+
+  final String text;
+  late final String displayText;
+  final int role;
+  final double dy;
+  final _Lyric? voice;
+  final double width, font;
+  final TextScaler scaler;
+  final TextAlign alignment;
+  late final TextPainter painter;
+  final selections = <_TimedSelection>[];
+  List<_SweepBand>? _bands;
+  List<_SweepBand> get bands => _bands ??= _sweepBands(this);
+  final _tints = <Color, TextPainter>{};
+  final _maskId = Object();
+
+  _TimedSelection _selection(_LyricGlyphSpan span) {
+    final boxes = painter.getBoxesForSelection(
+      TextSelection(baseOffset: span.start, extentOffset: span.end),
+      boxHeightStyle: ui.BoxHeightStyle.max,
+    );
+    return _TimedSelection(
+      span.word,
+      span.start,
+      span.end,
+      boxes: boxes,
+      width: boxes.fold(0.0, (sum, box) => sum + box.right - box.left),
+    );
+  }
+
+  Future<ui.Image> _alphaMask(double scale) async {
+    final glyphs = _layout(Colors.white);
+    final size = glyphs.size;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(scale);
+    glyphs.paint(canvas, Offset.zero);
+    final picture = recorder.endRecording();
+    glyphs.dispose();
+    try {
+      return await picture.toImage(
+        math.max(1, (size.width * scale).ceil()),
+        math.max(1, (size.height * scale).ceil()),
+      );
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  late final TextStyle inkStyle = TextStyle(
+    color: Colors.white,
+    fontFamily: 'InterDisplay',
+    fontSize: font,
+    fontWeight: _macPlayer
+        ? _macLyricWeight(voice?.macText ?? text)
+        : role == 0
+        ? FontWeight.w700
+        : FontWeight.w600,
+    height: 1.206,
+  );
+
+  TextPainter _layout(Color tint) => TextPainter(
+    text: TextSpan(
+      text: displayText,
+      style: inkStyle.copyWith(color: tint),
+    ),
+    textDirection: TextDirection.ltr,
+    textAlign: alignment,
+    textScaler: scaler,
+    textWidthBasis: TextWidthBasis.parent,
+  )..layout(minWidth: width, maxWidth: width);
+
+  TextPainter tinted(Color tint) {
+    if (tint == Colors.white) return painter;
+    final cached = _tints[tint];
+    if (cached != null) return cached;
+    if (_tints.length == 4) _tints.remove(_tints.keys.first)?.dispose();
+    return _tints[tint] = _layout(tint);
+  }
+
+  void releaseAtlases() {
+    for (final band in _bands ?? const <_SweepBand>[]) {
+      band.dispose();
+    }
+  }
+
+  void dispose() {
+    releaseAtlases();
+    painter.dispose();
+    for (final tint in _tints.values) {
+      tint.dispose();
+    }
+  }
+}
+
+class _LyricSlot {
+  _LyricSlot(
+    this.line,
+    this.top,
+    this.width,
+    this.font,
+    this.padding,
+    TextScaler scaler,
+    bool translation,
+    bool centered,
+  ) {
+    if (line.interlude) {
+      height = math.max(52, font * 1.206 + padding * 2);
+      return;
+    }
+    if (centered) {
+      // Reserve space for the 1.05 focus scale without shifting the centre.
+      final contentWidth = math.max(1.0, (width - 4) / 1.05);
+      for (final voice in [line, ...line.companions]) {
+        final main = identical(voice, line);
+        final size = main ? font : font * 14 / 22;
+        _LyricFragment add(String text, double size, int role) {
+          final fragment = _LyricFragment(
+            text,
+            0,
+            contentWidth,
+            size,
+            scaler,
+            TextAlign.center,
+            role: role,
+            voice: role < 2 ? voice : null,
+          );
+          fragments.add(fragment);
+          return fragment;
+        }
+
+        vocals.add(
+          _VocalLayout(
+            add(voice.macText ?? voice.text, size, main ? 0 : 1),
+            voice.roman.isEmpty ? null : add(voice.roman, size * 15 / 22, 3),
+            voice.translation.isEmpty
+                ? null
+                : add(voice.translation, size * 13 / 22, 2),
+          ),
+        );
+      }
+      return;
+    }
+    var y = padding;
+    final alignment = line.trailing ? TextAlign.right : TextAlign.left;
+    void add(String text, double size, int role, _Lyric? voice) {
+      if (text.trim().isEmpty) return;
+      final fragment = _LyricFragment(
+        text,
+        y,
+        width,
+        size,
+        scaler,
+        alignment,
+        role: role,
+        voice: voice,
+      );
+      fragments.add(fragment);
+      y += fragment.painter.height + (role == 0 ? 3 : 2);
+    }
+
+    add(line.text, font, 0, line);
+    for (final companion in line.companions) {
+      add(companion.text, font * .64, 1, companion);
+      add(companion.roman, font * .46, 2, null);
+      if (translation) add(companion.translation, font * .46, 2, null);
+    }
+    add(line.roman, font * .52, 2, null);
+    if (translation) add(line.translation, font * .52, 2, null);
+    height = math.max(52, y + padding);
+  }
+
+  final _Lyric line;
+  final double width, font, padding;
+  double top;
+  late double height;
+  final vocals = <_VocalLayout>[];
+  final focusFade = _LyricFade();
+  final blurFade = _LyricFade();
+
+  void reflow(double y, int position, double translation) {
+    top = y;
+    if (line.interlude) {
+      final focus = _lyricEase.transform(
+        ((position - line.start) / 100).clamp(0.0, 1.0),
+      );
+      height = font * (30 / 28 + 8.5 / 22 * 1.4 + 24 / 22 * focus);
+      return;
+    }
+    final inset = padding * (1 - translation * (1 - .032 / .044));
+    var cursor = inset;
+    for (var i = 0; i < vocals.length; i++) {
+      cursor += vocals[i].place(
+        cursor,
+        position,
+        translation,
+        i == 1 ? font * 7.5 / 22 : 0,
+      );
+    }
+    height = math.max(52, cursor + inset);
+  }
+
+  final fragments = <_LyricFragment>[];
+  late final double hitInset = math.max(
+    0.0,
+    (width -
+                fragments.fold<double>(
+                  0,
+                  (w, f) => math.max(w, f.painter.maxIntrinsicWidth),
+                )) /
+            2 -
+        14,
+  );
+
+  void dispose() {
+    for (final fragment in fragments) {
+      fragment.dispose();
+    }
+  }
+}
+
+class _LyricsPainter extends CustomPainter {
+  _LyricsPainter(
+    this.rows,
+    this.anchor,
+    this.browsing,
+    this.palette, {
+    required this.readTime,
+    required this.hdr,
+    required this.scale,
+    required this.centered,
+    required this.animateFocus,
+    required this.timeline,
+    required this.entry,
+    required this.selected,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
+
+  final List<(_LyricSlot, double, int)> rows;
+  final int anchor;
+  final bool browsing;
+  final _CoverPalette palette;
+  final (int, int) Function() readTime;
+  final PipoHdrLyricsController? hdr;
+  final double scale;
+  final bool centered, animateFocus;
+  final _LyricTimeline timeline;
+  final double entry;
+  final int selected;
+
+  @override
+  bool? hitTest(Offset position) => centered ? false : null;
+
+  PipoHdrLyricGlyph _scaleGlyph(
+    PipoHdrLyricGlyph glyph,
+    Offset shift,
+    double zoom,
+  ) {
+    Rect scaleRect(Rect rect) => Rect.fromPoints(
+      rect.topLeft * zoom,
+      rect.bottomRight * zoom,
+    ).shift(shift);
+
+    return PipoHdrLyricGlyph(
+      id: glyph.id,
+      mask: glyph.mask,
+      opacity: glyph.opacity,
+      bounds: scaleRect(glyph.bounds),
+      completed: glyph.completed.map(scaleRect).toList(),
+      sweeps: [
+        for (final sweep in glyph.sweeps)
+          PipoHdrLyricSweep(
+            rect: scaleRect(sweep.rect),
+            edge: sweep.edge * zoom + shift.dx,
+            feather: sweep.feather * zoom,
+            rtl: sweep.rtl,
+            emphasis: sweep.emphasis,
+            tint: sweep.tint,
+          ),
+      ],
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // CustomPaint may draw outside a Stack even if its child boxes fit.
+    // Clip before applying the edge fade, including partially visible rows.
+    canvas.save();
+    canvas.clipRect(Offset.zero & size, doAntiAlias: false);
+    final (position, now) = readTime();
+    final current = centered ? timeline.current(position) : -1;
+    final glyphs = hdr?.enabled == true ? <PipoHdrLyricGlyph>[] : null;
+    for (final (slot, top, index) in rows) {
+      final line = slot.line;
+      if (centered) {
+        if (entry < .999) {
+          final delay = browsing
+              ? 0.0
+              : math.min(.32, (index - anchor).abs() * .035);
+          if (entry <= delay) continue;
+          final remaining = (1 - entry) / (1 - delay);
+          final alpha = 1 - remaining * remaining * remaining;
+          canvas.saveLayer(
+            Rect.fromLTWH(0, top, slot.width, slot.height).inflate(12),
+            Paint()..color = Colors.white.withValues(alpha: alpha),
+          );
+        }
+        if (line.interlude) {
+          _paintInterlude(canvas, slot, top, position);
+        } else {
+          _paintDesktopRow(
+            canvas,
+            slot,
+            top,
+            index,
+            position,
+            now,
+            current == index,
+            glyphs,
+          );
+        }
+        if (entry < .999) canvas.restore();
+        continue;
+      }
+      final focused = position >= line.start && position < line.end;
+      final distance = (index - anchor).abs();
+      if (line.interlude) {
+        final fade = focused ? 1.0 : .25;
+        final pulse = focused
+            ? 1 + math.sin(now / 5000 * math.pi * 2) * .1
+            : 1.0;
+        const dotStart = 6.0;
+        for (var i = 0; i < 3; i++) {
+          final lit =
+              focused &&
+              position >= line.start + (line.end - line.start) * i / 3;
+          canvas.drawCircle(
+            Offset(dotStart + 14.0 * i, top + slot.height / 2),
+            4.25 * pulse,
+            Paint()
+              ..color = palette.foreground.withValues(
+                alpha: fade * (lit ? 1 : .30),
+              ),
+          );
+        }
+        continue;
+      }
+
+      final opacity = browsing
+          ? .65
+          : const [.58, .36, .28, .23, .19][math.min(4, distance)];
+      for (final fragment in slot.fragments) {
+        final voice = fragment.voice;
+        final singing = voice == null
+            ? focused
+            : position >= voice.start && position < voice.end;
+        final plainFocus = index == anchor && position >= line.start;
+        final origin = Offset(0, top + fragment.dy);
+        final normal = singing
+            ? fragment.selections.isEmpty
+                  ? palette.foreground
+                  : palette.unsung
+            : palette.foreground.withValues(
+                alpha: plainFocus && fragment.selections.isEmpty ? .8 : opacity,
+              );
+        final tint = fragment.role == 2
+            ? normal.withValues(alpha: normal.a * .7)
+            : normal;
+        fragment.tinted(tint).paint(canvas, origin);
+        if (!singing) continue;
+        final bounds = origin & fragment.painter.size;
+        if (fragment.selections.isEmpty) {
+          if (glyphs != null && fragment.role != 2) {
+            glyphs.add(
+              PipoHdrLyricGlyph(
+                id: (fragment._maskId, scale),
+                mask: () => fragment._alphaMask(scale),
+                bounds: bounds,
+                completed: [bounds],
+                sweeps: const [],
+              ),
+            );
+          }
+          continue;
+        }
+
+        // Geometry follows TextPainter's real line breaks and bidi runs.
+        // Each token keeps its own audio interval, including overlapping voices.
+        final completed = Path();
+        final sweeping = <(Rect, bool, double)>[];
+        var hasCompleted = false;
+        final completedRects = glyphs == null ? null : <Rect>[];
+        final activeSweeps = glyphs == null ? null : <PipoHdrLyricSweep>[];
+        for (final selection in fragment.selections) {
+          final word = selection.word;
+          if (position < word.start) continue;
+          if (position >= word.end) {
+            for (final box in selection.boxes) {
+              final rect = box.toRect().shift(origin);
+              completed.addRect(rect);
+              completedRects?.add(rect);
+              hasCompleted = true;
+            }
+            continue;
+          }
+          var remaining =
+              selection.width *
+              ((position - word.start) / math.max(1, word.end - word.start));
+          for (final box in selection.boxes) {
+            final rect = box.toRect().shift(origin);
+            if (remaining >= rect.width) {
+              completed.addRect(rect);
+              completedRects?.add(rect);
+              hasCompleted = true;
+            } else if (remaining > 0) {
+              sweeping.add((
+                rect,
+                box.direction == TextDirection.rtl,
+                remaining,
+              ));
+            }
+            remaining -= rect.width;
+          }
+        }
+        final foreground = fragment.tinted(palette.foreground);
+        if (hasCompleted) {
+          canvas.save();
+          canvas.clipPath(completed, doAntiAlias: false);
+          foreground.paint(canvas, origin);
+          canvas.restore();
+        }
+
+        for (final (rect, rtl, distance) in sweeping) {
+          final edge = rtl ? rect.right - distance : rect.left + distance;
+          final feather = math.min(7.0, rect.width * .35);
+          activeSweeps?.add(
+            PipoHdrLyricSweep(
+              rect: rect,
+              edge: edge,
+              feather: feather,
+              rtl: rtl,
+            ),
+          );
+          canvas.save();
+          canvas.clipRect(rect);
+          canvas.saveLayer(rect, Paint());
+          foreground.paint(canvas, origin);
+          final start = Offset(edge + (rtl ? feather : -feather), rect.top);
+          final end = Offset(edge + (rtl ? -feather : feather), rect.top);
+          canvas.drawRect(
+            rect,
+            Paint()
+              ..blendMode = BlendMode.dstIn
+              ..shader = ui.Gradient.linear(start, end, [
+                Colors.black,
+                Colors.transparent,
+              ]),
+          );
+          canvas.restore();
+          canvas.restore();
+        }
+        if (glyphs != null && (hasCompleted || activeSweeps!.isNotEmpty)) {
+          glyphs.add(
+            PipoHdrLyricGlyph(
+              id: (fragment._maskId, scale),
+              mask: () => fragment._alphaMask(scale),
+              bounds: bounds,
+              completed: completedRects!,
+              sweeps: activeSweeps!,
+            ),
+          );
+        }
+      }
+    }
+    canvas.restore();
+    if (glyphs != null) hdr!.submit(glyphs);
+  }
+
+  @override
+  bool shouldRepaint(_LyricsPainter oldDelegate) => true;
+}

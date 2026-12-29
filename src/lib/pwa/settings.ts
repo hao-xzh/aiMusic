@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import type { AiConfigPublic } from "@/lib/tauri";
+import type { AiConfigPublic } from "@/lib/pwa/bridge-types";
 import { defaultSettings,repository,type NativeSettings } from "./model";
 import { readPreference,writePreference } from "./storage";
 import { pwaInvoke } from "./api";

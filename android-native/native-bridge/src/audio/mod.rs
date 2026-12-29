@@ -1,66 +1,94 @@
 use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-#[path = "../../../../src-tauri/src/audio/analysis.rs"]
 mod analysis;
+mod pitch;
+mod render;
+mod splice;
+mod stem_edit;
+mod stretch;
+mod structure;
 pub use analysis::AnalysisControl;
+pub use stem_edit::edit_stem_json;
 
-const DEFAULT_MAX_BYTES: i64 = 2 * 1024 * 1024 * 1024;
-const MIN_MAX_BYTES: i64 = 64 * 1024 * 1024;
 const FEATURE_CACHE_VERSION: &str = "v2";
+const MAX_CACHED_RENDERS: usize = 8;
 
+/// 音频字节只存一份：在 Kotlin 侧的 Media3 播放缓存里。这里不再常驻整曲音频，
+/// 只保留特征/结构 JSON、近期渲染片段，以及分析期间用完即删的临时文件。
 #[derive(Debug, Clone)]
 pub struct NativeAudioStore {
-    root: PathBuf,
-    audio_dir: PathBuf,
+    tmp_dir: PathBuf,
+    render_dir: PathBuf,
     feature_dir: PathBuf,
-    config_path: PathBuf,
+    structure_dir: PathBuf,
     client: reqwest::Client,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioConfig {
-    max_bytes: i64,
+/// 分析用音频从哪来：Kotlin 从 Media3 播放缓存读出的完整文件（`path`，由 Kotlin 负责删除），
+/// 缺失时才按 `url` 下载到临时文件、用完即删。`cache_only` = 只查已缓存的分析结果，未命中返回 null。
+#[derive(Debug, Clone)]
+pub struct AudioSource {
+    pub path: Option<PathBuf>,
+    pub url: String,
+    pub cache_only: bool,
 }
 
+/// 临时下载的文件在离开作用域时删除（含 `?` 提前返回与 panic 展开）；Kotlin 给的 path 不归这里删。
 struct AudioFile {
     path: PathBuf,
     temporary: bool,
 }
 
+impl Drop for AudioFile {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 设置页统计里属于 Rust 侧的残留：渲染片段 + 进行中的临时下载。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioCacheStats {
     total_bytes: i64,
     count: i64,
-    max_bytes: i64,
 }
 
 impl NativeAudioStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         let root = root.join("native-audio");
-        let audio_dir = root.join("audio-cache");
+        let tmp_dir = root.join("audio-tmp");
+        let render_dir = root.join("transition-render");
         let feature_dir = root.join("audio-features");
-        std::fs::create_dir_all(&audio_dir)
-            .with_context(|| format!("create audio cache dir {}", audio_dir.display()))?;
-        std::fs::create_dir_all(&feature_dir)
-            .with_context(|| format!("create audio feature dir {}", feature_dir.display()))?;
+        let structure_dir = root.join("audio-structure");
+        for dir in [&structure_dir, &feature_dir, &render_dir, &tmp_dir] {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("create audio dir {}", dir.display()))?;
+        }
+        // 旧版把整曲音频再存一份在 audio-cache（与 Media3 播放缓存重复、占掉一半容量），
+        // 文件按分析 id 命名、拿不到播放缓存 key，无法迁入 Media3，直接删除。
+        let _ = std::fs::remove_dir_all(root.join("audio-cache"));
+        let _ = std::fs::remove_file(root.join("audio-config.json"));
+        // 临时文件只在单次分析内有效，进程被杀时可能残留。
+        let _ = clear_files(&tmp_dir);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45))
             .build()
             .context("build audio http client")?;
         Ok(Self {
-            config_path: root.join("audio-config.json"),
-            root,
-            audio_dir,
+            tmp_dir,
+            render_dir,
             feature_dir,
+            structure_dir,
             client,
         })
     }
@@ -68,101 +96,285 @@ impl NativeAudioStore {
     pub fn stats(&self) -> Result<AudioCacheStats> {
         let mut total_bytes = 0_i64;
         let mut count = 0_i64;
-        for entry in std::fs::read_dir(&self.audio_dir)
-            .with_context(|| format!("read audio cache dir {}", self.audio_dir.display()))?
-        {
-            let entry = entry?;
-            let meta = match entry.metadata() {
-                Ok(meta) if meta.is_file() => meta,
-                _ => continue,
-            };
-            total_bytes += meta.len() as i64;
-            count += 1;
-        }
-        Ok(AudioCacheStats {
-            total_bytes,
-            count,
-            max_bytes: self.max_bytes(),
-        })
-    }
-
-    pub fn set_max_mb(&self, mb: i64) -> Result<()> {
-        let max_bytes = (mb * 1024 * 1024).max(MIN_MAX_BYTES);
-        self.write_config(AudioConfig { max_bytes })?;
-        self.evict_to_fit()?;
-        Ok(())
-    }
-
-    pub fn clear_cache(&self) -> Result<()> {
-        if let Ok(entries) = std::fs::read_dir(&self.audio_dir) {
+        for dir in [&self.render_dir, &self.tmp_dir] {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
             for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    let _ = std::fs::remove_file(path);
-                }
+                let meta = match entry.metadata() {
+                    Ok(meta) if meta.is_file() => meta,
+                    _ => continue,
+                };
+                total_bytes += meta.len() as i64;
+                count += 1;
             }
         }
-        Ok(())
+        Ok(AudioCacheStats { total_bytes, count })
+    }
+
+    /// 清除渲染片段与临时文件；特征/结构 JSON 是分析结果不是音频，保留。
+    pub fn clear_cache(&self) -> Result<()> {
+        let renders = clear_files(&self.render_dir).context("clear rendered audio cache");
+        let temporary = clear_files(&self.tmp_dir).context("clear temporary audio cache");
+        renders.and(temporary)
     }
 
     pub async fn features_json(
         &self,
         track_id: i64,
-        url: String,
-        cache_bytes: bool,
+        source: AudioSource,
         control: &analysis::AnalysisControl,
     ) -> Result<Value> {
         control.check("feature cache")?;
         if let Some(features) = self.read_features(track_id)? {
             return Ok(serde_json::to_value(features)?);
         }
+        if source.cache_only {
+            return Ok(Value::Null);
+        }
 
-        let audio_file = self
-            .ensure_audio_file(track_id, &url, cache_bytes, control)
-            .await?;
+        let audio_file = self.ensure_audio_file(track_id, &source, control).await?;
         let features_result = analysis::analyze_file_controlled(track_id, &audio_file.path, control)
             .with_context(|| format!("analyze audio features for track {track_id}"));
-        if audio_file.temporary {
-            let _ = std::fs::remove_file(&audio_file.path);
-        }
+        drop(audio_file);
         let features = features_result?;
         control.check("feature cache write")?;
         self.write_features(track_id, &features)?;
         Ok(serde_json::to_value(features)?)
     }
 
-    fn max_bytes(&self) -> i64 {
-        self.read_config()
-            .map(|cfg| cfg.max_bytes.max(MIN_MAX_BYTES))
-            .unwrap_or(DEFAULT_MAX_BYTES)
+    /// 智能切歌渲染桥接片段：两首歌的出段/入段离线混成 WAV（变速对拍 + 效果），由辅播放器播放。
+    /// 同一组参数的结果按哈希复用。
+    pub async fn render_transition_json(
+        &self,
+        raw_args: Value,
+        control: &analysis::AnalysisControl,
+    ) -> Result<Value> {
+        control.check("render cache")?;
+        let cache_only = raw_args
+            .get("cacheOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // 哈希只认渲染参数本身：请求控制字段与 Kotlin 每次新建的临时音频路径不参与。
+        let mut keyed = raw_args.clone();
+        if let Some(obj) = keyed.as_object_mut() {
+            obj.remove("requestId");
+            obj.remove("maxWorkMs");
+            obj.remove("cacheOnly");
+            for deck in ["outgoing", "incoming"] {
+                if let Some(deck) = obj.get_mut(deck).and_then(Value::as_object_mut) {
+                    deck.remove("path");
+                    deck.remove("cacheKey");
+                }
+            }
+        }
+        let key = format!("{:x}", md5::compute(serde_json::to_vec(&keyed)?));
+        std::fs::create_dir_all(&self.render_dir)
+            .with_context(|| format!("create render dir {}", self.render_dir.display()))?;
+        let wav_path = self.render_dir.join(format!("{key}.wav"));
+        let meta_path = self.render_dir.join(format!("{key}.json"));
+        if wav_path.exists() && meta_path.exists() {
+            let raw = std::fs::read_to_string(&meta_path)?;
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        if cache_only {
+            return Ok(Value::Null);
+        }
+        let args: render::RenderArgs =
+            serde_json::from_value(raw_args).context("parse render args")?;
+        let outgoing = self
+            .ensure_audio_file(args.outgoing.track_id, &args.outgoing.source(), control)
+            .await?;
+        let incoming = self
+            .ensure_audio_file(args.incoming.track_id, &args.incoming.source(), control)
+            .await?;
+        let outgoing_beats = self.cached_structure_beats(args.outgoing.track_id);
+        let incoming_beats = self.cached_structure_beats(args.incoming.track_id);
+        let result = render::render(
+            &outgoing.path,
+            &incoming.path,
+            &args,
+            render::LocalBeats {
+                outgoing: outgoing_beats.as_deref(),
+                incoming: incoming_beats.as_deref(),
+            },
+            &wav_path,
+            control,
+        )
+        // 带上完整错误链（如采样率不一致），诊断里才看得到根因。
+        .map_err(|e| {
+            anyhow!(
+                "render transition {} -> {}: {e:#}",
+                args.outgoing.track_id,
+                args.incoming.track_id
+            )
+        });
+        drop((outgoing, incoming));
+        let output = result?;
+        let value = serde_json::to_value(&output)?;
+        std::fs::write(&meta_path, serde_json::to_vec(&value)?)?;
+        prune_renders(&self.render_dir, MAX_CACHED_RENDERS);
+        Ok(value)
     }
 
-    fn read_config(&self) -> Result<AudioConfig> {
-        let raw = std::fs::read_to_string(&self.config_path)?;
-        Ok(serde_json::from_str(&raw)?)
+    /// 单播放器拼接渲染：输出文件由 Kotlin 指定并按租约清理，这里不缓存、不淘汰。
+    pub async fn render_splice_json(
+        &self,
+        raw_args: Value,
+        control: &analysis::AnalysisControl,
+    ) -> Result<Value> {
+        let args: splice::SpliceArgs = serde_json::from_value(raw_args).context("parse splice args")?;
+        let outgoing = self
+            .ensure_audio_file(args.outgoing.track_id, &args.outgoing.source(), control)
+            .await?;
+        let incoming = self
+            .ensure_audio_file(args.incoming.track_id, &args.incoming.source(), control)
+            .await?;
+        let outgoing_beats = self.cached_structure_beats(args.outgoing.track_id);
+        let incoming_beats = self.cached_structure_beats(args.incoming.track_id);
+        let result = splice::render_splice(
+            &outgoing.path,
+            &incoming.path,
+            &args,
+            render::LocalBeats {
+                outgoing: outgoing_beats.as_deref(),
+                incoming: incoming_beats.as_deref(),
+            },
+            control,
+        )
+        .map_err(|e| {
+            anyhow!(
+                "render splice {} -> {}: {e:#}",
+                args.outgoing.track_id,
+                args.incoming.track_id
+            )
+        });
+        drop((outgoing, incoming));
+        Ok(serde_json::to_value(&result?)?)
     }
 
-    fn write_config(&self, cfg: AudioConfig) -> Result<()> {
-        std::fs::create_dir_all(&self.root)?;
-        std::fs::write(&self.config_path, serde_json::to_vec_pretty(&cfg)?)?;
-        Ok(())
+    /// 解码一段 f32 LE 交错立体声窗口。显式指定分轨模型采样率时只返回实际解码到的帧。
+    pub async fn decode_window_json(
+        &self,
+        raw_args: Value,
+        control: &analysis::AnalysisControl,
+    ) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WindowArgs {
+            deck: render::DeckArgs,
+            end_ms: f64,
+            output_path: String,
+            target_sample_rate: Option<u32>,
+        }
+        let args: WindowArgs = serde_json::from_value(raw_args).context("parse window args")?;
+        let file = self
+            .ensure_audio_file(args.deck.track_id, &args.deck.source(), control)
+            .await?;
+        let sample_rate = render::probe_sample_rate(&file.path)?;
+        let start_s = (args.deck.start_ms / 1000.0).max(0.0);
+        let dur_s = (args.end_ms / 1000.0 - start_s).max(0.0);
+        if dur_s <= 0.0 {
+            return Err(anyhow!("empty window"));
+        }
+        let (samples, sample_rate) = match args.target_sample_rate {
+            Some(target) => (
+                splice::decode_stem_window(
+                    &file.path, start_s, args.end_ms / 1000.0, args.deck.gapless, sample_rate, target, control,
+                )?,
+                target,
+            ),
+            None => (
+                render::decode_segment(&file.path, start_s, dur_s, args.deck.gapless, control)?,
+                sample_rate,
+            ),
+        };
+        drop(file);
+        let output = std::path::Path::new(&args.output_path);
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for s in &samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(output, bytes).with_context(|| format!("write {}", output.display()))?;
+        Ok(serde_json::json!({
+            "path": args.output_path,
+            "sampleRate": sample_rate,
+            "channels": 2,
+            "frames": samples.len() / 2,
+            "startMs": start_s * 1000.0,
+        }))
+    }
+
+    fn cached_structure_beats(&self, track_id: i64) -> Option<Vec<f32>> {
+        let path = self.structure_dir.join(format!(
+            "{track_id}.s{}.json",
+            structure::STRUCTURE_VERSION
+        ));
+        let raw = std::fs::read_to_string(path).ok()?;
+        let value: Value = serde_json::from_str(&raw).ok()?;
+        Some(
+            value
+                .get("beats")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|v| v as f32)
+                .collect(),
+        )
+    }
+
+    /// 智能切歌用的结构分析（节拍/小节/乐句/调性…），音频来源同特征分析。
+    pub async fn structure_json(
+        &self,
+        track_id: i64,
+        source: AudioSource,
+        control: &analysis::AnalysisControl,
+    ) -> Result<Value> {
+        control.check("structure cache")?;
+        let cache_path = self.structure_dir.join(format!(
+            "{track_id}.s{}.json",
+            structure::STRUCTURE_VERSION
+        ));
+        if cache_path.exists() {
+            let raw = std::fs::read_to_string(&cache_path)?;
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        if source.cache_only {
+            return Ok(Value::Null);
+        }
+        let audio_file = self.ensure_audio_file(track_id, &source, control).await?;
+        let result = structure::analyze_structure(track_id, &audio_file.path, control)
+            .with_context(|| format!("analyze audio structure for track {track_id}"));
+        drop(audio_file);
+        let structure = result?;
+        control.check("structure cache write")?;
+        let value = serde_json::to_value(&structure)?;
+        std::fs::write(&cache_path, serde_json::to_vec(&value)?)?;
+        // 旧版本结构缓存不再被读取，写入新版本后顺手删掉，避免占空间。
+        for version in 1..structure::STRUCTURE_VERSION {
+            let _ = std::fs::remove_file(
+                self.structure_dir.join(format!("{track_id}.s{version}.json")),
+            );
+        }
+        Ok(value)
     }
 
     async fn ensure_audio_file(
         &self,
         track_id: i64,
-        url: &str,
-        cache_bytes: bool,
+        source: &AudioSource,
         control: &analysis::AnalysisControl,
     ) -> Result<AudioFile> {
-        if let Some(path) = self.cached_audio_path(track_id)? {
+        if let Some(path) = source.path.as_ref().filter(|path| path.is_file()) {
             return Ok(AudioFile {
-                path,
+                path: path.clone(),
                 temporary: false,
             });
         }
+        let url = source.url.as_str();
         if url.trim().is_empty() {
-            return Err(anyhow!("missing audio url for track {track_id}"));
+            return Err(anyhow!("missing audio source for track {track_id}"));
         }
 
         control.check("download start")?;
@@ -183,53 +395,19 @@ impl NativeAudioStore {
         let ext = infer_ext_from_url(url)
             .or_else(|| content_type.as_deref().and_then(ext_from_content_type))
             .unwrap_or_else(|| "bin".to_string());
-        let path = self.audio_dir.join(format!("{track_id}.{ext}"));
-
-        if cache_bytes {
-            let tmp = path.with_extension(format!("{ext}.tmp"));
-            if let Err(error) = write_response_to_file(response, &tmp, control).await {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(error);
-            }
-            tokio::fs::rename(&tmp, &path)
-                .await
-                .with_context(|| format!("rename audio cache {}", path.display()))?;
-            self.evict_to_fit()?;
-            Ok(AudioFile {
-                path,
-                temporary: false,
-            })
-        } else {
-            let tmp = self
-                .audio_dir
-                .join(format!("{track_id}.analysis.{ext}.tmp"));
-            if let Err(error) = write_response_to_file(response, &tmp, control).await {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(error);
-            }
-            Ok(AudioFile {
-                path: tmp,
-                temporary: true,
-            })
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.tmp_dir.join(format!(
+            "{track_id}-{}.{ext}",
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(error) = write_response_to_file(response, &tmp, control).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(error);
         }
-    }
-
-    fn cached_audio_path(&self, track_id: i64) -> Result<Option<PathBuf>> {
-        let prefix = format!("{track_id}.");
-        for entry in std::fs::read_dir(&self.audio_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
-                continue;
-            };
-            if name.starts_with(&prefix) && !name.ends_with(".tmp") {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
+        Ok(AudioFile {
+            path: tmp,
+            temporary: true,
+        })
     }
 
     fn read_features(&self, track_id: i64) -> Result<Option<analysis::Acoustics>> {
@@ -250,36 +428,51 @@ impl NativeAudioStore {
         std::fs::write(path, serde_json::to_vec_pretty(features)?)?;
         Ok(())
     }
+}
 
-    fn evict_to_fit(&self) -> Result<()> {
-        let max_bytes = self.max_bytes();
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&self.audio_dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            if !meta.is_file() {
-                continue;
+fn clear_files(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut first_error = None;
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let path = entry.path();
+            if path.metadata()?.is_file() {
+                std::fs::remove_file(path)?;
             }
-            entries.push((entry.path(), meta.len() as i64, meta.modified().ok()));
-        }
-
-        let mut total: i64 = entries.iter().map(|(_, bytes, _)| *bytes).sum();
-        if total <= max_bytes {
-            return Ok(());
-        }
-
-        entries.sort_by_key(|(_, _, modified)| *modified);
-        for (path, bytes, _) in entries {
-            if total <= max_bytes {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total -= bytes;
+            Ok(())
+        });
+        if let Err(error) = result {
+            if error.kind() != ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(error);
             }
         }
-        Ok(())
     }
+    first_error.map_or(Ok(()), Err)
+}
 
+/// 渲染片段只服务近期几次切歌，按修改时间保留最新的若干个（wav + json 成对删除）。
+fn prune_renders(dir: &PathBuf, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut wavs: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            (path.extension().and_then(|x| x.to_str()) == Some("wav"))
+                .then(|| e.metadata().ok()?.modified().ok().map(|m| (path, m)))
+                .flatten()
+        })
+        .collect();
+    wavs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (path, _) in wavs.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json"));
+    }
 }
 
 async fn write_response_to_file(

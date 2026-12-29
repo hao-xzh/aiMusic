@@ -16,8 +16,6 @@ venv/
 .claude/
 next-env.d.ts
 tsconfig.tsbuildinfo
-src-tauri/target
-src-tauri/gen
 android-native/.gradle
 android-native/**/build
 android-native/**/target

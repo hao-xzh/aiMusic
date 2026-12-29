@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 332 332">
+  <circle cx="166" cy="166" r="165" fill="#080d20" stroke="#91b9ff" stroke-width="1.5"/>
+  <g stroke="#36487c" fill="none" stroke-width="1.4">
+    <circle cx="166" cy="166" r="154"/><circle cx="166" cy="166" r="145"/>
+    <circle cx="166" cy="166" r="136"/><circle cx="166" cy="166" r="127"/>
+    <circle cx="166" cy="166" r="118"/><circle cx="166" cy="166" r="109"/>
+    <circle cx="166" cy="166" r="100"/><circle cx="166" cy="166" r="91"/>
+    <circle cx="166" cy="166" r="82"/>
+  </g>
+  <path fill="none" stroke="#91b9ff" stroke-width="2" stroke-linecap="round" d="M21 166A145 145 0 0 1 112 31M48 166A118 118 0 0 1 75 91M311 166A145 145 0 0 1 245 288M292 182A127 127 0 0 1 261 250"/>
+  <circle cx="166" cy="166" r="73" fill="#ff633e"/>
+  <circle cx="166" cy="166" r="46" fill="#ffd277"/>
+  <path fill="#b63537" d="M95 183Q126 140 167 185Q199 213 238 157C246 245 119 277 95 183Z"/>
+  <path fill="#ff9362" d="M103 203Q130 172 164 193T232 195C205 253 135 253 103 203Z"/>
+  <circle cx="166" cy="166" r="13" fill="#fff1cc"/>
+  <circle cx="166" cy="166" r="7" fill="#080d20"/>
+</svg>

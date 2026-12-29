@@ -2,7 +2,7 @@
 
 Standalone local test page for resolving playable NetEase Cloud Music audio and exporting MP3 files.
 
-It is intentionally kept outside the product UI. It reuses the existing Rust NetEase client from `src-tauri`, including the saved login cookie.
+It is intentionally kept outside the product UI. It reuses the existing Rust NetEase client from `android-native/native-bridge/src/netease`, including the saved login cookie.
 
 ## Run
 

@@ -3,7 +3,7 @@ import path from "node:path";
 import { agentSessionScope,bridgeCall,PwaApiError,sessionDataDirectory } from "./bridge-server";
 import { runAgent,resolveContinuation,type QueueGoal,type AgentInput,type AgentCard,type PlayerCommand,type PlayerAcknowledgement } from "./agent-engine";
 import type { NativeTrack } from "./model";
-import type { UserProfile } from "@/lib/tauri";
+import type { UserProfile } from "@/lib/pwa/bridge-types";
 
 export type AgentTaskView={id:string;text:string;createdAt:number;updatedAt:number;status:"queued"|"running"|"waiting_player"|"succeeded"|"failed"|"cancelled";stage:string;reply:string;cards:AgentCard[];command:PlayerCommand|null};
 type Task=AgentTaskView & {input:AgentInput;journal?:Record<string,unknown>;activeGoal?:QueueGoal};

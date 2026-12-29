@@ -3,7 +3,7 @@
 import { useEffect,useState } from "react";
 import { parseLrc } from "@/lib/lrc";
 import { lrcLinesToYrcLines,parseYrc,type YrcLine } from "@/lib/yrc";
-import type { LyricData } from "@/lib/tauri";
+import type { LyricData } from "@/lib/pwa/bridge-types";
 import { repository,type NativeTrack } from "./model";
 import { messageOf,readRecord,writeRecord } from "./storage";
 import { pwaInvoke } from "./api";

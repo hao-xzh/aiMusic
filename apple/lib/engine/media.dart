@@ -1,0 +1,1369 @@
+part of '../engine.dart';
+
+class _SessionPlayer extends AudioPlayer {
+  _SessionPlayer()
+    : super(useLazyPreparation: false, handleInterruptions: false);
+
+  // On Darwin, AVQueuePlayer can announce the next index with the previous
+  // item's time anchor. Keep that old position out of the new song's clock,
+  // resume point and error recovery. A real seek always takes precedence.
+  Stopwatch? _handoff;
+  ({DateTime anchor, Stopwatch clock})? _lyricHandoff;
+
+  void beginHandoff() {
+    if (Platform.isMacOS) _handoff = Stopwatch();
+  }
+
+  void beginLyricHandoff() {
+    _lyricHandoff = (anchor: playbackEvent.updateTime, clock: Stopwatch());
+    updateLyricHandoff();
+  }
+
+  void updateLyricHandoff() {
+    final handoff = _lyricHandoff;
+    if (handoff == null) return;
+    // Index-only events and buffer-range updates can reuse the old anchor.
+    if (playbackEvent.updateTime.isAfter(handoff.anchor)) {
+      _lyricHandoff = null;
+    } else if (playing && processingState == ProcessingState.ready) {
+      handoff.clock.start();
+    } else {
+      handoff.clock.stop();
+    }
+  }
+
+  Duration get lyricPosition {
+    final handoff = _lyricHandoff;
+    return handoff == null ? _nativePosition() : handoff.clock.elapsed * speed;
+  }
+
+  void resetHandoff() {
+    _handoff = null;
+    _lyricHandoff = null;
+  }
+
+  @override
+  Duration get position {
+    final native = _nativePosition();
+    final handoff = _handoff;
+    if (handoff == null) return native;
+    if (processingState == ProcessingState.completed) {
+      _handoff = null;
+      return native;
+    }
+    if (playing && processingState == ProcessingState.ready) {
+      if (!handoff.isRunning) handoff.start();
+    } else {
+      handoff.stop();
+    }
+    final elapsed = handoff.elapsed * speed;
+    if (native > elapsed + const Duration(milliseconds: 900)) return elapsed;
+    if (native > Duration.zero && handoff.isRunning) _handoff = null;
+    return native;
+  }
+
+  Duration _nativePosition() {
+    // AVQueuePlayer can report a zero seekable range for a ready MP4. In
+    // that case just_audio clamps its clock to zero, even after a seek. Use
+    // the same native event anchor and speed, bounded by the catalogue length.
+    final event = playbackEvent;
+    if (!Platform.isMacOS ||
+        !playing ||
+        event.processingState != ProcessingState.ready ||
+        event.duration != Duration.zero) {
+      return super.position;
+    }
+    final segment = sequenceState.currentSource?.tag;
+    if (segment is! _Segment ||
+        segment.bridge != null ||
+        segment.end != null ||
+        segment.start != 0 ||
+        segment.entry.track.durationMs <= 0) {
+      return super.position;
+    }
+    final limit = Duration(milliseconds: segment.entry.track.durationMs);
+    final elapsed = DateTime.now().difference(event.updateTime) * speed;
+    final at = event.updatePosition + elapsed;
+    return at.isNegative ? Duration.zero : (at < limit ? at : limit);
+  }
+}
+
+class _QueueEntry {
+  _QueueEntry(this.token, this.track, {this.automatic = false});
+  final int token;
+  final Track track;
+  bool automatic;
+  int? shuffleOrder;
+}
+
+bool _isAppleTrack(Track track) => AppleMusic.isProvider(track.provider);
+
+int _integer(dynamic value) => value is num ? value.round() : 0;
+
+Json _readEngineJson(String? raw) {
+  if (raw == null) return {};
+  try {
+    final decoded = jsonDecode(raw);
+    return decoded is Json ? decoded : {};
+  } on FormatException {
+    return {};
+  }
+}
+
+class _MediaInput {
+  const _MediaInput(
+    this.track,
+    this.uri, {
+    this.cacheFile,
+    this.dolby = false,
+    this.account = 'local',
+  });
+  const _MediaInput.apple(this.track)
+    : uri = null,
+      dolby = false,
+      cacheFile = null,
+      account = 'local';
+
+  final Track track;
+  final Uri? uri;
+  final File? cacheFile;
+  final String account;
+  final bool dolby;
+
+  bool get isApple => uri == null;
+  String? get localPath => uri?.scheme == 'file' ? uri!.toFilePath() : null;
+
+  Json deck(int start, {required bool gapless}) => {
+    'trackId': _rustTrackId(track, account),
+    'url': localPath == null ? uri.toString() : '',
+    'path': ?localPath,
+    'startMs': start,
+    'gapless': gapless,
+    'gain': 1.0,
+  };
+}
+
+String _playbackOwner(Json accounts) {
+  final identities =
+      accounts.entries
+          .where((entry) => entry.value is Map && entry.value['id'] != null)
+          .map((entry) => '${entry.key}:${entry.value['id']}')
+          .toList()
+        ..sort();
+  return identities.isEmpty ? 'local' : identities.join('|');
+}
+
+String _accountStorageKey(String account) =>
+    sha256.convert(utf8.encode(account)).toString();
+
+int _rustTrackId(Track track, String account) {
+  final data = sha256.convert(utf8.encode('$account|${track.key}')).bytes;
+  var id = data.first & 0x7f;
+  for (final byte in data.skip(1).take(7)) {
+    id = (id << 8) | byte;
+  }
+  return id;
+}
+
+// Darwin probes the extensionless cache URL with bytes=0-1. Some origins
+// omit Accept-Ranges, so just_audio hands the proxy a whole 200 response.
+// Serve the exact local range while the original writer caches the file.
+// ignore: experimental_member_use
+class _MacCachingSource extends LockCachingAudioSource {
+  _MacCachingSource(super.uri, {required File cacheFile, required super.tag})
+    : _flac = path.extension(cacheFile.path) == '.flac',
+      super(cacheFile: cacheFile);
+
+  final bool _flac;
+  bool _reported = false, _servedRange = false;
+  bool _requested = false;
+
+  void warm() {
+    if (_requested) return;
+    unawaited(
+      request(0, 2)
+          .then((response) => response.stream.take(1).drain<void>())
+          .catchError((Object _) {
+            _requested = false;
+          }),
+    );
+  }
+
+  static Stream<List<int>> _slice(
+    Stream<List<int>> source,
+    int skip,
+    int remaining,
+  ) async* {
+    await for (final chunk in source) {
+      if (chunk.length <= skip) {
+        skip -= chunk.length;
+        continue;
+      }
+      final count = math.min(remaining, chunk.length - skip);
+      yield skip == 0 && count == chunk.length
+          ? chunk
+          : chunk is Uint8List
+          ? Uint8List.sublistView(chunk, skip, skip + count)
+          : chunk.sublist(skip, skip + count);
+      remaining -= count;
+      if (remaining == 0) return;
+      skip = 0;
+    }
+  }
+
+  @override
+  // ignore: experimental_member_use
+  Future<StreamAudioResponse> request([int? start, int? end]) async {
+    _requested = true;
+    final response = await super.request(start, end);
+    final mime = response.contentType.split(';').first.trim().toLowerCase();
+    final correctType =
+        _flac &&
+        const {
+          '',
+          'null',
+          'application/octet-stream',
+          'binary/octet-stream',
+          'audio/octet-stream',
+          'audio/mpeg',
+          'audio/mp3',
+        }.contains(mime);
+    if (correctType && !_reported) {
+      _reported = true;
+      Timeline.instantSync('Pipo.audio.flac.corrected');
+    }
+    final type = correctType ? 'audio/flac' : response.contentType;
+    final length = response.contentLength;
+    if (start != null &&
+        response.offset == null &&
+        length != null &&
+        start >= 0 &&
+        start < length) {
+      final stop = math.min(end ?? length, length);
+      if (stop > start) {
+        if (!_servedRange) {
+          _servedRange = true;
+          Timeline.instantSync('Pipo.audio.range.bounded');
+        }
+        // Bound both the advertised byte count and the stream. The normal
+        // full-body request passes through without copying or buffering.
+        // ignore: experimental_member_use
+        return StreamAudioResponse(
+          sourceLength: length,
+          contentLength: stop - start,
+          offset: start,
+          stream: start == 0 && stop == length
+              ? response.stream
+              : _slice(response.stream, start, stop - start),
+          contentType: type,
+        );
+      }
+    }
+    if (!correctType) return response;
+    // ignore: experimental_member_use
+    return StreamAudioResponse(
+      rangeRequestsSupported: response.rangeRequestsSupported,
+      sourceLength: response.sourceLength,
+      contentLength: response.contentLength,
+      offset: response.offset,
+      stream: response.stream,
+      contentType: type,
+    );
+  }
+}
+
+// Every queue entry needs a distinct proxy URL and tag, even when the
+// recording is already being cached by another entry. Reuse the existing
+// writer's range service instead of starting a second full network stream.
+// ignore: experimental_member_use
+class _MacCacheReader extends StreamAudioSource {
+  _MacCacheReader(this.writer, {required super.tag});
+  final _MacCachingSource writer;
+
+  @override
+  // ignore: experimental_member_use
+  Future<StreamAudioResponse> request([int? start, int? end]) =>
+      writer.request(start, end);
+}
+
+class _Segment {
+  _Segment(
+    this.entry,
+    this.input, {
+    this.start = 0,
+    this.end,
+    this.fallbackTail = false,
+    this.bridge,
+    this.take,
+    int? preciseStartUs,
+  }) {
+    final uri = bridge == null ? input.uri! : Uri.file(bridge!.file.path);
+    if (bridge != null) {
+      audio = AudioSource.uri(uri, tag: this);
+    } else if (start != 0 || end != null) {
+      audio = ClippingAudioSource(
+        child: AudioSource.uri(uri),
+        start: start == 0
+            ? null
+            : Duration(microseconds: preciseStartUs ?? start * 1000),
+        end: end == null ? null : Duration(milliseconds: end!),
+        tag: this,
+      );
+    } else if (input.cacheFile case final file? when uri.scheme != 'file') {
+      audio = _cacheSource(uri, file);
+    } else {
+      audio = AudioSource.uri(uri, tag: this);
+    }
+  }
+
+  final _QueueEntry entry;
+  final _MediaInput input;
+  final int start;
+  final int? end;
+  final bool fallbackTail;
+  final _RenderedBridge? bridge;
+  final _MixtapeTake? take;
+  late final IndexedAudioSource audio;
+  ({String player, String source})? macSource;
+  bool resumedFromBuffer = false;
+
+  // Re-selecting the preloaded song can leave the first source writing its
+  // .part file. Never let a second source truncate or rename that same file.
+  static final _writers = <String, WeakReference<_MacCachingSource>>{};
+
+  IndexedAudioSource _cacheSource(Uri uri, File file) {
+    if (!Platform.isMacOS) {
+      // ignore: experimental_member_use
+      return LockCachingAudioSource(uri, cacheFile: file, tag: this);
+    }
+    _writers.removeWhere((_, source) => source.target == null);
+    final writer = _writers[file.path]?.target;
+    if (writer != null) {
+      // The path already scopes account, provider, recording and quality.
+      // Do not reuse a stale writer retained after eviction or a failed URL.
+      if (writer._requested && File('${file.path}.part').existsSync()) {
+        return _MacCacheReader(writer, tag: this);
+      }
+      return AudioSource.uri(uri, tag: this);
+    }
+    final source = _MacCachingSource(uri, cacheFile: file, tag: this);
+    _writers[file.path] = WeakReference(source);
+    return source;
+  }
+
+  bool covers(int position) =>
+      position >= start && (end == null || position < end!);
+  int itemPosition(int sourcePosition) =>
+      bridge?.itemPosition(sourcePosition) ??
+      math.max(0, sourcePosition - start);
+  int sourcePosition(int itemPosition) {
+    final source = bridge?.sourcePosition(itemPosition) ?? start + itemPosition;
+    final limit = end ?? (start == 0 ? null : entry.track.durationMs);
+    return limit == null || limit < start
+        ? math.max(start, source)
+        : source.clamp(start, limit);
+  }
+
+  // AVQueuePlayer can still report the previous clip's duration while it
+  // switches items. Only a whole source can authoritatively change the length.
+  int reportedDuration(int? measured) =>
+      start == 0 &&
+          end == null &&
+          bridge == null &&
+          measured != null &&
+          measured > 0
+      ? measured
+      : entry.track.durationMs;
+}
+
+class _RenderedBridge {
+  const _RenderedBridge(
+    this.file,
+    this.cut,
+    this.incomingStart,
+    this.incomingEnd,
+    this.points, {
+    this.disposable = true,
+    this.takeId,
+    this.cutUs,
+    this.resumeUs,
+  });
+  final File file;
+  final int cut, incomingStart, incomingEnd;
+  final List<(double, double)> points;
+  final bool disposable;
+  final String? takeId;
+  final int? cutUs, resumeUs;
+
+  Future<void> discard() async {
+    if (disposable) await file.delete().catchError((Object _) => file);
+  }
+
+  int sourcePosition(int position) => _interpolate(position, inverse: false);
+  int itemPosition(int position) => _interpolate(position, inverse: true);
+
+  int _interpolate(int value, {required bool inverse}) {
+    if (points.isEmpty) {
+      return inverse
+          ? math.max(0, value - incomingStart)
+          : incomingStart + value;
+    }
+    (double, double) pair((double, double) point) =>
+        inverse ? (point.$2, point.$1) : point;
+    var start = pair(points.first);
+    for (final point in points.skip(1)) {
+      final end = pair(point);
+      if (value <= end.$1 && end.$1 > start.$1) {
+        final ratio = ((value - start.$1) / (end.$1 - start.$1)).clamp(
+          0.0,
+          1.0,
+        );
+        return (start.$2 + ratio * (end.$2 - start.$2)).round();
+      }
+      start = end;
+    }
+    return start.$2.round();
+  }
+}
+
+extension _EngineMedia on PlaybackEngine {
+  static const _plain = {
+    'id': 'plain-crossfade',
+    'beatmatch': 'never',
+    'outgoing': {
+      'gain': {
+        'points': [
+          {'t': 0, 'v': 1},
+          {'t': 1, 'v': 0, 'curve': 'equal-power-out'},
+        ],
+      },
+    },
+    'incoming': {
+      'gain': {
+        'points': [
+          {'t': 0, 'v': 0},
+          {'t': 1, 'v': 1, 'curve': 'equal-power-in'},
+        ],
+      },
+    },
+  };
+
+  _QueueEntry? _adjacentAfter(_QueueEntry entry) {
+    final at = _entryPositions[entry];
+    return at != null && at + 1 < _entries.length ? _entries[at + 1] : null;
+  }
+
+  bool _publishedTrack(_QueueEntry entry) =>
+      _mixing && entry.track.extra[_mixtapeModeKey] == _confirmedMixtape;
+
+  bool _preserveAlbum(Track a, Track b) {
+    if (_mixing || a.album.isEmpty) return false;
+    if (!Platform.isMacOS) return a.artist == b.artist && a.album == b.album;
+    if (a.album.trim().isEmpty ||
+        a.album.toLowerCase() != b.album.toLowerCase()) {
+      return false;
+    }
+    Iterable<String> artists(String value) => value
+        .toLowerCase()
+        .split(RegExp(r'[/&,、]'))
+        .map((name) => name.trim())
+        .where((name) => name.isNotEmpty);
+    return artists(a.artist).any(artists(b.artist).toSet().contains);
+  }
+
+  Future<List<_Segment>> _parts(
+    _QueueEntry entry,
+    _MediaInput input, {
+    int position = 0,
+  }) async {
+    if (_publishedTrack(entry)) {
+      final next = _adjacentAfter(entry);
+      final ref = entry.track.extra[_mixtapeTakeKey];
+      if (next != null && _publishedTrack(next) && ref is Json) {
+        final take = await _takes.lookup(ref);
+        if (take != null &&
+            take.matches(entry.track, next.track) &&
+            _adjacentAfter(entry) == next &&
+            position < take.bridge.cut) {
+          return [
+            _Segment(entry, input, end: take.bridge.cut, take: take),
+            _Segment(entry, input, start: take.bridge.cut, fallbackTail: true),
+          ];
+        }
+      }
+      return [_Segment(entry, input)];
+    }
+    // In normal Mac playback the original stays whole until a rendered
+    // transition has actually been queued, even on a cold network start.
+    if (Platform.isMacOS && !_mixing) return [_Segment(entry, input)];
+    final following = _adjacentAfter(entry);
+    if (following != null && _preserveAlbum(entry.track, following.track)) {
+      return [_Segment(entry, input)];
+    }
+    final length = _mixing ? 6000 : 2800;
+    final cut = entry.track.durationMs - length;
+    // URI clipping on AVQueuePlayer operates in the source timebase.
+    if ((_mixing || _seamless == true) &&
+        _mode != 'SingleLoop' &&
+        input.localPath != null &&
+        cut > 22000 &&
+        position < cut) {
+      return [
+        _Segment(entry, input, end: cut),
+        _Segment(entry, input, start: cut, fallbackTail: true),
+      ];
+    }
+    return [_Segment(entry, input)];
+  }
+
+  Future<List<_Segment>> _initialParts(
+    _QueueEntry entry,
+    _MediaInput input, {
+    required int position,
+    required bool requireTake,
+  }) async {
+    final parts = await _parts(entry, input, position: position);
+    final take = parts.first.take;
+    final next = _adjacentAfter(entry);
+    if (take == null || next == null) {
+      if (requireTake && entry.track.extra[_mixtapeTakeKey] != null) {
+        throw StateError('已确认的过渡无法与当前相邻曲目装配。');
+      }
+      return parts;
+    }
+    try {
+      final source = await _source(next.track);
+      if (source.isApple || _adjacentAfter(entry) != next) {
+        throw StateError('已确认过渡的下一首无法接入本机播放器。');
+      }
+      return [parts.first, ...await _bridgeSegments(next, source, take.bridge)];
+    } catch (_) {
+      if (requireTake) rethrow;
+      return parts;
+    }
+  }
+
+  Future<List<_Segment>> _bridgeSegments(
+    _QueueEntry next,
+    _MediaInput incoming,
+    _RenderedBridge bridge,
+  ) async {
+    final incomingTail = await _parts(
+      next,
+      incoming,
+      position: bridge.incomingEnd,
+    );
+    final tail = incomingTail.first;
+    return [
+      _Segment(
+        next,
+        incoming,
+        bridge: bridge,
+        start: bridge.incomingStart,
+        end: bridge.incomingEnd,
+      ),
+      _Segment(
+        next,
+        incoming,
+        start: bridge.incomingEnd,
+        preciseStartUs: bridge.resumeUs,
+        end: tail.end,
+        take: tail.take,
+      ),
+      ...incomingTail.skip(1),
+    ];
+  }
+
+  void _invalidateStage({bool queueEdit = false}) {
+    final active = _activeSegment;
+    final next = _nextEntry();
+    // Appending a radio batch should not tear down a valid A -> B seam.
+    // Use queue entry identity, since two slots can hold the same track.
+    if (queueEdit &&
+        Platform.isMacOS &&
+        !_mixing &&
+        !_staging &&
+        active != null &&
+        active.entry == _playingEntry &&
+        next != null &&
+        next != active.entry &&
+        _adjacentAfter(active.entry) == next &&
+        (_pcm?.next?.entry == next ||
+            _streamNext?.entry == next ||
+            (_segments.lastOrNull?.entry == next &&
+                _player.sequenceState.currentSource?.tag == active))) {
+      return;
+    }
+    _macPreload = null;
+    _streamNext = null;
+    ++_timelineRevision;
+    _cancelRender();
+    // Don't wait for obsolete network work before staging the new neighbour.
+    if (Platform.isMacOS) _stageTask = null;
+    if (active != null &&
+        _segments.any(
+          (part) => part.bridge?.takeId != null && part.entry != active.entry,
+        )) {
+      final owner = _generation;
+      final revision = _timelineRevision;
+      unawaited(
+        _withPlatform(() async {
+          if (_valid(owner) &&
+              revision == _timelineRevision &&
+              _activeSegment == active) {
+            await _reconcileUpcoming(active, _nextEntry(), revision);
+          }
+        }).then((_) => _onPlayerEvent(), onError: (Object _, StackTrace _) {}),
+      );
+    }
+    _requestStage();
+  }
+
+  void _requestStage() {
+    if (_failedMacStageToken != null &&
+        _playingEntry?.token == _failedMacStageToken) {
+      return;
+    }
+    // The original tail is already queued. Leave both items alone during
+    // the short bridge, and prepare C once B's original audio becomes current.
+    if (_pcm?.activeBridge != null) return;
+    if (!_ready ||
+        _disposed ||
+        externalPlayback ||
+        _initializingSource ||
+        _activeSegment == null) {
+      return;
+    }
+    if (_stageTask != null) {
+      _stageAgain = true;
+      return;
+    }
+    _stageAgain = false;
+    late final Future<void> task;
+    task = _stageNext(_generation, _timelineRevision).whenComplete(() {
+      if (identical(_stageTask, task)) {
+        _stageTask = null;
+        if (_stageAgain) _requestStage();
+      }
+    });
+    _stageTask = task;
+    unawaited(task);
+  }
+
+  Future<void> _stageNext(int owner, int revision) async {
+    if (_pcm case final pcm?) {
+      await _stagePcmNext(pcm, revision);
+      return;
+    }
+    final active = _activeSegment;
+    final next = _nextEntry();
+    if (active == null) return;
+    final mac = Platform.isMacOS;
+    bool live() =>
+        _valid(owner) &&
+        revision == _timelineRevision &&
+        _playingEntry == active.entry &&
+        (!mac ||
+            (_activeSegment == active &&
+                _player.sequenceState.currentSource?.tag == active &&
+                _nextEntry() == next));
+    try {
+      await _withPlatform(() async {
+        if (!live()) return;
+        await _reconcileUpcoming(active, next, revision);
+      });
+      if (mac) _onPlayerEvent();
+      if (!live() ||
+          next == null ||
+          next == active.entry ||
+          _isAppleTrack(next.track)) {
+        return;
+      }
+      final staged = _segments.where((part) => part.entry == next).firstOrNull;
+      if (staged?.bridge != null) return;
+      final incoming = staged?.input ?? await _source(next.track);
+      if (!live()) return;
+      final anchor = _segments
+          .where((part) => part.entry == active.entry && part.take != null)
+          .firstOrNull;
+      final take = anchor?.take;
+      if (anchor != null &&
+          take != null &&
+          take.matches(anchor.entry.track, next.track) &&
+          _adjacentAfter(anchor.entry) == next &&
+          positionMs < take.bridge.cut) {
+        final replacement = await _bridgeSegments(next, incoming, take.bridge);
+        var committed = false;
+        await _withPlatform(() async {
+          if (!live() ||
+              positionMs >= take.bridge.cut ||
+              _adjacentAfter(anchor.entry) != next) {
+            return;
+          }
+          final at = _segments.indexOf(anchor);
+          if (at < 0 || _segments.indexOf(_activeSegment!) > at) return;
+          await _replaceFollowing(at, replacement);
+          _committedRevision = revision;
+          committed = true;
+        });
+        if (committed) return;
+      }
+      if (mac &&
+          !_mixing &&
+          _seamless == true &&
+          staged == null &&
+          !incoming.dolby &&
+          (incoming.localPath != null || incoming.cacheFile != null)) {
+        // An uncached current song must keep streaming. Do not change its end
+        // while playing: that operation makes AVFoundation seek and preroll.
+        // Warm B now, then open its complete file on the continuous output.
+        final pending = _streamNext = _Segment(next, incoming);
+        _macPreload = pending.audio is _MacCachingSource ? pending : null;
+        _warmMacNext(active);
+        return;
+      }
+      if (staged == null) {
+        final prepared = await _parts(next, incoming);
+        await _withPlatform(() async {
+          if (!live() || _segments.isEmpty) return;
+          await _insertSegments(_segments.length, prepared);
+        });
+      }
+      if (mac && !live()) return;
+      _trimCache();
+      if (Platform.isMacOS && !_mixing) {
+        final queued = _segments
+            .where((part) => part.entry == next)
+            .firstOrNull;
+        if (live() && _activeSegment == active && queued != null) {
+          // Native queueing is immediate, even with smart transitions off.
+          // A cache fill can use the very same source as the native item.
+          _macPreload = queued.audio is _MacCachingSource ? queued : null;
+          _warmMacNext(active);
+        }
+        return;
+      }
+      if (!live() ||
+          _publishedTrack(active.entry) ||
+          incoming.localPath == null ||
+          active.input.localPath == null) {
+        return;
+      }
+      final cut = active.end;
+      if (cut == null ||
+          active.bridge != null ||
+          cut - positionMs < 4500 ||
+          (_seamless != true && !_mixing)) {
+        return;
+      }
+      final first = active.entry.track;
+      final second = next.track;
+      if (_preserveAlbum(first, second)) return;
+      final request =
+          'pipo-apple-splice-${DateTime.now().microsecondsSinceEpoch}';
+      _renderRequest = request;
+      final bridge = await _renderBridge(active, incoming, request);
+      if (bridge == null) return;
+      try {
+        if (!live() || cut - positionMs < 4500) return;
+        final replacement = await _bridgeSegments(next, incoming, bridge);
+        await _withPlatform(() async {
+          if (!live() || _activeSegment != active || cut - positionMs < 4500) {
+            return;
+          }
+          if (_segments.firstOrNull != active) return;
+          await _replaceFollowing(0, replacement);
+          _committedRevision = revision;
+        });
+      } finally {
+        if (!_segments.any((part) => part.bridge == bridge)) {
+          await bridge.file.delete();
+        }
+      }
+    } catch (_) {
+      // A missed render deadline retains the already staged unaltered audio.
+    } finally {
+      _onPlayerEvent();
+    }
+  }
+
+  Future<void> _reconcileUpcoming(
+    _Segment active,
+    _QueueEntry? next,
+    int revision,
+  ) async {
+    final at = _segments.indexOf(active);
+    if (at < 0) return;
+    final mac = Platform.isMacOS;
+    bool stillCurrent() =>
+        !mac ||
+        (_player.sequenceState.currentSource?.tag == active &&
+            revision == _timelineRevision);
+    // The Darwin backend reindexes relative to the already decremented
+    // playhead. Remove predecessors one at a time, newest first.
+    for (var i = at; i > 0; i--) {
+      if (!stillCurrent()) return;
+      await _removeSegments(i - 1, i);
+    }
+    if (!stillCurrent()) return;
+    final lastOwn = _segments.lastIndexWhere(
+      (part) => part.entry == active.entry,
+    );
+    if (lastOwn < 0) return;
+    final authored = _segments
+        .where((part) => part.entry == active.entry && part.take != null)
+        .firstOrNull
+        ?.take;
+    final stale = _segments
+        .skip(lastOwn + 1)
+        .any(
+          (part) =>
+              part.entry != next ||
+              (part.bridge != null &&
+                  (part.bridge!.takeId == null
+                      ? _committedRevision != revision
+                      : part.bridge!.takeId != authored?.id)),
+        );
+    if (!stale) return;
+    final fallbackStart = active.end;
+    if (active.bridge == null &&
+        fallbackStart != null &&
+        lastOwn == 0 &&
+        positionMs < fallbackStart) {
+      await _insertSegments(1, [
+        _Segment(
+          active.entry,
+          active.input,
+          start: fallbackStart,
+          fallbackTail: true,
+        ),
+      ]);
+    }
+    final from =
+        _segments.lastIndexWhere((part) => part.entry == active.entry) + 1;
+    if (stillCurrent()) await _removeSegments(from, _segments.length);
+  }
+
+  Future<void> _replaceFollowing(int anchor, List<_Segment> replacement) async {
+    final insert = anchor + 1;
+    final oldEnd = _segments.length;
+    await _insertSegments(insert, replacement);
+    await _removeSegments(
+      insert + replacement.length,
+      oldEnd + replacement.length,
+    );
+  }
+
+  // just_audio edits its local playlist before the native call completes.
+  // After an exception, removing a guessed index can remove the wrong item.
+  // Rebuild from the current recording once, retaining the user's last seek.
+  void _recoverQueueEdit(int owner) {
+    final entry = _playingEntry;
+    if (!Platform.isMacOS ||
+        !_valid(owner) ||
+        entry == null ||
+        _activeSegment?.entry != entry ||
+        _initializingSource ||
+        _finished ||
+        externalPlayback) {
+      return;
+    }
+    _failedMacStageToken = entry.token;
+    unawaited(
+      _load(
+        entry,
+        autoplay: _intentToPlay,
+        position: _pendingMacSeek?.target ?? positionMs,
+        preserveListen: true,
+      ),
+    );
+  }
+
+  Future<void> _insertSegments(int at, List<_Segment> segments) async {
+    final owner = _generation;
+    _segments.insertAll(at, segments);
+    try {
+      await _player.insertAudioSources(
+        at,
+        segments.map((part) => part.audio).toList(),
+      );
+    } on Exception {
+      _recoverQueueEdit(owner);
+      rethrow;
+    }
+  }
+
+  Future<void> _removeSegments(int start, int end) async {
+    if (start >= end) return;
+    final removed = _segments.sublist(start, end);
+    final owner = _generation;
+    try {
+      await _player.removeAudioSourceRange(start, end);
+    } on Exception {
+      _recoverQueueEdit(owner);
+      rethrow;
+    }
+    _segments.removeRange(start, end);
+    for (final part in removed) {
+      if (part.bridge case final bridge? when bridge.disposable) {
+        await bridge.discard();
+      }
+    }
+  }
+
+  Future<_RenderedBridge?> _renderBridge(
+    _Segment outgoing,
+    _MediaInput incoming,
+    String request, {
+    _NormalPlan? normal,
+    _MediaInput? localOutgoing,
+  }) async {
+    final cut = normal?.cut ?? outgoing.end!;
+    final file = File(path.join(_cache.splice.path, '$request.wav'));
+    var usable = false;
+    try {
+      final features = normal != null
+          ? null
+          : await Future.wait([
+              _audioFeatures(outgoing.input, '$request-a'),
+              _audioFeatures(incoming, '$request-b'),
+            ]);
+      final a = features?.first;
+      final b = features?.last;
+      if (_renderRequest != request) return null;
+      final end = normal == null
+          ? outgoing.entry.track.durationMs
+          : cut + normal.overlap;
+      final density = a?['outroVocalDensity'];
+      final outgoingVocalEnd =
+          normal?.vocalUntil ??
+          _secondsMs(a?['outroStartS']) ??
+          (density is num && density > .5 ? end : null);
+      final incomingVocalStart =
+          normal?.vocalFrom ?? _secondsMs(b?['vocalEntryS']);
+      final aBpm = a?['bpm'];
+      final bBpm = b?['bpm'];
+      double? ratio;
+      if (_mixing && aBpm is num && bBpm is num && aBpm > 0 && bBpm > 0) {
+        final tempo = bBpm / aBpm;
+        final multipliers = [tempo, tempo / 2, tempo * 2]
+          ..sort((a, b) => (a - 1).abs().compareTo((b - 1).abs()));
+        if ((multipliers.first - 1).abs() <= .08) ratio = multipliers.first;
+      }
+      final result = await Bridge.call('audio_render_splice', {
+        'requestId': request,
+        'maxWorkMs': 65000,
+        'outgoing': (localOutgoing ?? outgoing.input).deck(cut, gapless: false),
+        'incoming': incoming.deck(normal?.cue ?? 0, gapless: true),
+        'durationMs': end - cut,
+        'bridgeOnly': true,
+        if (normal != null) 'floatOutput': true,
+        'outputPath': file.path,
+        'style': ratio == null ? _plain : _withTempo(),
+        'tempoRatio': ?ratio,
+        if (ratio != null) 'incomingRecoveryMs': 1200,
+        'outgoingVocalUntilMs': ?outgoingVocalEnd?.clamp(cut, end),
+        'incomingVocalFromMs': ?incomingVocalStart,
+      });
+      if (result is! Json || _renderRequest != request) return null;
+      final resume = _integer(result['incomingEndSourceMs']);
+      final actualCut = _integer(result['outgoingCutMs']);
+      if (resume <= 0 ||
+          (normal == null && (actualCut - cut).abs() > 45) ||
+          (normal != null && (actualCut < cut || actualCut >= durationMs)) ||
+          (incoming.track.durationMs > 0 &&
+              resume >= incoming.track.durationMs - 1000) ||
+          !await file.exists()) {
+        return null;
+      }
+      final rawPoints = result['timeMap'];
+      final points = <(double, double)>[];
+      if (rawPoints is List) {
+        for (final raw in rawPoints) {
+          if (raw case [num item, num source]) {
+            points.add((item.toDouble(), source.toDouble()));
+          }
+        }
+      }
+      // Rust's map ends at the end of the overlap. Include the following
+      // two seconds of dry audio so the lyric clock and inverse seek advance.
+      if (normal != null) {
+        final total = (result['totalMs'] as num).toDouble();
+        final sourceEnd = (result['incomingEndSourceMs'] as num).toDouble();
+        if (total <= 0 || sourceEnd <= normal.cue) return null;
+        points.add((total, sourceEnd));
+      }
+      usable = true;
+      return _RenderedBridge(
+        file,
+        actualCut,
+        _integer(result['incomingStartSourceMs']),
+        resume,
+        points,
+        cutUs: normal == null
+            ? null
+            : ((result['outgoingCutMs'] as num) * 1000).round(),
+        resumeUs: normal == null
+            ? null
+            : ((result['incomingEndSourceMs'] as num) * 1000).round(),
+      );
+    } finally {
+      if (_renderRequest == request) _renderRequest = null;
+      if (!usable && await file.exists()) await file.delete();
+    }
+  }
+
+  int? _secondsMs(dynamic value) =>
+      value is num && value.isFinite ? (value * 1000).round() : null;
+
+  Json _withTempo() => {
+    ..._plain,
+    'id': 'pipo-beat-mix',
+    'beatmatch': 'required',
+    'incoming': {
+      ...(_plain['incoming'] as Map<String, Object>),
+      'tempo': {
+        'points': [
+          {'t': 0, 'v': 1},
+          {'t': 1, 'v': 1},
+        ],
+      },
+    },
+  };
+
+  Future<Json?> _audioFeatures(_MediaInput input, String request) async {
+    try {
+      final result = await Bridge.call('audio_get_features', {
+        ...input.deck(0, gapless: false),
+        'requestId': request,
+        'maxWorkMs': 12000,
+      });
+      return result is Json ? result : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _cancelRender() {
+    final ready = _macTransition?.ready;
+    _macTransition = null;
+    if (ready != null) unawaited(ready.discard());
+    final request = _renderRequest;
+    if (request == null) return;
+    _renderRequest = null;
+    for (final id in [
+      request,
+      '$request-a',
+      '$request-b',
+      if (request.startsWith('pipo-normal-')) ...[
+        '$request-a-structure',
+        '$request-b-structure',
+      ],
+    ]) {
+      unawaited(
+        Bridge.call('audio_cancel_features', {
+          'requestId': id,
+        }).then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+    }
+  }
+
+  Set<String> _cachePins() => {
+    if (_pcm?.next?.input.cacheFile case final file?) file.path,
+    if (_streamNext?.input.cacheFile case final file?) file.path,
+    for (final part in _segments)
+      if (part.input.cacheFile case final file?) file.path,
+  };
+
+  void _trimCache() {
+    if (!_ready || _disposed) return;
+    unawaited(_cache.trim(_cachePins).catchError((Object _, StackTrace _) {}));
+  }
+}
+
+class _PlaybackCache {
+  _PlaybackCache(Directory root)
+    : _directory = Directory(path.join(root.path, 'pipo-playback')),
+      splice = Directory(path.join(root.path, 'pipo-splice'));
+
+  final Directory _directory, splice;
+  String _account = 'local';
+  final _pendingClear = <String>{};
+  static const _extensions = {
+    '.mp3',
+    '.m4a',
+    '.alac',
+    '.aac',
+    '.flac',
+    '.wav',
+    '.aiff',
+    '.ogg',
+    '.opus',
+    '.caf',
+    '.mp4',
+  };
+  int maxMb = 0;
+  Future<void> _pending = Future<void>.value();
+
+  int get limitBytes => (maxMb > 0 ? maxMb : 512) * 1024 * 1024;
+
+  Future<void> open() async {
+    await _directory.create(recursive: true);
+    if (await splice.exists()) await splice.delete(recursive: true);
+    await splice.create();
+  }
+
+  Directory _forAccount(String account) =>
+      Directory(path.join(_directory.path, _accountStorageKey(account)));
+
+  Future<void> selectAccount(String account) async {
+    _account = account;
+    final directory = await _forAccount(account).create(recursive: true);
+    await for (final item in directory.list()) {
+      if (item is File && path.extension(item.path) == '.part') {
+        await item.delete();
+      }
+    }
+  }
+
+  String _base(Track track, bool dolby) {
+    final variant = track.extra['quality'] ?? track.extra['bitrate'] ?? '';
+    final base = sha256.convert(utf8.encode('${track.key}|$variant'));
+    return dolby ? '$base.dolby' : base.toString();
+  }
+
+  File? target(
+    Track track,
+    Uri uri, {
+    required String account,
+    required bool dolby,
+  }) {
+    if (uri.scheme != 'https' && uri.scheme != 'http') return null;
+    final ext = path.extension(uri.path).toLowerCase();
+    if (!_extensions.contains(ext)) return null;
+    final file = File(
+      path.join(_forAccount(account).path, '${_base(track, dolby)}$ext'),
+    );
+    return _pendingClear.contains(file.path) ? null : file;
+  }
+
+  Future<bool> complete(File file) async {
+    if (_pendingClear.contains(file.path)) return false;
+    final stat = await file.stat();
+    return stat.type == FileSystemEntityType.file && stat.size > 0;
+  }
+
+  Future<File?> lookup(
+    Track track, {
+    String? account,
+    bool dolby = false,
+  }) async {
+    final directory = _forAccount(account ?? _account);
+    final base = _base(track, dolby);
+    for (final ext in _extensions) {
+      final file = File(path.join(directory.path, '$base$ext'));
+      if (!_pendingClear.contains(file.path) && await file.exists()) {
+        try {
+          await file.setLastModified(DateTime.now());
+          if (await file.length() > 0) return file;
+        } on FileSystemException {
+          // An eviction between lookup and read leaves the origin available.
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<List<(File, FileStat)>> _files(String account) async {
+    final result = <(File, FileStat)>[];
+    final directory = _forAccount(account);
+    if (!await directory.exists()) return result;
+    await for (final item in directory.list()) {
+      if (item is File && _extensions.contains(path.extension(item.path))) {
+        final stat = await item.stat();
+        if (stat.type == FileSystemEntityType.file) result.add((item, stat));
+      }
+    }
+    return result;
+  }
+
+  Future<Json> stats() async {
+    final files = await _files(_account);
+    return {
+      'count': files.length,
+      'totalBytes': files.fold<int>(0, (bytes, file) => bytes + file.$2.size),
+    };
+  }
+
+  Future<void> trim(Set<String> Function() pins) => _mutate(pins, clear: false);
+  Future<void> clear(Set<String> Function() pins) => _mutate(pins, clear: true);
+
+  Future<void> _mutate(Set<String> Function() pins, {required bool clear}) {
+    final account = _account;
+    final operation = _pending.then((_) async {
+      final files = await _files(account);
+      var size = files.fold<int>(0, (bytes, file) => bytes + file.$2.size);
+      if (clear) _pendingClear.addAll(pins());
+      files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      for (final (file, stat) in files) {
+        if (!clear &&
+            !_pendingClear.contains(file.path) &&
+            size <= limitBytes) {
+          continue;
+        }
+        if (pins().contains(file.path)) continue;
+        if (await file.exists()) await file.delete();
+        final sidecar = File('${file.path}.mime');
+        if (await sidecar.exists()) await sidecar.delete();
+        _pendingClear.remove(file.path);
+        size -= stat.size;
+      }
+    });
+    _pending = operation.then((_) {}, onError: (Object _, StackTrace _) {});
+    return operation;
+  }
+}
+
+class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
+  _PipoAudioHandler(this.engine);
+  final PlaybackEngine engine;
+
+  MediaItem _item(Track track, int token, {int? duration}) {
+    final art = Uri.tryParse(track.cover);
+    final length = duration ?? track.durationMs;
+    return MediaItem(
+      id: '$token:${track.key}',
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      duration: length > 0 ? Duration(milliseconds: length) : null,
+      artUri:
+          art != null && const {'http', 'https', 'file'}.contains(art.scheme)
+          ? art
+          : null,
+    );
+  }
+
+  void publishQueue() => queue.add(
+    engine.externalPlayback
+        ? engine.queue.indexed
+              .map((entry) => _item(entry.$2, entry.$1))
+              .toList()
+        : engine._entries
+              .map((entry) => _item(entry.track, entry.token))
+              .toList(),
+  );
+
+  void publish() {
+    final entry = engine._playingEntry;
+    final external = engine.externalPlayback;
+    final track = external ? engine.current : entry?.track;
+    final item = track == null
+        ? null
+        : _item(
+            track,
+            external ? engine.index : entry!.token,
+            duration: engine.durationMs,
+          );
+    if (item?.id != mediaItem.value?.id ||
+        item?.duration != mediaItem.value?.duration) {
+      mediaItem.add(item);
+    }
+    final mode = engine._mode;
+    final active = engine.playing;
+    playbackState.add(
+      PlaybackState(
+        controls: [
+          MediaControl.skipToPrevious,
+          active ? MediaControl.pause : MediaControl.play,
+          MediaControl.skipToNext,
+        ],
+        systemActions: const {
+          MediaAction.seek,
+          MediaAction.seekForward,
+          MediaAction.seekBackward,
+          MediaAction.skipToQueueItem,
+        },
+        androidCompactActionIndices: const [0, 1, 2],
+        processingState: track == null
+            ? AudioProcessingState.idle
+            : engine.loading
+            ? AudioProcessingState.loading
+            : !external && engine._finished
+            ? AudioProcessingState.completed
+            : AudioProcessingState.ready,
+        playing: active,
+        updatePosition: Duration(milliseconds: engine.positionMs),
+        bufferedPosition: Duration(
+          milliseconds: engine._pcm != null && !external
+              ? engine.durationMs
+              : external || engine._apple != null
+              ? engine.positionMs
+              : engine._activeSegment?.sourcePosition(
+                      engine._player.bufferedPosition.inMilliseconds,
+                    ) ??
+                    0,
+        ),
+        queueIndex: engine.index < 0 ? null : engine.index,
+        shuffleMode: mode == 'ShufflePlay'
+            ? AudioServiceShuffleMode.all
+            : AudioServiceShuffleMode.none,
+        repeatMode: switch (mode) {
+          'SingleLoop' => AudioServiceRepeatMode.one,
+          'PlaylistLoop' || 'ShufflePlay' => AudioServiceRepeatMode.all,
+          'AiRadio' when Platform.isMacOS && !engine._mixing =>
+            AudioServiceRepeatMode.all,
+          _ => AudioServiceRepeatMode.none,
+        },
+      ),
+    );
+  }
+
+  @override
+  Future<void> play() async {
+    if (engine.externalPlayback) {
+      if (!engine.playing) await engine.toggle();
+      return;
+    }
+    if (!engine._intentToPlay || engine._finished) await engine.toggle();
+  }
+
+  @override
+  Future<void> pause() async {
+    if (engine.externalPlayback) {
+      if (engine.playing) await engine.toggle();
+      return;
+    }
+    await engine.pauseLocal();
+  }
+
+  @override
+  Future<void> stop() => pause();
+
+  @override
+  Future<void> skipToNext() => engine.next();
+
+  @override
+  Future<void> skipToPrevious() => engine.previous();
+
+  @override
+  Future<void> skipToQueueItem(int index) => engine.jump(index);
+
+  @override
+  Future<void> seek(Duration position) => engine.seek(position.inMilliseconds);
+
+  @override
+  Future<void> setShuffleMode(AudioServiceShuffleMode mode) => engine.setPref(
+    'playbackMode',
+    mode == AudioServiceShuffleMode.none ? 'PlaylistLoop' : 'ShufflePlay',
+  );
+
+  @override
+  Future<void> setRepeatMode(AudioServiceRepeatMode mode) =>
+      engine.setPref('playbackMode', switch (mode) {
+        AudioServiceRepeatMode.one => 'SingleLoop',
+        AudioServiceRepeatMode.all ||
+        AudioServiceRepeatMode.group => 'PlaylistLoop',
+        _ => 'OrderOnce',
+      });
+}

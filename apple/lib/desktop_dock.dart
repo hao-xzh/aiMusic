@@ -1,0 +1,361 @@
+part of 'player.dart';
+
+// One sample and one colour animation serve all visible desktop surfaces.
+class _AlbumGlassTone extends InheritedWidget {
+  const _AlbumGlassTone(this.tone, {required super.child});
+  final _MiniCoverTone tone;
+
+  @override
+  bool updateShouldNotify(_AlbumGlassTone oldWidget) => tone != oldWidget.tone;
+}
+
+const _maxDockWidth = 1080.0;
+const _dockInset = 14.0;
+const _dockHeadroom = 6.0;
+
+// The rail is outside a tab's layout, but the fullscreen player and its queue
+// both receive the entire window. Resolve the visible glass in window space.
+Rect _dockFrame(Size window) {
+  final available = window.width - desktopRailWidth;
+  final width = math.min(
+    _maxDockWidth,
+    math.max(1.0, available - 2 * _dockInset),
+  );
+  final left = desktopRailWidth + (available - width) / 2;
+  final top = window.height - desktopDockExtent(available) + _dockHeadroom;
+  return Rect.fromLTRB(left, top, left + width, window.height - _dockInset);
+}
+
+enum _GlassEdge { rail, dock, transport, queue }
+
+class DesktopGlass extends StatelessWidget {
+  const DesktopGlass.rail({super.key})
+    : _edge = _GlassEdge.rail,
+      joined = false;
+  const DesktopGlass.dock({super.key, required this.joined})
+    : _edge = _GlassEdge.dock;
+  const DesktopGlass.transport({super.key})
+    : _edge = _GlassEdge.transport,
+      joined = false;
+  const DesktopGlass.queue({super.key, required this.joined})
+    : _edge = _GlassEdge.queue;
+
+  final bool joined;
+
+  final _GlassEdge _edge;
+  static final _frost = ui.ImageFilter.blur(
+    sigmaX: 16,
+    sigmaY: 16,
+    tileMode: ui.TileMode.clamp,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = context
+        .dependOnInheritedWidgetOfExactType<_AlbumGlassTone>()!
+        .tone;
+    final rail = _edge == _GlassEdge.rail;
+    final floating = _edge == _GlassEdge.dock;
+    const corner = Radius.circular(19);
+    final radius = switch (_edge) {
+      _GlassEdge.dock => BorderRadius.vertical(
+        top: joined ? Radius.zero : corner,
+        bottom: corner,
+      ),
+      _GlassEdge.queue when !joined => const BorderRadius.vertical(top: corner),
+      _ => BorderRadius.zero,
+    };
+    final sample = Color.alphaBlend(
+      tone.accent.withValues(alpha: tone.accent.a * .30),
+      tone.surface,
+    );
+    // Keep the white transport legible even over a light album or a bright
+    // neighbouring case. Only the material is clipped, never the seek gesture.
+    final hsl = HSLColor.fromColor(sample);
+    final albumTint = hsl
+        .withLightness((hsl.lightness * .51 + .07).clamp(.09, .265))
+        .withSaturation((hsl.saturation * .85).clamp(0.0, .66))
+        .toColor();
+    final tint = rail || floating
+        ? Color.lerp(
+            rail ? DesktopPalette.rail : DesktopPalette.panel,
+            albumTint,
+            tone.accent.a * .35,
+          )!
+        : albumTint;
+    const rim = BorderSide(width: .75, color: Color(0x3affffff));
+    final surface = ClipRRect(
+      borderRadius: radius,
+      child: BackdropFilter(
+        filter: _frost,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: switch (_edge) {
+              _GlassEdge.rail => const Border(right: rim),
+              _GlassEdge.transport => const Border(top: rim),
+              _GlassEdge.dock => const Border.fromBorderSide(rim),
+              _GlassEdge.queue =>
+                joined
+                    ? const Border(top: rim)
+                    : const Border(top: rim, left: rim, right: rim),
+            },
+            gradient: LinearGradient(
+              begin: rail ? Alignment.topCenter : Alignment.topLeft,
+              end: rail ? Alignment.bottomCenter : Alignment.bottomRight,
+              colors: [
+                Color.lerp(tint, Colors.white, .06)!.withAlpha(195),
+                Color.lerp(
+                  tint,
+                  tone.accent,
+                  tone.accent.a * (rail || floating ? .18 : .48),
+                )!.withAlpha(205),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!floating) return surface;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x44000000),
+            blurRadius: 16,
+            offset: Offset(0, 5),
+          ),
+        ],
+      ),
+      child: surface,
+    );
+  }
+}
+
+class DesktopDock extends StatelessWidget {
+  const DesktopDock(
+    this.app, {
+    super.key,
+    required this.track,
+    required this.subtitle,
+    required this.lyricAt,
+    required this.open,
+  });
+
+  final Pipo app;
+  final Track track;
+  final ValueNotifier<String> subtitle;
+  final String Function(int) lyricAt;
+  final void Function(PageId target, {bool showLyrics}) open;
+
+  Widget _title() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(
+        track.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          color: ink,
+          fontSize: 14,
+          height: 1.18,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      const SizedBox(height: 4),
+      ValueListenableBuilder(
+        valueListenable: subtitle,
+        builder: (context, text, _) => Text(
+          text.isEmpty ? track.artist : text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.white60,
+            fontSize: 12,
+            height: 1.18,
+          ),
+        ),
+      ),
+    ],
+  );
+
+  Widget _identity(BuildContext context) {
+    final disc = SizedBox.square(
+      dimension: 44,
+      child: DiscPlane.flight(
+        fromDisc: false,
+        progress: 0,
+        child: RotationTransition(
+          turns: DiscRotation.of(context),
+          child: DiscFace(track, resolution: 128),
+        ),
+      ),
+    );
+    final info = Row(
+      children: [
+        Hero(
+          tag: 'mini:${track.key}',
+          createRectTween: (a, b) => RectTween(begin: a, end: b),
+          child: disc,
+        ),
+        const SizedBox(width: 11),
+        Expanded(child: _title()),
+      ],
+    );
+    void openPlayer() {
+      if (app.page == PageId.queue) app.back();
+      open(PageId.player);
+    }
+
+    return Semantics(
+      button: true,
+      label: '打开播放器，${track.title}，${track.artist}',
+      excludeSemantics: true,
+      onTap: openPlayer,
+      child: DesktopHint(
+        message: '打开播放器',
+        child: InkWell(
+          onTap: openPlayer,
+          borderRadius: BorderRadius.circular(12),
+          hoverColor: const Color(0x10ffffff),
+          child: info,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final info = _identity(context);
+    final transport = Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 3,
+      children: [
+        _PlayerButton(
+          '上一首',
+          app.previous,
+          color: ink,
+          glyph: _Glyph.previous,
+          size: 36,
+          glyphSize: 23,
+        ),
+        DecoratedBox(
+          decoration: const BoxDecoration(shape: BoxShape.circle, color: ink),
+          child: _playButton(
+            app,
+            const Color(0xff131418),
+            size: 38,
+            glyphSize: 25,
+            animateGlyph: true,
+          ),
+        ),
+        _nextButton(app, ink, size: 36, glyphSize: 23),
+      ],
+    );
+    final progress = _ElasticProgress(
+      app: app,
+      color: ink,
+      lyricAt: lyricAt,
+      key: ValueKey((track.key, app.clock)),
+    );
+    final actions = [
+      _PlayerButton(
+        '打开逐字歌词',
+        () {
+          if (app.page == PageId.queue) app.back();
+          open(PageId.player, showLyrics: true);
+        },
+        glyph: _Glyph.lyrics,
+        color: ink,
+      ),
+      _PlayerButton(
+        app.page == PageId.queue ? '收起播放队列' : '播放队列',
+        () => app.page == PageId.queue ? app.back() : open(PageId.queue),
+        selected: app.page == PageId.queue,
+        glyph: _Glyph.queue,
+        color: ink,
+      ),
+    ];
+    const rule = SizedBox(
+      width: 1,
+      height: 25,
+      child: ColoredBox(color: Color(0x24ffffff)),
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final width = box.maxWidth;
+        final stacked = stackedDesktopDock(width);
+        final height = desktopDockExtent(width);
+        final commands = ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: width * .34),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+          ),
+        );
+        final row = Row(
+          spacing: stacked ? 8 : 14,
+          children: [
+            if (stacked)
+              Expanded(child: info)
+            else
+              SizedBox(width: (width * .253).clamp(188.0, 286.0), child: info),
+            rule,
+            transport,
+            if (!stacked) Expanded(child: progress),
+            rule,
+            commands,
+          ],
+        );
+        return SizedBox(
+          height: height,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                _dockInset,
+                _dockHeadroom,
+                _dockInset,
+                _dockInset,
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: _maxDockWidth),
+                child: Stack(
+                  fit: StackFit.expand,
+                  clipBehavior: Clip.none,
+                  children: [
+                    DesktopGlass.dock(joined: app.page == PageId.queue),
+                    Material(
+                      type: MaterialType.transparency,
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 12, right: 9),
+                        child: stacked
+                            ? Column(
+                                children: [
+                                  SizedBox(
+                                    height: 44,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                      ),
+                                      child: Center(child: progress),
+                                    ),
+                                  ),
+                                  Expanded(child: Center(child: row)),
+                                  const SizedBox(height: 8),
+                                ],
+                              )
+                            : row,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

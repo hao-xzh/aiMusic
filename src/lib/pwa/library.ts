@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import type { UserProfile } from "@/lib/tauri";
+import type { UserProfile } from "@/lib/pwa/bridge-types";
 import { PwaConnectionError } from "./api";
 import { repository, type NativePlaylist, type NativeTrack } from "./model";
 import { messageOf, readPreference, readRecord, writePreference, writeRecord } from "./storage";

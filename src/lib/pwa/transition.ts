@@ -1,4 +1,4 @@
-import type { AudioFeatures } from "@/lib/tauri";
+import type { AudioFeatures } from "@/lib/pwa/bridge-types";
 import type { NativeTrack } from "./model";
 
 // Source: Android SmartAutoMixer, TransitionScore and BeatPhaseAlignment at d1d8128.

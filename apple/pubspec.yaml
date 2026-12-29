@@ -1,0 +1,48 @@
+name: pipo
+description: Pipo for iPhone, iPad and macOS.
+publish_to: none
+version: 0.4.34+63
+environment:
+  sdk: ^3.11.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  ffi: ^2.1.4
+  http: ^1.6.0
+  xml: ^6.6.1
+  path_provider: ^2.1.5
+  shared_preferences: ^2.5.5
+  flutter_svg: ^2.2.4
+  video_player: ^2.11.1
+  qr_flutter: ^4.1.0
+  just_audio: ^0.10.5
+  just_audio_platform_interface: ^4.6.0
+  audio_service: ^0.18.18
+  audio_session: ^0.2.2
+  speech_to_text: ^7.3.0
+  record: ^6.2.0
+  flutter_secure_storage: ^9.2.4
+  url_launcher: ^6.3.2
+  crypto: ^3.0.7
+  archive: ^4.0.9
+  path: ^1.9.1
+  share_plus: ^12.0.1
+  webview_flutter: ^4.13.0
+  onnxruntime: 1.4.1
+dev_dependencies:
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/
+    - assets/models/
+    - assets/licenses/
+  fonts:
+    - family: InterDisplay
+      fonts:
+        - asset: assets/inter_display_semibold.ttf
+          weight: 600
+        - asset: assets/inter_display_bold.ttf
+          weight: 700

@@ -1,4 +1,4 @@
-import type { AiConfigPublic,TrackInfo,UserProfile } from "@/lib/tauri";
+import type { AiConfigPublic,TrackInfo,UserProfile } from "@/lib/pwa/bridge-types";
 import { nativeTrack,normalizeTitle,songKey,titleFamily,type NativePlaylist,type NativeTrack } from "./model";
 import { acceptsCategory,isFunctional,permitsFunctional } from "./music-filters";
 import { agentTools,executionTools } from "./agent-schema";

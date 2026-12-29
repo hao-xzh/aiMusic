@@ -1,0 +1,588 @@
+part of '../player.dart';
+
+// The disc has a full square layout box. Its lower portion is behind the
+// transport, including during a flight from the library or the queue.
+const _visibleDisc = .445;
+const _focusedDisc = .275;
+const _spinPeriod = Duration(milliseconds: 44880);
+
+// The route supplies a normalized exit even when a push is reversed midway.
+// Scale around the transport's top edge, with a changing aperture rather
+// than a different layout constraint on every frame. Hero flies above it.
+Widget desktopPlayerTransition(
+  Size size,
+  Widget child, {
+  required double exposure,
+  required double collapse,
+}) {
+  final dock = _dockFrame(size);
+  final t = closeCurve.transform(collapse);
+  final frame = Rect.lerp(Offset.zero & size, dock, t)!;
+  final scale = size.isEmpty
+      ? 1.0
+      : math.max(
+          frame.width / size.width,
+          (frame.bottom - dock.top) / (size.height - dock.top),
+        );
+  final x = frame.center.dx - size.width * scale / 2;
+  final y = dock.top * (1 - scale);
+  return _PlayerFold(
+    progress: t,
+    stageScale: ((1 - t) / scale).clamp(0.0, 1.0),
+    child: ClipRRect(
+      clipBehavior: t > 0 ? Clip.antiAlias : Clip.none,
+      clipper: _DockClip(frame, 19 * t),
+      child: Transform(
+        transform: Matrix4.diagonal3Values(scale, scale, 1)
+          ..setTranslationRaw(x, y, 0),
+        child: Opacity(
+          opacity: exposure * (1 - _lyricReveal(t, .49, .97)),
+          child: child,
+        ),
+      ),
+    ),
+  );
+}
+
+// The transport keeps its top edge. The stage above it fits into the
+// remaining height as one layer, without laying out the lyrics again.
+class _PlayerFold extends InheritedWidget {
+  const _PlayerFold({
+    required this.progress,
+    required this.stageScale,
+    required super.child,
+  });
+  final double progress, stageScale;
+
+  @override
+  bool updateShouldNotify(_PlayerFold oldWidget) =>
+      progress != oldWidget.progress || stageScale != oldWidget.stageScale;
+}
+
+class _FoldingLayer extends StatelessWidget {
+  const _FoldingLayer({this.controls = false, required this.child});
+  final bool controls;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final fold = context.dependOnInheritedWidgetOfExactType<_PlayerFold>();
+    if (controls) {
+      return Opacity(
+        opacity: 1 - _lyricReveal(fold?.progress ?? 0, .32, .61),
+        child: child,
+      );
+    }
+    return Transform.scale(
+      alignment: Alignment.bottomCenter,
+      scale: fold?.stageScale ?? 1,
+      child: child,
+    );
+  }
+}
+
+class _DockClip extends CustomClipper<RRect> {
+  const _DockClip(this.frame, this.radius);
+  final Rect frame;
+  final double radius;
+
+  @override
+  RRect getClip(Size size) =>
+      RRect.fromRectAndRadius(frame, Radius.circular(radius));
+
+  @override
+  bool shouldReclip(_DockClip oldClipper) =>
+      frame != oldClipper.frame || radius != oldClipper.radius;
+}
+
+extension _DesktopPlayerLayout on _PlayerPageState {
+  String _discTag(Track track) {
+    final entry = widget.heroTag;
+    // The home case is a departure point only. Return to the live dock,
+    // including after the queue advanced or the user changed songs.
+    if (_enteredPlayer ||
+        entry?.startsWith('mini:') == true ||
+        track.key != _entryTrack) {
+      return 'mini:${track.key}';
+    }
+    return entry ?? 'cover:${track.key}';
+  }
+
+  Widget _desktopStage(double width, double height) {
+    final dock = _dockFrame(Size(width, height));
+    final compact = stackedDesktopDock(width - desktopRailWidth);
+    final narrow = width < 620;
+    final stageHeight = math.max(1.0, dock.top);
+    final diameter = math.min(width * .79, stageHeight * 1.035);
+    final lyricWidth = math.min(width * (narrow ? .83 : .685), 820.0);
+    final lyricTop = math.max(36.0, stageHeight * .068);
+    // Keep the active line above the record as its visible arc changes.
+    final lyricBottom = _lyrics.isEmpty
+        ? math.min(stageHeight * .40, diameter * .356)
+        : stageHeight * .065;
+    final track = _app.current;
+    final transition = _queueTransition(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    final art = transition?.displayedTrack(_app) ?? track;
+    final palette = _sample?.roomPalette ?? _emptyRoom;
+    final route = _routeAnimation ?? kAlwaysCompleteAnimation;
+    return Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(
+          child: _ListeningRoom(
+            palette: palette,
+            sample: _sample,
+            size: Size(width, height),
+            active: _hdrRouteReady,
+            playing: _app.playing,
+            clearance: Offset(
+              (lyricWidth / 2 + 12) / width,
+              (stageHeight - diameter * .54) / height,
+            ),
+          ),
+        ),
+        Positioned(
+          left: 0,
+          top: 0,
+          right: 0,
+          height: stageHeight,
+          child: _FoldingLayer(
+            child: ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  // Keep the upper edge soft without dimming the whole print.
+                  const IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.transparent,
+                            Color(0x0d000000),
+                            Color(0x57000000),
+                            Color(0x00000000),
+                          ],
+                          stops: [0, .36, .66, .96],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    left: (width - lyricWidth) / 2,
+                    width: lyricWidth,
+                    top: lyricTop,
+                    bottom: lyricBottom,
+                    child: TweenAnimationBuilder<_CoverPalette>(
+                      // The backdrop darkens its accent for legibility. The
+                      // sweep needs the unmodified, optional sleeve accent.
+                      tween: _PaletteTween(
+                        _CoverPalette(
+                          palette.first,
+                          palette.middle,
+                          palette.last,
+                          palette.surface,
+                          _sample?.squareTone.accent ?? Colors.transparent,
+                        ),
+                      ),
+                      duration: reduce ? Duration.zero : _coverFade,
+                      curve: Curves.fastOutSlowIn,
+                      builder: (_, colors, _) => AnimatedBuilder(
+                        animation: route,
+                        builder: (_, _) {
+                          final p = reduce
+                              ? 1.0
+                              : _lyricReveal(route.value, .26, 1);
+                          return Transform.translate(
+                            offset: Offset(0, (1 - p) * stageHeight * .10),
+                            child: Transform.scale(
+                              alignment: Alignment.topCenter,
+                              scale: .93 + .07 * p,
+                              child: _lines(
+                                colors,
+                                true,
+                                reveal: p,
+                                settled: !_content.isAnimating,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  // Keep the moving print in front of the trailing lines.
+                  // Defer taps to its clipped face so the exposed corners
+                  // still scroll and seek the underlying lyrics.
+                  if (art != null)
+                    AnimatedBuilder(
+                      animation: Listenable.merge([
+                        _content,
+                        transition?._moving,
+                      ]),
+                      builder: (context, _) {
+                        final landed =
+                            _hdrRouteReady && transition?._moving.value == null;
+                        final visible = ui.lerpDouble(
+                          _visibleDisc,
+                          _focusedDisc,
+                          _content.value,
+                        )!;
+                        return Positioned(
+                          left: (width - diameter) / 2,
+                          top: stageHeight - diameter * visible,
+                          width: diameter,
+                          height: diameter,
+                          child: Semantics(
+                            button: true,
+                            label: _immersive ? '退出歌词聚焦' : '聚焦歌词',
+                            onTap: () => _setLyrics(!_immersive),
+                            customSemanticsActions: {
+                              const CustomSemanticsAction(
+                                label: '打开音乐助手',
+                              ): () =>
+                                  _app.go(PageId.chat),
+                            },
+                            child: GestureDetector(
+                              excludeFromSemantics: true,
+                              onTap: () => _setLyrics(!_immersive),
+                              onDoubleTap: () => _app.go(PageId.chat),
+                              child: _PlayingDisc(
+                                key: transition?.target,
+                                track: art,
+                                playing: _app.playing,
+                                active: landed,
+                                tag: _discTag(art),
+                                visible: visible,
+                                hdrActive: landed && !_content.isAnimating,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  Positioned(
+                    left: 20,
+                    top: 32,
+                    child: _coverButton(
+                      _immersive ? '退出歌词聚焦' : '收起播放器',
+                      _Glyph.down,
+                      _collapse,
+                      27,
+                    ),
+                  ),
+                  Positioned(
+                    right: 20,
+                    top: 32,
+                    child: _coverButton(
+                      '设置',
+                      _Glyph.gear,
+                      () => _app.go(PageId.settings),
+                      22,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          // The floating dock owns the bottom inset. The player's full-width
+          // glass meets the window edge, sharing only its top with the dock.
+          top: dock.top,
+          bottom: 0,
+          left: 0,
+          right: 0,
+          child: Stack(
+            fit: StackFit.expand,
+            clipBehavior: Clip.none,
+            children: [
+              const DesktopGlass.transport(),
+              _FoldingLayer(
+                controls: true,
+                child: _desktopControls(width, compact),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _desktopControls(double width, bool compact) {
+    final app = _app;
+    final track = app.current;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final inset = (width * .029).clamp(14.0, 54.0);
+    final title = AnimatedSwitcher(
+      duration: reduced ? Duration.zero : const Duration(milliseconds: 240),
+      child: Align(
+        key: ValueKey(track?.key),
+        alignment: Alignment.centerLeft,
+        child: _TrackTitle(
+          track: track,
+          color: ink,
+          dim: Colors.white60,
+          titleSize: 16,
+          subSize: 12,
+          playingDolby: app.playingDolby,
+        ),
+      ),
+    );
+    final transport = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _PlayerButton(
+          '上一首',
+          track == null ? null : app.previous,
+          color: ink,
+          glyph: _Glyph.previous,
+          size: 40,
+          glyphSize: 26,
+        ),
+        _playButton(app, ink, size: 44, glyphSize: 32, animateGlyph: true),
+        _nextButton(app, ink, size: 40, glyphSize: 26),
+      ],
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _PlayerButton(
+          _immersive ? '退出歌词聚焦' : '聚焦歌词',
+          track == null ? null : () => _setLyrics(!_immersive),
+          glyph: _Glyph.lyrics,
+          selected: _immersive,
+          color: _immersive ? mint : ink,
+        ),
+        if (_lyrics.any((line) => line.hasTranslation))
+          _translationButton(_CoverPalette.empty),
+        _queueButton(ink),
+        _PlayerButton(
+          '音乐口味',
+          () => app.go(PageId.taste),
+          color: ink,
+          glyph: _Glyph.taste,
+        ),
+      ],
+    );
+    final progress = _ElasticProgress(
+      app: app,
+      color: ink,
+      lyricAt: DesktopLyricClock.of(app).lyricAt,
+    );
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: inset),
+      child: compact
+          ? Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                progress,
+                Row(
+                  children: [
+                    Expanded(child: title),
+                    const SizedBox(width: 10),
+                    transport,
+                    const SizedBox(width: 6),
+                    actions,
+                  ],
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                SizedBox(
+                  width: (width * .178).clamp(154.0, 344.0),
+                  child: title,
+                ),
+                const SizedBox(width: 14),
+                transport,
+                const SizedBox(width: 16),
+                Expanded(child: progress),
+                const SizedBox(width: 18),
+                actions,
+              ],
+            ),
+    );
+  }
+}
+
+// The static wash only covers startup or a device without a Metal texture.
+class _ListeningRoom extends StatelessWidget {
+  const _ListeningRoom({
+    required this.palette,
+    required this.sample,
+    required this.size,
+    required this.clearance,
+    required this.active,
+    required this.playing,
+  });
+
+  final _CoverPalette palette;
+  final _ArtworkPixels? sample;
+  final Size size;
+  final Offset clearance;
+  final bool active, playing;
+
+  @override
+  Widget build(BuildContext context) {
+    final art = sample;
+    final still = RepaintBoundary(
+      child: CustomPaint(
+        painter: FilmLight(
+          palette.first,
+          palette.middle,
+          palette.last,
+          palette.accent,
+        ),
+      ),
+    );
+    return IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(color: palette.surface),
+          if (art == null)
+            still
+          else
+            PipoHdrBackdrop(
+              pixels: art.bytes,
+              width: art.width,
+              height: art.height,
+              shadowTone: palette.surface,
+              viewport: size,
+              clearance: clearance,
+              active: active,
+              playing: playing,
+              fallback: still,
+            ),
+          const RepaintBoundary(child: CustomPaint(painter: FilmGrain())),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlayingDisc extends StatelessWidget {
+  const _PlayingDisc({
+    super.key,
+    required this.track,
+    required this.playing,
+    required this.active,
+    required this.hdrActive,
+    required this.tag,
+    required this.visible,
+  });
+  final Track track;
+  final bool playing, active, hdrActive;
+  final String tag;
+  final double visible;
+
+  @override
+  Widget build(BuildContext context) {
+    final spin = DiscRotation.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    final disc = DiscPlane.playing(
+      child: RotationTransition(
+        turns: spin,
+        child: DiscFace(
+          track,
+          artwork: _PlayerPicture(
+            track: track,
+            horizontal: true,
+            playing: playing,
+            motion: active,
+          ),
+        ),
+      ),
+    );
+    final original = track.extra['originalCoverBytes'];
+    final video = track.extra['motionArtworkUrl'];
+    final enhanced = track.cover.isEmpty
+        ? disc
+        : PipoHdrCover(
+            image: coverProvider(track.cover),
+            originalBytes: original is Uint8List ? original : null,
+            horizontal: true,
+            zoom: 1,
+            active:
+                hdrActive &&
+                !(video is String && Uri.tryParse(video)?.scheme == 'https'),
+            disc: (
+              turns: spin,
+              seconds: playing && active && !reduce
+                  ? _spinPeriod.inMilliseconds / 1000
+                  : 0.0,
+              visible: visible,
+              projection: DiscPlane.playingProjection,
+            ),
+            child: disc,
+          );
+    final child =
+        _queueTransition(context)?.landing(enhanced, track) ?? enhanced;
+    if (reduce) return child;
+    return Hero(
+      tag: tag,
+      createRectTween: (a, b) => RectTween(begin: a, end: b),
+      flightShuttleBuilder: (_, animation, direction, from, to) {
+        final peer = direction == HeroFlightDirection.push ? from : to;
+        final fan = peer.findAncestorWidgetOfExactType<DiscFan>() != null;
+        return AnimatedBuilder(
+          animation: Listenable.merge([animation, spin]),
+          child: DiscFace(track),
+          builder: (_, image) => _DiscFlight(
+            progress: animation.value,
+            startAsDisc: fan,
+            visible: visible,
+            spin: spin.value * math.pi * 2 * (fan ? animation.value : 1),
+            child: image!,
+          ),
+        );
+      },
+      child: child,
+    );
+  }
+}
+
+// Hero supplies axis-aligned layout bounds. Rotate inside them, then clip the
+// same fraction that disappears behind the full-width bottom controls.
+class _DiscFlight extends StatelessWidget {
+  const _DiscFlight({
+    required this.progress,
+    required this.startAsDisc,
+    required this.visible,
+    required this.child,
+    this.spin = 0,
+  });
+  final double progress, visible, spin;
+  final bool startAsDisc;
+  final Widget child;
+  @override
+  Widget build(BuildContext context) {
+    return ClipRect(
+      clipper: _TurntableClip(
+        ui.lerpDouble(1, visible, _lyricReveal(progress, .18, 1))!,
+      ),
+      child: DiscPlane.flight(
+        fromDisc: startAsDisc,
+        progress: progress,
+        child: Transform.rotate(angle: spin, child: child),
+      ),
+    );
+  }
+}
+
+class _TurntableClip extends CustomClipper<Rect> {
+  const _TurntableClip(this.amount);
+  final double amount;
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(
+    -size.width * .22,
+    -size.height * .22,
+    size.width * 1.22,
+    size.height * amount,
+  );
+  @override
+  bool shouldReclip(_TurntableClip oldClipper) => oldClipper.amount != amount;
+}

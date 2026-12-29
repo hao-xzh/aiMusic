@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 564 194">
+  <circle cx="392" cy="95" r="80" fill="#2d488c"/>
+  <circle cx="414" cy="76" r="59" fill="#ffd277"/>
+  <path d="M337 105Q409 82 474 130Q493 150 519 128Q471 158 431 148Z" fill="#6b65af"/>
+  <path d="M288 97C352 40 404 153 511 110C467 154 412 160 355 134Z" fill="#466ada"/>
+  <circle cx="369" cy="106" r="64" fill="#080d20" stroke="#91b9ff" stroke-width="1.4"/>
+  <circle cx="369" cy="106" r="57" stroke="#293d75" fill="none"/>
+  <g fill="none" stroke-linecap="round" stroke-width="1.5">
+    <path stroke="#ffd277" d="M2 116C142 111 173 177 256 108Q288 82 313 83"/>
+    <path stroke="#fff1cc" opacity=".8" d="M38 122C151 123 181 174 260 114Q288 92 310 91"/>
+    <path stroke="#fff1cc" opacity=".6" d="M83 132C172 141 197 175 267 120Q288 101 306 100"/>
+    <path stroke="#91b9ff" opacity=".8" d="M104 140C201 162 215 172 271 127Q288 113 305 109"/>
+    <ellipse cx="391" cy="98" rx="147" ry="54" transform="rotate(-19 391 98)" stroke="#91b9ff" opacity=".55"/>
+  </g>
+  <path fill="#fff1cc" d="M251 38Q252 48 260 49Q252 50 251 60Q250 50 242 49Q250 48 251 38M476 31Q477 37 483 38Q477 39 476 45Q475 39 469 38Q475 37 476 31M506 143Q507 157 517 158Q507 159 506 173Q505 159 495 158Q505 157 506 143"/>
+  <circle cx="194" cy="84" r="2" fill="#91b9ff"/><circle cx="243" cy="146" r="3" fill="#ff633e"/>
+  <circle cx="504" cy="44" r="4" fill="#ff633e"/><circle cx="531" cy="109" r="2" fill="#fff1cc"/>
+</svg>
