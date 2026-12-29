@@ -10,7 +10,7 @@ Windows 入口从 Pipo-Mac 并入。后续在本工程维护，保留同一应�
 
 ## Apple 平台本地调试
 
-在完整的 Claudio 工作区中使用 Flutter 3.41.6、Rust、CocoaPods 和 Xcode。此次使用 Apple Silicon。iOS 部署目标为 15.0，macOS 部署目标为 13.0。桌面版按最新设置仅展示网易云和 QQ 音乐。调试标识为 `app.pipo.flutter`，未绑定开发团队。
+在完整的 Claudio 工作区中使用 Flutter 3.41.6、Rust、CocoaPods 和 Xcode。此次使用 Apple Silicon。iOS 部署目标为 15.0，macOS 部署目标为 13.0。iPhone、Android 手机和桌面端只展示网易云音乐和 QQ 音乐。iPad 保留 Apple Music。调试标识为 `app.pipo.flutter`，未绑定开发团队。
 
 从本目录执行以下命令。Rust 静态库按 SDK 缓存在 `build/pipo_native` 下。切换机器、清理 build 目录或修改共享 Rust 源码后重新生成对应切片即可。Xcode 工程已有链接设置。
 
@@ -31,13 +31,12 @@ flutter build ios --debug --simulator --no-pub --no-codesign
 
 [Android 入口](android/app/src/main/AndroidManifest.xml)与 iPhone 共用 `lib/main.dart` 和手机组件。试用包名为 `app.pipo.flutter.preview`，手机桌面名称为 `pipo`，使用本地 Android 调试签名。可与原生 Pipo 并存，账号与缓存各自独立。本次试用目标为小米 17 Ultra，只生成 arm64-v8a 包。Android 最低版本为 8.0，不启用 Apple Music。Android 14 起，逐字歌词会在支持 HDR 且有亮度余量时叠加原生增益图高光。其余情况下保留 Flutter 歌词。
 
-在 `apple/` 下使用 JDK 21、Android SDK 36、NDK 29.0.14206865、cargo-ndk 和 Rust 的 `aarch64-linux-android` 目标。首次构建、清理构建目录或更新共享 Rust 源码后，先生成 Android 动态库。本批只传入本机已配置的 QQ 客户端 ID，构建号只覆盖 Android 产物。
+在 `apple/` 下使用 JDK 21、Android SDK 36、NDK 29.0.14206865、cargo-ndk 和 Rust 的 `aarch64-linux-android` 目标。首次构建、清理构建目录或更新共享 Rust 源码后，先生成 Android 动态库。手机端默认使用项目已有的 QQ 音乐扫码配置，构建号只覆盖 Android 试用包。
 
 ```sh
 flutter pub get
 bash tool/build_android_bridge.sh
-qq_id=$(python3 -c 'import json; print(json.load(open(".pipo.local.json"))["PIPO_QQ_CLIENT_ID"])')
-flutter build apk --release --target-platform android-arm64 --no-pub --build-number=67 --dart-define=PIPO_QQ_CLIENT_ID="$qq_id"
+flutter build apk --release --target-platform android-arm64 --no-pub --build-number=68
 ```
 
 「设置 → 播放 → 允许与其他应用同时播放」默认关闭。Android [音频焦点插件](packages/pipo_playback_focus/android/src/main/kotlin/app/pipo/flutter/focus/PlaybackFocusPlugin.kt)跟随播放引擎注册。开启并播时不向其他媒体申请独占播放，仍处理系统报告的语音录制、来电、闹钟和耳机断开。iPhone 使用同一个开关控制音乐会话的混音选项。手动暂停或断开耳机后，音乐不会因中断结束而自行恢复。
@@ -48,8 +47,9 @@ flutter build apk --release --target-platform android-arm64 --no-pub --build-num
 
 在 `apple/.pipo.local.json` 中按需填写以下字段，构建时追加 `--dart-define-from-file=.pipo.local.json`。该文件已被 Git 忽略。也可以用 Flutter 的 `--dart-define` 单独传入各项。
 
-- `PIPO_QQ_CLIENT_ID` 是已获授权的 QQ 登录客户端 ID，请以字符串填写。Android 手机直接编译原生 Pipo 的 [QQ 扫码实现](../android-native/app/src/main/java/app/pipo/nativeapp/data/qqnative/QqHttpQrLogin.kt)，用当前工程已核对一致的客户端配置。切到 QQ 时暂停查询，三分钟内切回 Pipo 继续检查同一张码，过期后手动刷新。二维码和扫码会话仅存于内存。iPhone 和桌面保留网页扫码。手机已隐藏无法可靠回跳的一键登录。账号验证和本地保存完成后才算登录成功。
-- `PIPO_WECHAT_APP_ID` 用于开启微信扫码。两种登录方式都未配置时，应用会提示 QQ 音乐登录未配置。
+- Android 手机和 iPhone 共用[扫码页与前后台处理](lib/qq_scan.dart)和[QQ 音乐登录流程](lib/qq_phone_login.dart)。手机默认采用[原生安卓版](../android-native/app/src/main/java/app/pipo/nativeapp/data/qqnative/QqHttpQrLogin.kt)已有的公开客户端 ID，两端均可通过字符串 `PIPO_QQ_CLIENT_ID` 指定已获授权的配置。iPad 和桌面端保留按配置启用的网页授权。
+- 进入 QQ 音乐后可截图，在 QQ 的「扫一扫 → 相册」选择二维码并确认，再回到 Pipo。切出时暂停查询，切回时继续检查原码。二维码最多保留三分钟，过期后手动刷新。扫码过程只保存在内存中，应用进程终止后需要重新扫码。登录成功以账号验证和本地保存完成为准。
+- `PIPO_WECHAT_APP_ID` 用于开启微信扫码。iPad 和桌面端均未配置两种登录方式时，应用会提示 QQ 音乐登录未配置。
 - `PIPO_ROOM_ORIGIN` 是一起听服务的 HTTPS 地址。iPad 保留原有房间入口。手机和桌面端不显示一起听，本次 Android 包不包含该服务配置。
 
 这些配置会编入应用。请勿在这里填写登录凭据、应用密钥、访问令牌或房主口令。

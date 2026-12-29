@@ -18,8 +18,6 @@ import java.util.concurrent.Executors
 
 class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
-    private val qqQrOwner = Any()
-    private var qqQr: QqQrPlugin? = null
     private var voice: VoiceOutput? = null
     private var lyricHdr: LyricHdrSurface? = null
     private var pending: MethodChannel.Result? = null
@@ -28,9 +26,6 @@ class MainActivity : AudioServiceActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
-        val plugins = flutterEngine.plugins
-        qqQr = plugins.get(QqQrPlugin::class.java) as? QqQrPlugin
-            ?: QqQrPlugin().also { plugins.add(it) }
         voice = VoiceOutput(messenger)
         if (Build.VERSION.SDK_INT >= 34) {
             lyricHdr = LyricHdrSurface(this, messenger, images)
@@ -48,12 +43,10 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onResume() {
         super.onResume()
-        qqQr?.setResumed(qqQrOwner, true)
         lyricHdr?.setResumed(true)
     }
 
     override fun onPause() {
-        qqQr?.setResumed(qqQrOwner, false)
         lyricHdr?.setResumed(false)
         super.onPause()
     }
@@ -150,8 +143,6 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        qqQr?.setResumed(qqQrOwner, false)
-        qqQr = null
         lyricHdr?.close()
         lyricHdr = null
         picker?.setMethodCallHandler(null)

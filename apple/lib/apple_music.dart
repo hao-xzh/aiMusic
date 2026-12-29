@@ -8,7 +8,9 @@ import 'package:http/http.dart' as http;
 import 'core.dart';
 
 abstract final class AppleMusic {
-  static bool get available => Platform.isIOS;
+  // iPhone shares the phone catalogue with Android. Keep the existing iPad
+  // source, including while its window is narrow or the device rotates.
+  static bool get available => Platform.isIOS && !isPhoneDevice;
 
   static bool isProvider(String provider) => const {
     'apple',

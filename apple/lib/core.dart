@@ -135,8 +135,8 @@ bool phoneLayout(BuildContext context) =>
 
 // Settings builders and navigation policy also run outside the widget tree.
 // Use the same display breakpoint as the app's single root view.
-bool get sharedDesktopStyle =>
-    isDesktop || _isPhone(ui.PlatformDispatcher.instance.implicitView);
+bool get isPhoneDevice => _isPhone(ui.PlatformDispatcher.instance.implicitView);
+bool get sharedDesktopStyle => isDesktop || isPhoneDevice;
 
 double phoneBarHeight(BuildContext context) =>
     MediaQuery.orientationOf(context) == Orientation.landscape ? 58 : 76;

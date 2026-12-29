@@ -235,6 +235,17 @@ class _MixtapeBook {
     }
   }
 
+  bool hasUnavailableSource(String? id) {
+    if (!isPhoneDevice || assets[id]?['delivered'] == true) return false;
+    // Only the published order needs its sources again. A workbench can
+    // contain unused candidates, and a delivered file plays independently.
+    final order = drafts[id]?['order'];
+    return order is List &&
+        order.whereType<String>().any(
+          (key) => !AppleMusic.supportsProvider(key.split(':').first),
+        );
+  }
+
   Iterable<String> orderedCovers(String id) sync* {
     final draft = drafts[id];
     final covers = {
@@ -1064,6 +1075,7 @@ extension _MixtapeToolTurn on _ToolTurn {
     }
     final draft = _book.drafts[id];
     if (draft?['published'] != true) return _failed('没有已交付的音频或已保存的曲序。');
+    if (book.hasUnavailableSource(id)) return _failed('当前音源暂不可用');
     final tracks = _storedObjects(draft?['tracks']).map(Track.fromJson);
     final order = (draft?['order'] as List? ?? []).whereType<String>().toList();
     final selected = [

@@ -3,11 +3,13 @@ part of 'qq.dart';
 // One scan owns one provider session. The image does not live in a WebView
 // that can navigate or regenerate its contents when QQ comes to the front.
 class _QqScan {
-  _QqScan(this.id, {required this.onChanged, required this.onAuthorized});
+  _QqScan(String state, {required this.onChanged, required this.onAuthorized})
+    : _login = _QqPhoneLogin(state);
 
-  static const _channel = MethodChannel('app.pipo.flutter/qq.qr');
   static const _expired = '二维码已过期，请刷新';
-  final String id;
+  static const _lifetime = Duration(minutes: 3);
+  final _QqPhoneLogin _login;
+  DateTime? _deadline;
   final VoidCallback onChanged;
   final ValueChanged<String> onAuthorized;
   MemoryImage? image;
@@ -21,28 +23,47 @@ class _QqScan {
   bool _foreground =
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
-  Future<void> start() async {
+  Future<void> start(BuildContext context) async {
     try {
-      final png = await _channel.invokeMethod<Uint8List>('create', id);
-      if (_closed) return;
-      if (png == null || png.isEmpty) {
+      final png = await _login.create();
+      if (_closed || !context.mounted) return;
+      _armDeadline();
+      final qr = MemoryImage(png);
+      var failed = false;
+      await precacheImage(qr, context, onError: (_, _) => failed = true);
+      if (_closed || failed) {
+        unawaited(qr.evict());
         _end('二维码加载失败，请检查网络后刷新');
         return;
       }
-      image = MemoryImage(png);
-      _expiry = Timer(const Duration(minutes: 3), () => _end(_expired));
+      image = qr;
       _setStatus('请使用 QQ 扫码登录');
       _schedule();
-    } on Exception {
+    } catch (_) {
       _end('二维码加载失败，请检查网络后刷新');
     }
+  }
+
+  void _armDeadline() {
+    _expiry?.cancel();
+    _deadline = DateTime.now().add(_lifetime);
+    _expiry = Timer(_lifetime, _timeout);
+  }
+
+  void _timeout() => _end(_connecting ? '登录超时，请刷新二维码后重试' : _expired);
+
+  bool _expireIfNeeded() {
+    final end = _deadline;
+    if (end == null || DateTime.now().isBefore(end)) return false;
+    _timeout();
+    return true;
   }
 
   void setForeground(bool value) {
     if (_closed || value == _foreground) return;
     _foreground = value;
     _timer?.cancel();
-    if (!value) return;
+    if (!value || _expireIfNeeded()) return;
     final code = _confirmed;
     if (code != null) {
       _complete(code);
@@ -83,48 +104,47 @@ class _QqScan {
   }
 
   Future<void> _poll() async {
-    if (_closed || !_foreground || _pending) return;
+    if (_closed || !_foreground || _pending || _expireIfNeeded()) return;
     _pending = true;
     try {
-      final result = await _channel.invokeMapMethod<String, Object?>(
-        'poll',
-        id,
-      );
-      if (_closed) return;
-      switch (result?['status']) {
-        case 'waiting':
-          _setStatus('请使用 QQ 扫码登录');
-        case 'scanned':
-          _setStatus('已扫码，请在 QQ 中确认');
-        case 'connecting':
-          if (!_connecting) {
-            _connecting = true;
-            _pollAgain = true;
-          }
-          _setStatus('已授权，正在连接 QQ 音乐…');
-        case 'authorized':
-          final code = result?['code'];
-          if (code is! String || code.isEmpty) {
-            _end('登录状态异常，请刷新二维码');
-            return;
-          }
-          _complete(code);
-        case 'expired':
-          _end(_expired);
-        case 'rejected':
-          _end('已取消登录，请刷新二维码后重试');
-        default:
-          _end('登录状态异常，请刷新二维码');
+      if (_connecting) {
+        final code = await _login.authorizationCode();
+        _login.close();
+        if (!_closed && !_expireIfNeeded()) _complete(code);
+        return;
       }
-    } on PlatformException catch (e) {
-      if (e.code == 'network') {
-        // A short interruption while switching apps must not replace the QR.
+      final result = await _login.poll();
+      if (_closed || (result != _QqScanState.approved && _expireIfNeeded())) {
+        return;
+      }
+      switch (result) {
+        case _QqScanState.waiting:
+          _setStatus('请使用 QQ 扫码登录');
+        case _QqScanState.scanned:
+          _setStatus('已扫码，请在 QQ 中确认');
+        case _QqScanState.approved:
+          _connecting = true;
+          // Approval ends the QR lifetime. Limit the pending return separately
+          // so an in-flight confirmation survives the old QR deadline.
+          _armDeadline();
+          _pollAgain = true;
+          _setStatus('已授权，正在连接 QQ 音乐…');
+        case _QqScanState.expired:
+          _end(_expired);
+        case _QqScanState.rejected:
+          _end('已取消登录，请刷新二维码后重试');
+      }
+    } catch (e) {
+      // A short interruption while switching apps must not replace the QR.
+      // Once approved, never replay an authorization request automatically.
+      if (!_connecting &&
+          (e is io.SocketException ||
+              e is io.HttpException ||
+              e is TimeoutException)) {
         _setStatus('网络已断开，恢复后将继续登录…');
       } else {
-        _end(e.code == 'expired' ? _expired : '登录状态获取失败，请刷新二维码');
+        _end('登录状态获取失败，请刷新二维码');
       }
-    } on Exception {
-      _end('登录状态获取失败，请刷新二维码');
     } finally {
       _pending = false;
       _schedule(immediate: _pollAgain);
@@ -148,14 +168,6 @@ class _QqScan {
     final previous = image;
     image = null;
     if (previous != null) unawaited(previous.evict());
-    unawaited(_release());
-  }
-
-  Future<void> _release() async {
-    try {
-      await _channel.invokeMethod<void>('close', id);
-    } on Exception {
-      // The engine may already be detaching. The native owner closes there.
-    }
+    _login.close();
   }
 }

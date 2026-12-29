@@ -337,6 +337,11 @@ extension _StudioMixtape on _Studio {
         .map(Track.fromJson)
         .map(_withoutMixtape)
         .toList();
+    // Dropping a song here would attach its transitions to different tracks.
+    if (isPhoneDevice &&
+        tracks.any((track) => !AppleMusic.supportsProvider(track.provider))) {
+      throw StateError('当前音源暂不可用');
+    }
     if (tracks.length == 1 && args['allowUnmixed'] != true) {
       throw StateError('含已确认过渡的混音至少需要两首曲目。');
     }

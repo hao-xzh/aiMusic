@@ -327,6 +327,7 @@ class _AssistantPageState extends State<AssistantPage>
   Iterable<Widget> _results(_Turn turn) sync* {
     final desktop = isDesktop || widget.phone;
     for (final mix in turn.mixes) {
+      if (_owner._mixtape.hasUnavailableSource(mix.id)) continue;
       if (desktop) {
         yield _PlaylistCard(
           title: mix.title.isEmpty ? 'Mixtape' : mix.title,

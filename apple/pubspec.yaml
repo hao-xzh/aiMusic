@@ -11,6 +11,8 @@ dependencies:
     sdk: flutter
   ffi: ^2.1.4
   http: ^1.6.0
+  cookie_jar: ^4.0.9
+  uuid: ^4.7.0
   xml: ^6.6.1
   path_provider: ^2.1.5
   shared_preferences: ^2.5.5

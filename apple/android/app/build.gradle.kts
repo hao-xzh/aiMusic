@@ -42,16 +42,6 @@ flutter {
     source = "../.."
 }
 
-// Include only the existing QR login implementation, not the native app's source tree.
-val qqQrLogin = file(
-    "../../../android-native/app/src/main/java/app/pipo/nativeapp/data/qqnative/QqHttpQrLogin.kt",
-)
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    if (name in setOf("compileDebugKotlin", "compileProfileKotlin", "compileReleaseKotlin")) {
-        source(qqQrLogin)
-    }
-}
-
 // The package's old prebuilt arm64 binary only supports 4 KiB pages. Keep
 // the same Dart C API and use the runtime already used by Pipo on Android.
 val ort = project(":onnxruntime")
@@ -61,7 +51,5 @@ ort.pluginManager.withPlugin("com.android.library") {
     }
 }
 dependencies {
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
 }

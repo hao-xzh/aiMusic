@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpClient;
+import 'dart:io' as io;
 import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
 
+import 'package:cookie_jar/cookie_jar.dart' show CookieJar;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,19 +13,21 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'core.dart';
 import 'entry/qr_panel.dart';
 
 part 'qq_scan.dart';
+part 'qq_phone_login.dart';
 
 /// Artist, playlist and audio requests use the same typed IDs as QqMusicProvider.
 /// The provider handles user approval. Both entry points share the same account exchange.
 abstract final class Qq {
   // Keep pagination separate from authorization, playback and lyric requests.
   static final _catalogClient = IOClient(
-    HttpClient()
+    io.HttpClient()
       ..maxConnectionsPerHost = 3
       ..connectionTimeout = const Duration(seconds: 12),
   );
@@ -528,17 +532,18 @@ class _Authorize extends StatefulWidget {
 }
 
 class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
-  static const qqClientId = String.fromEnvironment('PIPO_QQ_CLIENT_ID');
+  // The phone default is the public client identifier already used by the
+  // native QQ Music QR flow. Desktop and tablet keep their explicit config.
+  static const _configuredClient = String.fromEnvironment('PIPO_QQ_CLIENT_ID');
+  static final qqClientId = isPhoneDevice && _configuredClient.isEmpty
+      ? '100497308'
+      : _configuredClient;
   static const wechatId = String.fromEnvironment('PIPO_WECHAT_APP_ID');
   static final _hasQq = RegExp(r'^[0-9]+$').hasMatch(qqClientId);
   static final _hasWechat = RegExp(r'^wx[0-9a-fA-F]{16}$').hasMatch(wechatId);
   static final _redirect = Uri.https('y.qq.com', '/portal/wx_redirect.html');
-  static const _desktopAgent =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
-      'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
-  late final _phone = sharedDesktopStyle && !isDesktop;
-  late final _nativeScan =
-      _hasQq && _phone && defaultTargetPlatform == TargetPlatform.android;
+  late final _phone = isPhoneDevice;
+  late final _phoneScan = _hasQq && _phone;
   late final _methods = [
     if (_hasQq) _LoginMethod.scan,
     if (_hasWechat) _LoginMethod.wechat,
@@ -555,7 +560,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    if (_nativeScan) WidgetsBinding.instance.addObserver(this);
+    if (_phoneScan) WidgetsBinding.instance.addObserver(this);
     _open(_methods.first);
   }
 
@@ -586,7 +591,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
     final state = base64Url.encode(
       List.generate(24, (_) => random.nextInt(256)),
     );
-    if (method == _LoginMethod.scan && _nativeScan) {
+    if (method == _LoginMethod.scan && _phoneScan) {
       final scan = _scan = _QqScan(
         state,
         onChanged: () {
@@ -598,7 +603,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
           unawaited(_finish(code, false, id));
         },
       );
-      unawaited(scan.start());
+      unawaited(scan.start(context));
       return;
     }
     final uri = Uri.https(
@@ -721,9 +726,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
         fail(loadError);
       },
     );
-    unawaited(
-      _load(view, delegate, uri, active, () => fail(loadError), method: method),
-    );
+    unawaited(_load(view, delegate, uri, active, () => fail(loadError)));
   }
 
   Future<void> _load(
@@ -731,17 +734,11 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
     NavigationDelegate delegate,
     Uri uri,
     bool Function() isActive,
-    VoidCallback fail, {
-    required _LoginMethod method,
-  }) async {
+    VoidCallback fail,
+  ) async {
     try {
       await view.setNavigationDelegate(delegate);
       await view.setJavaScriptMode(JavaScriptMode.unrestricted);
-      if (!isActive()) return;
-      if (_phone && method == _LoginMethod.scan) {
-        await view.setUserAgent(_desktopAgent);
-        await view.enableZoom(true);
-      }
       if (isActive()) await view.loadRequest(uri);
     } catch (_) {
       fail();
@@ -787,7 +784,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    if (_nativeScan) WidgetsBinding.instance.removeObserver(this);
+    if (_phoneScan) WidgetsBinding.instance.removeObserver(this);
     _scan?.close();
     _expiry?.cancel();
     super.dispose();
