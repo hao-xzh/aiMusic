@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io' show Platform;
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:path/path.dart' as path;
 
 class Bridge {
   Bridge._();
@@ -28,16 +30,9 @@ class Bridge {
       throw const BridgeException('invalid_arguments');
     }
 
-    final String payload;
-    try {
-      payload = jsonEncode(args);
-    } on JsonUnsupportedObjectError {
-      throw const BridgeException('invalid_arguments');
-    }
-
     // Each call runs independently so cancellation can reach Rust while an
     // analysis or Studio job occupies a worker.
-    return _inWorker(command, payload, project);
+    return _inWorker(command, args, project);
   }
 }
 
@@ -65,7 +60,16 @@ class BridgeException implements Exception {
 typedef _InvokeNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 
-final _library = DynamicLibrary.process();
+final _library = Platform.isWindows
+    ? DynamicLibrary.open(
+        path.join(
+          path.dirname(Platform.resolvedExecutable),
+          'pipo_apple_bridge.dll',
+        ),
+      )
+    : Platform.isAndroid
+    ? DynamicLibrary.open('libpipo_apple_bridge.so')
+    : DynamicLibrary.process();
 final _invoke = _library.lookupFunction<_InvokeNative, _InvokeNative>(
   'pipo_apple_bridge_invoke',
 );
@@ -76,9 +80,17 @@ final _free = _library
 
 Future<T> _inWorker<T>(
   String command,
-  String payload,
+  Map<String, dynamic> args,
   T Function(dynamic) project,
-) => Isolate.run(() => project(_invokeAndDecode(command, payload)));
+) => Isolate.run(() {
+  final String payload;
+  try {
+    payload = jsonEncode(args);
+  } on JsonUnsupportedObjectError {
+    throw const BridgeException('invalid_arguments');
+  }
+  return project(_invokeAndDecode(command, payload));
+});
 
 dynamic _invokeAndDecode(String command, String payload) {
   final Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>) invoke;

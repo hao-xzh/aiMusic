@@ -1,0 +1,40 @@
+{
+  "model_variant": "umxhq",
+  "weights": {
+    "drums": "https://zenodo.org/records/3370489 (drums)",
+    "bass": "https://zenodo.org/records/3370489 (bass)",
+    "other": "https://zenodo.org/records/3370489 (other)"
+  },
+  "torch_version": "2.14.1",
+  "onnx_version": "1.23.2",
+  "onnxruntime_version": "1.31.1",
+  "targets": {
+    "drums": {
+      "params_M": 8.893,
+      "wrapper_vs_stock_max_abs_err": 0.0,
+      "fp32_onnx_vs_torch_max_abs_err": 1.7881393432617188e-06,
+      "int8_vs_fp32_rel_rms_uniform": 0.00610499968752265,
+      "int8_vs_fp32_rel_rms_spectrum_like": 0.013648957945406437,
+      "fp32_bytes": 35623306,
+      "int8_bytes": 9126160
+    },
+    "bass": {
+      "params_M": 8.893,
+      "wrapper_vs_stock_max_abs_err": 0.0,
+      "fp32_onnx_vs_torch_max_abs_err": 2.1457672119140625e-06,
+      "int8_vs_fp32_rel_rms_uniform": 0.025907907634973526,
+      "int8_vs_fp32_rel_rms_spectrum_like": 0.02404768206179142,
+      "fp32_bytes": 35623304,
+      "int8_bytes": 9126158
+    },
+    "other": {
+      "params_M": 8.893,
+      "wrapper_vs_stock_max_abs_err": 0.0,
+      "fp32_onnx_vs_torch_max_abs_err": 1.4901161193847656e-06,
+      "int8_vs_fp32_rel_rms_uniform": 0.013635938055813313,
+      "int8_vs_fp32_rel_rms_spectrum_like": 0.009852737188339233,
+      "fp32_bytes": 35623306,
+      "int8_bytes": 9126160
+    }
+  }
+}

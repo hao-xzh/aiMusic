@@ -3,7 +3,8 @@ part of '../entry.dart';
 const _entryFieldInk = Color(0xffe9efff);
 const _entryFieldDim = Color(0x66e9efff);
 const _entryRule = Color(0x1affffff);
-bool get _desktopEntry => defaultTargetPlatform == TargetPlatform.macOS;
+bool get _desktopEntry => sharedDesktopStyle;
+Color get _entryInk => _desktopEntry ? DesktopPalette.paper : ink;
 Color get _entryAccent => _desktopEntry ? DesktopPalette.gold : mint;
 Color get _entryMuted => _desktopEntry ? DesktopPalette.muted : muted;
 
@@ -26,8 +27,13 @@ class _EntrySurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (_desktopEntry && title != null) return _desktopSettings(title!);
-    return _surface();
+    if (!_desktopEntry || title == null) return _surface();
+    final settings = _desktopSettings(title!);
+    if (!phoneLayout(context)) return settings;
+    return ColoredBox(
+      color: DesktopPalette.background,
+      child: SafeArea(bottom: !hasNavigation, child: settings),
+    );
   }
 
   Widget _desktopSettings(String heading) => ColoredBox(
@@ -39,16 +45,40 @@ class _EntrySurface extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 1440),
           child: LayoutBuilder(
             builder: (context, size) {
+              final phone = phoneLayout(context);
               final wide = size.maxWidth >= 860;
-              final inset = (size.maxWidth * 85 / 1258).clamp(24.0, 96.0);
+              final inset = (size.maxWidth * 85 / 1258).clamp(
+                phone ? 16.0 : 24.0,
+                96.0,
+              );
+              final title = Semantics(
+                header: true,
+                child: Text(
+                  heading,
+                  style: DesktopPalette.heading(
+                    phone
+                        ? (size.maxWidth * .075).clamp(24.0, 32.0)
+                        : hasNavigation
+                        ? (wide ? 58 : 38)
+                        : (wide ? 44 : 29),
+                  ),
+                ),
+              );
+              final poster = SizedBox(
+                width: size.maxWidth * (hasNavigation ? .45 : .36),
+                child: const AspectRatio(
+                  aspectRatio: 564 / 194,
+                  child: DesktopArtwork(DesktopScene.settings),
+                ),
+              );
               return Padding(
-                padding: EdgeInsets.fromLTRB(inset, 12, inset, 64),
+                padding: EdgeInsets.fromLTRB(inset, 12, inset, phone ? 24 : 64),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Row(
                       children: [
-                        if (!hasNavigation) ...[
+                        if (phone || !hasNavigation) ...[
                           IconButton(
                             onPressed: onBack,
                             tooltip: '返回',
@@ -57,26 +87,26 @@ class _EntrySurface extends StatelessWidget {
                           ),
                           const SizedBox(width: 10),
                         ],
-                        Expanded(
-                          child: Semantics(
-                            header: true,
-                            child: Text(
-                              heading,
-                              style: DesktopPalette.heading(
-                                hasNavigation
-                                    ? (wide ? 58 : 38)
-                                    : (wide ? 44 : 29),
+                        if (phone) ...[
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: math.max(
+                                0,
+                                size.maxWidth - 2 * inset - 58,
                               ),
                             ),
+                            child: title,
                           ),
-                        ),
-                        SizedBox(
-                          width: size.maxWidth * (hasNavigation ? .45 : .36),
-                          child: const AspectRatio(
-                            aspectRatio: 564 / 194,
-                            child: DesktopArtwork(DesktopScene.settings),
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: poster,
+                            ),
                           ),
-                        ),
+                        ] else ...[
+                          Expanded(child: title),
+                          poster,
+                        ],
                       ],
                     ),
                     body,
@@ -133,34 +163,33 @@ class _EntrySurface extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (!hasNavigation)
-                            Row(
-                              children: [
-                                _EntryPress(
-                                  label: '返回',
-                                  onTap: onBack,
-                                  height: 56,
-                                  padding: EdgeInsets.zero,
-                                  child: const SizedBox(
-                                    width: 48,
-                                    child: Icon(Icons.arrow_back_rounded),
+                          Row(
+                            children: [
+                              _EntryPress(
+                                label: '返回',
+                                onTap: onBack,
+                                height: 56,
+                                padding: EdgeInsets.zero,
+                                child: const SizedBox(
+                                  width: 48,
+                                  child: Icon(Icons.arrow_back_rounded),
+                                ),
+                              ),
+                              const Expanded(
+                                child: Text(
+                                  'PIPO',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: ink,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w500,
+                                    letterSpacing: 3,
                                   ),
                                 ),
-                                const Expanded(
-                                  child: Text(
-                                    'PIPO',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      color: ink,
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.w500,
-                                      letterSpacing: 3,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 48),
-                              ],
-                            ),
+                              ),
+                              const SizedBox(width: 48),
+                            ],
+                          ),
                           Padding(
                             padding: EdgeInsets.symmetric(
                               horizontal: wide ? 36 : 22,
@@ -497,6 +526,8 @@ class _EntryDropdownState extends State<_EntryDropdown> {
   bool _open = false;
 
   Future<void> _show() async {
+    final themed =
+        phoneLayout(context) || defaultTargetPlatform == TargetPlatform.windows;
     final overlay =
         Overlay.of(context).context.findRenderObject()! as RenderBox;
     final anchor = context.findRenderObject()! as RenderBox;
@@ -511,8 +542,13 @@ class _EntryDropdownState extends State<_EntryDropdown> {
     setState(() => _open = true);
     final selected = await showMenu<String>(
       context: context,
-      color: _desktopEntry ? DesktopPalette.panel : const Color(0xff0a0d14),
-      surfaceTintColor: Colors.transparent,
+      color: themed
+          ? null
+          : _desktopEntry
+          ? DesktopPalette.panel
+          : const Color(0xff0a0d14),
+      surfaceTintColor: themed ? null : Colors.transparent,
+      clipBehavior: themed ? Clip.antiAlias : Clip.none,
       constraints: BoxConstraints.tightFor(
         width: width,
       ).copyWith(maxHeight: 320),
@@ -520,7 +556,9 @@ class _EntryDropdownState extends State<_EntryDropdown> {
         Rect.fromLTWH(left, top, width, 0),
         overlay.size,
       ),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      shape: themed
+          ? null
+          : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       items: [
         for (final option in widget.options)
           PopupMenuItem(
@@ -539,6 +577,8 @@ class _EntryDropdownState extends State<_EntryDropdown> {
                         style: TextStyle(
                           color: option.id == widget.current
                               ? _entryAccent
+                              : themed
+                              ? DesktopPalette.paper
                               : _entryFieldInk,
                           fontSize: 13,
                           fontWeight: FontWeight.w500,
@@ -562,8 +602,8 @@ class _EntryDropdownState extends State<_EntryDropdown> {
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(
                       text,
-                      style: const TextStyle(
-                        color: _entryFieldDim,
+                      style: TextStyle(
+                        color: themed ? DesktopPalette.muted : _entryFieldDim,
                         fontSize: 11,
                         height: 14 / 11,
                       ),
@@ -584,6 +624,8 @@ class _EntryDropdownState extends State<_EntryDropdown> {
   @override
   Widget build(BuildContext context) {
     final fullWidth = widget.fullWidth;
+    final themed =
+        phoneLayout(context) || defaultTargetPlatform == TargetPlatform.windows;
     return Semantics(
       button: true,
       child: InkWell(
@@ -597,7 +639,9 @@ class _EntryDropdownState extends State<_EntryDropdown> {
               ? BoxDecoration(
                   border: Border(
                     bottom: BorderSide(
-                      color: _open ? ink : const Color(0x24ffffff),
+                      color: themed
+                          ? (_open ? DesktopPalette.gold : DesktopPalette.line)
+                          : (_open ? ink : const Color(0x24ffffff)),
                       width: _open ? 1 : .5,
                     ),
                   ),
@@ -628,10 +672,19 @@ class _EntryDropdownState extends State<_EntryDropdown> {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                _open ? '▴' : '▾',
-                style: const TextStyle(color: muted, fontSize: 10),
-              ),
+              if (themed)
+                Icon(
+                  _open
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  color: _open ? DesktopPalette.gold : DesktopPalette.muted,
+                  size: 16,
+                )
+              else
+                Text(
+                  _open ? '▴' : '▾',
+                  style: const TextStyle(color: muted, fontSize: 10),
+                ),
             ],
           ),
         ),

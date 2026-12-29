@@ -20,7 +20,7 @@ class AgentQueuePlanner(
             }
         }
         val validation = if (llmStructured) {
-            validator.validateStructured(actions, turnPlan.userText)
+            validator.validateStructured(actions)
         } else {
             validator.validate(turnPlan.userText, actions)
         }

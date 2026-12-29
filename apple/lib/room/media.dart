@@ -187,10 +187,8 @@ class _RoomAudio {
   _RoomState? _desired;
   String? _path, _epoch;
   int? _retryAt;
-  bool _working = false,
-      _forceSeek = false,
-      _closed = false,
-      _interrupted = false;
+  Object? _pendingSeek;
+  bool _working = false, _closed = false, _interrupted = false;
 
   bool get loading => const {
     ProcessingState.loading,
@@ -200,8 +198,12 @@ class _RoomAudio {
   Future<void> open() => relay.open();
 
   void sync(_RoomState state, {bool forceSeek = false}) {
+    if (_desired?.mediaPath != state.mediaPath ||
+        _desired?.epoch != state.epoch) {
+      _pendingSeek = null;
+    }
     _desired = state;
-    _forceSeek |= forceSeek;
+    if (forceSeek) _pendingSeek = Object();
     if (!_working) unawaited(_apply());
   }
 
@@ -227,8 +229,6 @@ class _RoomAudio {
           if (_interrupted) break;
           continue;
         }
-        final force = _forceSeek;
-        _forceSeek = false;
         final target = relay.playerUrl(state.mediaPath);
         if (target == null || state.track == null) {
           await player.pause();
@@ -243,15 +243,26 @@ class _RoomAudio {
               _epoch != state.epoch ||
               (retry != null && now() >= retry);
           if (load) {
+            await player.pause();
+            if (_closed ||
+                _interrupted ||
+                _desired?.mediaPath != state.mediaPath ||
+                _desired?.epoch != state.epoch) {
+              continue;
+            }
             _path = state.mediaPath;
             _epoch = state.epoch;
             _retryAt = null;
-            await player.pause();
+            // A newer poll may arrive while this URL is still loading.
+            _pendingSeek ??= Object();
             await player
                 .setUrl(target.toString())
                 .timeout(const Duration(seconds: 12));
           }
-          if (identical(_desired, state) && !_closed && _retryAt == null) {
+          if (identical(_desired, state) &&
+              !_closed &&
+              !_interrupted &&
+              _retryAt == null) {
             if (state.status == 'ready' &&
                 player.processingState == ProcessingState.ready) {
               final windowDate = relay.timelineOrigin[state.mediaPath];
@@ -268,11 +279,12 @@ class _RoomAudio {
                     ? duration
                     : math.max(0, position),
               );
-              if (load ||
-                  force ||
+              final seek = _pendingSeek;
+              if (seek != null ||
                   (player.position.inMilliseconds - offset).abs() >
                       (state.playing ? 850 : 180)) {
                 await player.seek(Duration(milliseconds: offset.toInt()));
+                if (identical(seek, _pendingSeek)) _pendingSeek = null;
               }
             }
             if (identical(_desired, state) && !_closed && !_interrupted) {
@@ -295,6 +307,7 @@ class _RoomAudio {
 
   Future<void> suspend() async {
     _desired = null;
+    _pendingSeek = null;
     try {
       await player.pause();
     } catch (_) {

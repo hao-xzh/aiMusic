@@ -120,6 +120,7 @@ const _workbenchTools = [
     '播放 Studio 成品',
     'Play a delivered audio asset or the published continuous queue with its confirmed takes by exact result_id.',
     {'result_id': _text},
+    ['result_id'],
   ),
 ];
 
@@ -197,6 +198,7 @@ class _MixtapeBook {
   String? lastMix;
   String? lastDelivery;
   String? playingMix;
+  int replayRevision = 0;
   Future<Json> _lastWrite = Future.value(const {});
 
   Json toJson() => {
@@ -245,6 +247,9 @@ class _MixtapeBook {
   }
 }
 
+bool _studioFileReference(String id) =>
+    id.startsWith('renders/') || id.startsWith('media/');
+
 extension _MixtapeToolTurn on _ToolTurn {
   _MixtapeBook get _book => _shared.owner._mixtape;
 
@@ -257,6 +262,11 @@ extension _MixtapeToolTurn on _ToolTurn {
     final owner = _shared.owner;
     final scope = owner._accountScope;
     bool current() => scope == owner._accountScope && valid?.call() != false;
+    if (name == 'play_studio_mixtape') {
+      final id = _string(args['result_id']);
+      if (id.isEmpty) return _failed('请指定已交付音频或已发布曲序的编号。');
+      return _playAssetOrOrder(current, id: id);
+    }
     await owner.ready;
     if (!current()) return _failed('已停止当前操作。');
     switch (name) {
@@ -317,8 +327,6 @@ extension _MixtapeToolTurn on _ToolTurn {
         return _prepareAudio(args, cards, current);
       case 'deliver_studio_mixtape':
         return _deliverAsset(args, cards, current);
-      case 'play_studio_mixtape':
-        return _playAssetOrOrder(args, current);
       default:
         return _failed('工作台操作不可用。');
     }
@@ -646,10 +654,6 @@ extension _MixtapeToolTurn on _ToolTurn {
         'melody_edit': ?args['melody_edit'],
         'requestId': request,
       });
-      if (valid?.call() == false) return _failed('任务已停止。');
-      final output = _json(result['track']);
-      if (output.isEmpty || result['ok'] == false) return _failed('未生成可试听的过渡。');
-      final preview = Track.fromJson(output);
       final evidence = <String, dynamic>{
         for (final key in [
           'leadInMs',
@@ -665,28 +669,30 @@ extension _MixtapeToolTurn on _ToolTurn {
       };
       final id = _localId('take');
       final reference = _json(result['takeRef']);
-      final take = {
-        'take_id': id,
-        'asset_id': id,
-        'job_id': request,
-        'from_track_key': from.key,
-        'to_track_key': to.key,
-        'method': method,
-        'requested_window': window,
-        'measured_window': evidence,
-        'quality': _json(result['quality']),
-        if (reference.isNotEmpty) 'take_ref': reference,
-        'track': _savedTrack(preview),
-        'preview': true,
-      };
-      final recorded = await _saveWorkbench(() {
+      return _registerStudioOutput(request, result, cards, valid, (preview) {
+        if (draft != null && !identical(_book.drafts[draft['id']], draft)) {
+          return _failed('该工作台已更新，请重新确认曲序及试听。');
+        }
+        final take = {
+          'take_id': id,
+          'asset_id': id,
+          'job_id': request,
+          'from_track_key': from.key,
+          'to_track_key': to.key,
+          'method': method,
+          'requested_window': window,
+          'measured_window': evidence,
+          'quality': _json(result['quality']),
+          if (reference.isNotEmpty) 'take_ref': reference,
+          'track': _savedTrack(preview),
+          'preview': true,
+        };
         _book.assets[id] = take;
         if (draft != null) {
           final draftId = _string(draft['id']);
-          final remaining = _book.drafts[draftId]!;
           _book.drafts[draftId] = {
-            ...remaining,
-            'takes': {..._json(remaining['takes']), id: take},
+            ...draft,
+            'takes': {..._json(draft['takes']), id: take},
           };
         }
         return {
@@ -695,11 +701,7 @@ extension _MixtapeToolTurn on _ToolTurn {
           'publishable': reference.isNotEmpty,
           'message': reference.isEmpty ? '已生成过渡试听' : '已生成可试听并选择的过渡',
         };
-      });
-      if (recorded['ok'] == true && valid?.call() != false) {
-        _showAudio(preview, cards);
-      }
-      return recorded;
+      }, unavailable: '未生成可试听的过渡。');
     });
   }
 
@@ -716,38 +718,83 @@ extension _MixtapeToolTurn on _ToolTurn {
         'track': track.toJson(),
         'startMs': 0,
         'endMs': track.durationMs,
+        'actualFramesOnly': true,
         'requestId': request,
       });
-      if (valid?.call() == false) return _failed('任务已停止。');
-      final output = _json(result['track']);
-      if (output.isEmpty) return _failed('未能准备音频素材。');
-      final prepared = Track.fromJson(output);
-      if ((prepared.durationMs - track.durationMs).abs() > 1000) {
-        return _failed('读取的音频时长与原曲不符，未登记为完整素材。');
-      }
-      return _registerStudioOutput(
-        request,
-        prepared,
-        cards,
-        message: '已准备完整音频素材',
-      );
+      return _registerStudioOutput(request, result, cards, valid, (prepared) {
+        final frames = result['frames'];
+        final rate = result['sampleRate'];
+        if (frames is! int ||
+            frames <= 0 ||
+            rate is! int ||
+            rate <= 0 ||
+            ((frames * 1000 / rate).round() - track.durationMs).abs() > 1000) {
+          return _failed('读取的音频时长与原曲不符，未登记为完整素材。');
+        }
+        final id = _localId('asset');
+        final asset = {
+          'asset_id': id,
+          'job_id': request,
+          'track': _savedTrack(prepared),
+        };
+        _book.assets[id] = asset;
+        return {'ok': true, ...asset, 'message': '已准备完整音频素材'};
+      }, unavailable: '未能准备音频素材。');
     });
   }
 
   Future<Json> _registerStudioOutput(
-    String job,
-    Track track,
-    List<Track>? cards, {
-    required String message,
+    String request,
+    Json result,
+    List<Track>? cards,
+    bool Function()? valid,
+    Json Function(Track) register, {
+    required String unavailable,
   }) async {
-    final id = _localId('asset');
-    final asset = {'asset_id': id, 'job_id': job, 'track': _savedTrack(track)};
-    final result = await _saveWorkbench(() {
-      _book.assets[id] = asset;
-      return {'ok': true, ...asset, 'message': message};
-    });
-    if (result['ok'] == true) _showAudio(track, cards);
-    return result;
+    final output = _json(result['track']);
+    var recorded = false;
+    try {
+      if (valid?.call() == false) return _failed('任务已停止。');
+      if (output.isEmpty || result['ok'] == false) {
+        return _failed(unavailable);
+      }
+      final track = Track.fromJson(output);
+      final saved = await _saveWorkbench(() {
+        if (valid?.call() == false) return _failed('任务已停止。');
+        return register(track);
+      });
+      recorded = saved['ok'] == true;
+      if (recorded && valid?.call() != false) _showAudio(track, cards);
+      return saved;
+    } finally {
+      if (!recorded) await _discardStudioOutput(request, result, output);
+    }
+  }
+
+  Future<void> _discardStudioOutput(
+    String request,
+    Json result,
+    Json output,
+  ) async {
+    final path = result['path'];
+    if (result['request_id'] != request ||
+        path is! String ||
+        path != output['id'] ||
+        File(path).absolute.uri.toString() != output['url']) {
+      return;
+    }
+    final file = File(path);
+    final outputPath = _studioPosixPath(path);
+    final takeId = _json(result['takeRef'])['takeId'];
+    if (takeId is String && outputPath.endsWith('/$takeId/bridge.wav')) {
+      final receipt = File('${file.parent.path}/take.json');
+      if (await file.exists()) await file.delete();
+      if (await receipt.exists()) await receipt.delete();
+      await file.parent.delete();
+    } else if (RegExp(r'/Pipo Studio/decode-\d+\.wav$').hasMatch(outputPath) &&
+        await file.exists()) {
+      await file.delete();
+    }
   }
 
   Future<Json> _deliverAsset(
@@ -955,27 +1002,63 @@ extension _MixtapeToolTurn on _ToolTurn {
     );
   }
 
-  Future<Json> _playAssetOrOrder(Json args, bool Function() current) async {
-    final requested = _string(args['result_id']);
-    final id = requested.isEmpty
-        ? _book.lastDelivery ?? _book.lastMix
-        : requested;
+  Future<Track?> _localReplayTrack(Track track, String reference) async {
+    if (reference.isNotEmpty) {
+      final file = await _shared.owner._studioProjects.artifactFile(reference);
+      if (file == null) return null;
+      return Track.fromJson({...track.toJson(), 'url': file.uri.toString()});
+    }
+    final uri = track.url.startsWith('/')
+        ? Uri.file(track.url)
+        : Uri.tryParse(track.url);
+    if (uri == null || uri.scheme != 'file') return null;
+    final stat = await File.fromUri(uri).stat();
+    return stat.type == FileSystemEntityType.file && stat.size > 0
+        ? track
+        : null;
+  }
+
+  Future<Json> _playAssetOrOrder(
+    bool Function() valid, {
+    String? id,
+    Track? card,
+  }) async {
+    final book = _book;
+    final replay = ++book.replayRevision;
+    final navigation = app.navigationRevision;
+    final selection = app.playbackSelectionRevision;
+    bool current() =>
+        valid() &&
+        identical(book, _book) &&
+        replay == book.replayRevision &&
+        navigation == app.navigationRevision;
+    bool stillSelected(int revision) =>
+        current() &&
+        !app.externalPlayback &&
+        revision == app.playbackSelectionRevision;
+    const stopped = {'ok': false, 'cancelled': true, 'message': '已停止当前操作。'};
+    if (app.externalPlayback) return _failed('请在本机播放器中播放这条混音曲序。');
+    await _shared.owner.ready;
+    if (!stillSelected(selection)) return stopped;
     final asset = _book.assets[id];
-    if (asset?['delivered'] == true) {
-      final row = _json(asset?['track']);
-      final reference = _string(asset?['artifact_id']);
-      if (reference.isNotEmpty) {
-        final file = await _shared.owner._studioProjects.artifactFile(
-          reference,
-        );
-        if (!current()) return _failed('已停止当前操作。');
-        if (file == null) return _failed('已交付音频不在本机或文件已变化。');
-        row['url'] = file.uri.toString();
-      }
-      final track = Track.fromJson(row);
-      await app.play([track]);
-      if (!current()) return _failed('已停止当前操作。');
-      return app.error == null
+    if (card != null || asset?['delivered'] == true) {
+      final source = card ?? Track.fromJson(_json(asset?['track']));
+      final reference = _studioFileReference(source.id)
+          ? source.id
+          : _string(asset?['artifact_id']);
+      final track = await _localReplayTrack(source, reference);
+      if (!stillSelected(selection)) return stopped;
+      if (track == null) return _failed('已交付音频不在本机或文件已变化。');
+      final active = card == null
+          ? -1
+          : app.queue.indexWhere(
+              (song) => song.key == track.key && song.url == track.url,
+            );
+      final playback = active >= 0 ? app.jump(active) : app.play([track]);
+      final started = app.playbackSelectionRevision;
+      await playback;
+      if (!stillSelected(started)) return stopped;
+      return app.playbackError == null && app.current?.key == track.key
           ? {'ok': true, 'result_id': id, 'message': '已开始播放交付音频'}
           : _failed('交付音频无法播放。');
     }
@@ -992,19 +1075,22 @@ extension _MixtapeToolTurn on _ToolTurn {
         ? List<Json?>.filled(selected.length - 1, null)
         : stored.map((item) => item is Map ? _json(item) : null).toList();
     if (plan.length != selected.length - 1) return _failed('保存的过渡数与曲序不匹配。');
-    final player = await app.studio({
+    final playback = app.studio({
       'command': 'play_mixtape',
+      'playbackCurrent': current,
       'tracks': selected.map((track) => track.toJson()).toList(),
       'takes': plan,
       'allowUnmixed': draft?['allow_unmixed'] == true || stored == null,
       'allowTrimIntro': draft?['allow_trim_intro'] == true,
       'allowTrimOutro': draft?['allow_trim_outro'] == true,
     });
-    if (player['ok'] != true || app.error != null) {
+    final started = app.playbackSelectionRevision;
+    final player = await playback;
+    if (!stillSelected(started)) return stopped;
+    if (player['ok'] != true || app.playbackError != null) {
       final detail = _string(player['message']);
       return _failed(detail.isNotEmpty ? detail : '当前无法按已发布的过渡播放 Mixtape。');
     }
-    if (!current()) return _failed('已停止当前操作。');
     _book.playingMix = id;
     return {
       'ok': true,

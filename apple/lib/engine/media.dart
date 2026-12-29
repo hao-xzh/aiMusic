@@ -2,16 +2,21 @@ part of '../engine.dart';
 
 class _SessionPlayer extends AudioPlayer {
   _SessionPlayer()
-    : super(useLazyPreparation: false, handleInterruptions: false);
+    : super(
+        useLazyPreparation: false,
+        handleInterruptions: false,
+        // Only the Android music focus owner may request/abandon focus.
+        handleAudioSessionActivation: !Platform.isAndroid,
+      );
 
-  // On Darwin, AVQueuePlayer can announce the next index with the previous
+  // Desktop players can announce the next index with the previous
   // item's time anchor. Keep that old position out of the new song's clock,
   // resume point and error recovery. A real seek always takes precedence.
   Stopwatch? _handoff;
   ({DateTime anchor, Stopwatch clock})? _lyricHandoff;
 
   void beginHandoff() {
-    if (Platform.isMacOS) _handoff = Stopwatch();
+    if (isDesktop) _handoff = Stopwatch();
   }
 
   void beginLyricHandoff() {
@@ -67,7 +72,7 @@ class _SessionPlayer extends AudioPlayer {
     // that case just_audio clamps its clock to zero, even after a seek. Use
     // the same native event anchor and speed, bounded by the catalogue length.
     final event = playbackEvent;
-    if (!Platform.isMacOS ||
+    if (!isDesktop ||
         !playing ||
         event.processingState != ProcessingState.ready ||
         event.duration != Duration.zero) {
@@ -89,11 +94,14 @@ class _SessionPlayer extends AudioPlayer {
 }
 
 class _QueueEntry {
-  _QueueEntry(this.token, this.track, {this.automatic = false});
+  _QueueEntry(this.token, this.track, {this.automatic = false, this.homeGroup});
+  int? homeGroup;
   final int token;
   final Track track;
   bool automatic;
   int? shuffleOrder;
+  ({String account, bool dolby, Future<({String url, bool dolby})> result})?
+  resolving;
 }
 
 bool _isAppleTrack(Track track) => AppleMusic.isProvider(track.provider);
@@ -116,11 +124,13 @@ class _MediaInput {
     this.uri, {
     this.cacheFile,
     this.dolby = false,
+    bool? requestedDolby,
     this.account = 'local',
-  });
+  }) : requestedDolby = requestedDolby ?? dolby;
   const _MediaInput.apple(this.track)
     : uri = null,
       dolby = false,
+      requestedDolby = false,
       cacheFile = null,
       account = 'local';
 
@@ -128,7 +138,7 @@ class _MediaInput {
   final Uri? uri;
   final File? cacheFile;
   final String account;
-  final bool dolby;
+  final bool dolby, requestedDolby;
 
   bool get isApple => uri == null;
   String? get localPath => uri?.scheme == 'file' ? uri!.toFilePath() : null;
@@ -165,18 +175,62 @@ int _rustTrackId(Track track, String account) {
   return id;
 }
 
-// Darwin probes the extensionless cache URL with bytes=0-1. Some origins
+// Desktop players probe the extensionless cache URL with bytes=0-1. Some origins
 // omit Accept-Ranges, so just_audio hands the proxy a whole 200 response.
 // Serve the exact local range while the original writer caches the file.
 // ignore: experimental_member_use
-class _MacCachingSource extends LockCachingAudioSource {
-  _MacCachingSource(super.uri, {required File cacheFile, required super.tag})
-    : _flac = path.extension(cacheFile.path) == '.flac',
-      super(cacheFile: cacheFile);
+class _PlaybackCachingSource extends LockCachingAudioSource {
+  _PlaybackCachingSource(
+    super.uri, {
+    required File cacheFile,
+    required super.tag,
+  }) : _target = cacheFile,
+       _flac = path.extension(cacheFile.path) == '.flac',
+       super(cacheFile: cacheFile);
 
+  final File _target;
   final bool _flac;
   bool _reported = false, _servedRange = false;
   bool _requested = false;
+  int _opening = 0;
+  StreamSubscription<double>? _clearProgress;
+  void Function()? _clearReady;
+
+  // LockCachingAudioSource creates .part only after the HTTP response.
+  // Keep the path reserved during that first request as well.
+  bool get _writing =>
+      _opening > 0 || File('${_target.path}.part').existsSync();
+
+  void afterDownload(void Function() ready) {
+    if (_clearReady != null) return;
+    _clearReady = ready;
+    _clearProgress = downloadProgressStream.listen(
+      (value) {
+        if (value >= 1) unawaited(_finishClear());
+      },
+      onDone: () => unawaited(_finishClear()),
+      onError: (Object _) => unawaited(_finishClear()),
+    );
+  }
+
+  Future<void> _finishClear() async {
+    final progress = _clearProgress;
+    if (progress == null) return;
+    _clearProgress = null;
+    try {
+      await progress.cancel();
+    } catch (_) {
+      // A failed stream cannot establish whether the file is still in use.
+    }
+    // just_audio reports 100% before the sink flush and .part rename.
+    // Bound the wait to the handoff. Outstanding paths stay excluded on disk.
+    for (var ms = 1; ms <= 4096 && _writing; ms *= 2) {
+      await Future<void>.delayed(Duration(milliseconds: ms));
+    }
+    final ready = _clearReady;
+    _clearReady = null;
+    if (!_writing) ready?.call();
+  }
 
   void warm() {
     if (_requested) return;
@@ -215,7 +269,20 @@ class _MacCachingSource extends LockCachingAudioSource {
   // ignore: experimental_member_use
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     _requested = true;
-    final response = await super.request(start, end);
+    final writer = _Segment._writerFor(_target.path);
+    if (writer != null && writer != this) return writer.request(start, end);
+    _Segment._writers[_target.path] = WeakReference(this);
+    _opening++;
+    // ignore: experimental_member_use
+    final StreamAudioResponse response;
+    try {
+      response = await super.request(start, end);
+    } finally {
+      _opening--;
+      // An HTTP failure before .part creation has no progress notification.
+      if (_clearProgress != null && !_writing) unawaited(_finishClear());
+    }
+    if (!isDesktop) return response;
     final mime = response.contentType.split(';').first.trim().toLowerCase();
     final correctType =
         _flac &&
@@ -276,9 +343,9 @@ class _MacCachingSource extends LockCachingAudioSource {
 // recording is already being cached by another entry. Reuse the existing
 // writer's range service instead of starting a second full network stream.
 // ignore: experimental_member_use
-class _MacCacheReader extends StreamAudioSource {
-  _MacCacheReader(this.writer, {required super.tag});
-  final _MacCachingSource writer;
+class _PlaybackCacheReader extends StreamAudioSource {
+  _PlaybackCacheReader(this.writer, {required super.tag});
+  final _PlaybackCachingSource writer;
 
   @override
   // ignore: experimental_member_use
@@ -324,31 +391,26 @@ class _Segment {
   final _RenderedBridge? bridge;
   final _MixtapeTake? take;
   late final IndexedAudioSource audio;
-  ({String player, String source})? macSource;
+  ({String player, String source})? desktopSource;
+  int? windowsCut;
   bool resumedFromBuffer = false;
 
   // Re-selecting the preloaded song can leave the first source writing its
   // .part file. Never let a second source truncate or rename that same file.
-  static final _writers = <String, WeakReference<_MacCachingSource>>{};
+  static final _writers = <String, WeakReference<_PlaybackCachingSource>>{};
+
+  static _PlaybackCachingSource? _writerFor(String target) {
+    final writer = _writers[target]?.target;
+    return writer != null && writer._writing ? writer : null;
+  }
 
   IndexedAudioSource _cacheSource(Uri uri, File file) {
-    if (!Platform.isMacOS) {
-      // ignore: experimental_member_use
-      return LockCachingAudioSource(uri, cacheFile: file, tag: this);
-    }
     _writers.removeWhere((_, source) => source.target == null);
-    final writer = _writers[file.path]?.target;
-    if (writer != null) {
-      // The path already scopes account, provider, recording and quality.
-      // Do not reuse a stale writer retained after eviction or a failed URL.
-      if (writer._requested && File('${file.path}.part').existsSync()) {
-        return _MacCacheReader(writer, tag: this);
-      }
-      return AudioSource.uri(uri, tag: this);
-    }
-    final source = _MacCachingSource(uri, cacheFile: file, tag: this);
-    _writers[file.path] = WeakReference(source);
-    return source;
+    final writer = _writerFor(file.path);
+    if (writer != null) return _PlaybackCacheReader(writer, tag: this);
+    // Two queued sources can be created before either is requested. The
+    // first actual request claims the path, the other joins it above.
+    return _PlaybackCachingSource(uri, cacheFile: file, tag: this);
   }
 
   bool covers(int position) =>
@@ -458,7 +520,7 @@ extension _EngineMedia on PlaybackEngine {
 
   bool _preserveAlbum(Track a, Track b) {
     if (_mixing || a.album.isEmpty) return false;
-    if (!Platform.isMacOS) return a.artist == b.artist && a.album == b.album;
+    if (!isDesktop) return a.artist == b.artist && a.album == b.album;
     if (a.album.trim().isEmpty ||
         a.album.toLowerCase() != b.album.toLowerCase()) {
       return false;
@@ -493,9 +555,9 @@ extension _EngineMedia on PlaybackEngine {
       }
       return [_Segment(entry, input)];
     }
-    // In normal Mac playback the original stays whole until a rendered
+    // In normal desktop playback the original stays whole until a rendered
     // transition has actually been queued, even on a cold network start.
-    if (Platform.isMacOS && !_mixing) return [_Segment(entry, input)];
+    if (isDesktop && !_mixing) return [_Segment(entry, input)];
     final following = _adjacentAfter(entry);
     if (following != null && _preserveAlbum(entry.track, following.track)) {
       return [_Segment(entry, input)];
@@ -519,6 +581,7 @@ extension _EngineMedia on PlaybackEngine {
   Future<List<_Segment>> _initialParts(
     _QueueEntry entry,
     _MediaInput input, {
+    required int owner,
     required int position,
     required bool requireTake,
   }) async {
@@ -532,7 +595,11 @@ extension _EngineMedia on PlaybackEngine {
       return parts;
     }
     try {
-      final source = await _source(next.track);
+      final source = await _source(
+        next.track,
+        entry: next,
+        isCurrent: () => _valid(owner) && _adjacentAfter(entry) == next,
+      );
       if (source.isApple || _adjacentAfter(entry) != next) {
         throw StateError('已确认过渡的下一首无法接入本机播放器。');
       }
@@ -574,13 +641,14 @@ extension _EngineMedia on PlaybackEngine {
     ];
   }
 
-  void _invalidateStage({bool queueEdit = false}) {
+  void _invalidateStage({bool queueEdit = false, bool qualityChanged = false}) {
     final active = _activeSegment;
     final next = _nextEntry();
     // Appending a radio batch should not tear down a valid A -> B seam.
     // Use queue entry identity, since two slots can hold the same track.
     if (queueEdit &&
-        Platform.isMacOS &&
+        !qualityChanged &&
+        isDesktop &&
         !_mixing &&
         !_staging &&
         active != null &&
@@ -595,14 +663,23 @@ extension _EngineMedia on PlaybackEngine {
       return;
     }
     _macPreload = null;
+    final released = _streamNext?.input.cacheFile;
     _streamNext = null;
+    if (released != null) {
+      _cache.retryPendingClear(_cachePins, target: released.path);
+    }
     ++_timelineRevision;
     _cancelRender();
     // Don't wait for obsolete network work before staging the new neighbour.
-    if (Platform.isMacOS) _stageTask = null;
+    _stageTask = null;
+    _stageAgain = false;
     if (active != null &&
+        _pcm == null &&
         _segments.any(
-          (part) => part.bridge?.takeId != null && part.entry != active.entry,
+          (part) =>
+              part.entry != active.entry &&
+              (part.bridge?.takeId != null ||
+                  (qualityChanged && _outdatedQuality(part))),
         )) {
       final owner = _generation;
       final revision = _timelineRevision;
@@ -619,9 +696,14 @@ extension _EngineMedia on PlaybackEngine {
     _requestStage();
   }
 
+  bool _outdatedQuality(_Segment part) =>
+      part.entry.track.provider == 'netease' &&
+      part.entry.track.url.isEmpty &&
+      part.input.requestedDolby != pref('dolbyAtmos', false);
+
   void _requestStage() {
-    if (_failedMacStageToken != null &&
-        _playingEntry?.token == _failedMacStageToken) {
+    if (_failedStageToken != null &&
+        _playingEntry?.token == _failedStageToken) {
       return;
     }
     // The original tail is already queued. Leave both items alone during
@@ -663,10 +745,9 @@ extension _EngineMedia on PlaybackEngine {
         _valid(owner) &&
         revision == _timelineRevision &&
         _playingEntry == active.entry &&
-        (!mac ||
-            (_activeSegment == active &&
-                _player.sequenceState.currentSource?.tag == active &&
-                _nextEntry() == next));
+        _activeSegment == active &&
+        _nextEntry() == next &&
+        (!isDesktop || _player.sequenceState.currentSource?.tag == active);
     try {
       await _withPlatform(() async {
         if (!live()) return;
@@ -681,7 +762,9 @@ extension _EngineMedia on PlaybackEngine {
       }
       final staged = _segments.where((part) => part.entry == next).firstOrNull;
       if (staged?.bridge != null) return;
-      final incoming = staged?.input ?? await _source(next.track);
+      final incoming =
+          staged?.input ??
+          await _source(next.track, entry: next, isCurrent: live);
       if (!live()) return;
       final anchor = _segments
           .where((part) => part.entry == active.entry && part.take != null)
@@ -718,7 +801,7 @@ extension _EngineMedia on PlaybackEngine {
         // while playing: that operation makes AVFoundation seek and preroll.
         // Warm B now, then open its complete file on the continuous output.
         final pending = _streamNext = _Segment(next, incoming);
-        _macPreload = pending.audio is _MacCachingSource ? pending : null;
+        _macPreload = pending.audio is _PlaybackCachingSource ? pending : null;
         _warmMacNext(active);
         return;
       }
@@ -729,17 +812,22 @@ extension _EngineMedia on PlaybackEngine {
           await _insertSegments(_segments.length, prepared);
         });
       }
-      if (mac && !live()) return;
+      if (!live()) return;
       _trimCache();
-      if (Platform.isMacOS && !_mixing) {
+      if (isDesktop && !_mixing) {
         final queued = _segments
             .where((part) => part.entry == next)
             .firstOrNull;
         if (live() && _activeSegment == active && queued != null) {
-          // Native queueing is immediate, even with smart transitions off.
-          // A cache fill can use the very same source as the native item.
-          _macPreload = queued.audio is _MacCachingSource ? queued : null;
-          _warmMacNext(active);
+          if (Platform.isWindows) {
+            _scheduleDesktopTransition(active, queued);
+          } else {
+            // A cache fill can use the very same source as the native item.
+            _macPreload = queued.audio is _PlaybackCachingSource
+                ? queued
+                : null;
+            _warmMacNext(active);
+          }
         }
         return;
       }
@@ -794,11 +882,12 @@ extension _EngineMedia on PlaybackEngine {
   ) async {
     final at = _segments.indexOf(active);
     if (at < 0) return;
-    final mac = Platform.isMacOS;
     bool stillCurrent() =>
-        !mac ||
-        (_player.sequenceState.currentSource?.tag == active &&
-            revision == _timelineRevision);
+        revision == _timelineRevision &&
+        _activeSegment == active &&
+        _playingEntry == active.entry &&
+        _nextEntry() == next &&
+        (!isDesktop || _player.sequenceState.currentSource?.tag == active);
     // The Darwin backend reindexes relative to the already decremented
     // playhead. Remove predecessors one at a time, newest first.
     for (var i = at; i > 0; i--) {
@@ -819,12 +908,18 @@ extension _EngineMedia on PlaybackEngine {
         .any(
           (part) =>
               part.entry != next ||
+              _outdatedQuality(part) ||
               (part.bridge != null &&
                   (part.bridge!.takeId == null
                       ? _committedRevision != revision
                       : part.bridge!.takeId != authored?.id)),
         );
     if (!stale) return;
+    if (active.windowsCut != null) {
+      if (!await _WindowsAudioPlatform.setEnd(active)) return;
+      active.windowsCut = null;
+      if (!stillCurrent()) return;
+    }
     final fallbackStart = active.end;
     if (active.bridge == null &&
         fallbackStart != null &&
@@ -859,7 +954,7 @@ extension _EngineMedia on PlaybackEngine {
   // Rebuild from the current recording once, retaining the user's last seek.
   void _recoverQueueEdit(int owner) {
     final entry = _playingEntry;
-    if (!Platform.isMacOS ||
+    if (!isDesktop ||
         !_valid(owner) ||
         entry == null ||
         _activeSegment?.entry != entry ||
@@ -868,7 +963,7 @@ extension _EngineMedia on PlaybackEngine {
         externalPlayback) {
       return;
     }
-    _failedMacStageToken = entry.token;
+    _failedStageToken = entry.token;
     unawaited(
       _load(
         entry,
@@ -904,6 +999,7 @@ extension _EngineMedia on PlaybackEngine {
       rethrow;
     }
     _segments.removeRange(start, end);
+    _cache.retryPendingClear(_cachePins);
     for (final part in removed) {
       if (part.bridge case final bridge? when bridge.disposable) {
         await bridge.discard();
@@ -1045,8 +1141,8 @@ extension _EngineMedia on PlaybackEngine {
   }
 
   void _cancelRender() {
-    final ready = _macTransition?.ready;
-    _macTransition = null;
+    final ready = _desktopTransition?.ready;
+    _desktopTransition = null;
     if (ready != null) unawaited(ready.discard());
     final request = _renderRequest;
     if (request == null) return;
@@ -1089,6 +1185,10 @@ class _PlaybackCache {
   final Directory _directory, splice;
   String _account = 'local';
   final _pendingClear = <String>{};
+  static const _clearKey = 'pipo.playback.pendingClear';
+  static final _accountName = RegExp(r'^[0-9a-f]{64}$');
+  static final _recordingName = RegExp(r'^[0-9a-f]{64}(?:\.dolby)?$');
+  late final SharedPreferences _storage;
   static const _extensions = {
     '.mp3',
     '.m4a',
@@ -1111,7 +1211,22 @@ class _PlaybackCache {
     await _directory.create(recursive: true);
     if (await splice.exists()) await splice.delete(recursive: true);
     await splice.create();
+    _storage = await SharedPreferences.getInstance();
+    for (final saved in _storage.getStringList(_clearKey) ?? const <String>[]) {
+      final parts = saved.split('/');
+      if (parts.length == 2 &&
+          _accountName.hasMatch(parts.first) &&
+          _cacheName(parts.last)) {
+        _pendingClear.add(path.join(_directory.path, parts.first, parts.last));
+      }
+    }
+    // Restore exclusions before a saved queue can look up its first item.
+    retryPendingClear(() => const <String>{});
   }
+
+  static bool _cacheName(String name) =>
+      _extensions.contains(path.extension(name)) &&
+      _recordingName.hasMatch(path.withoutExtension(name));
 
   Directory _forAccount(String account) =>
       Directory(path.join(_directory.path, _accountStorageKey(account)));
@@ -1119,9 +1234,16 @@ class _PlaybackCache {
   Future<void> selectAccount(String account) async {
     _account = account;
     final directory = await _forAccount(account).create(recursive: true);
-    await for (final item in directory.list()) {
-      if (item is File && path.extension(item.path) == '.part') {
-        await item.delete();
+    await for (final item in directory.list(followLinks: false)) {
+      if (item is File &&
+          path.extension(item.path) == '.part' &&
+          _cacheName(path.basenameWithoutExtension(item.path)) &&
+          _Segment._writerFor(path.withoutExtension(item.path)) == null) {
+        try {
+          await item.delete();
+        } on PathNotFoundException {
+          // A download can finish between listing and inspecting its .part.
+        }
       }
     }
   }
@@ -1139,7 +1261,7 @@ class _PlaybackCache {
     required bool dolby,
   }) {
     if (uri.scheme != 'https' && uri.scheme != 'http') return null;
-    final ext = path.extension(uri.path).toLowerCase();
+    final ext = path.posix.extension(uri.path).toLowerCase();
     if (!_extensions.contains(ext)) return null;
     final file = File(
       path.join(_forAccount(account).path, '${_base(track, dolby)}$ext'),
@@ -1150,7 +1272,9 @@ class _PlaybackCache {
   Future<bool> complete(File file) async {
     if (_pendingClear.contains(file.path)) return false;
     final stat = await file.stat();
-    return stat.type == FileSystemEntityType.file && stat.size > 0;
+    return stat.type == FileSystemEntityType.file &&
+        stat.size > 0 &&
+        !_pendingClear.contains(file.path);
   }
 
   Future<File?> lookup(
@@ -1165,7 +1289,9 @@ class _PlaybackCache {
       if (!_pendingClear.contains(file.path) && await file.exists()) {
         try {
           await file.setLastModified(DateTime.now());
-          if (await file.length() > 0) return file;
+          if (await file.length() > 0 && !_pendingClear.contains(file.path)) {
+            return file;
+          }
         } on FileSystemException {
           // An eviction between lookup and read leaves the origin available.
         }
@@ -1178,8 +1304,8 @@ class _PlaybackCache {
     final result = <(File, FileStat)>[];
     final directory = _forAccount(account);
     if (!await directory.exists()) return result;
-    await for (final item in directory.list()) {
-      if (item is File && _extensions.contains(path.extension(item.path))) {
+    await for (final item in directory.list(followLinks: false)) {
+      if (item is File && _cacheName(path.basename(item.path))) {
         final stat = await item.stat();
         if (stat.type == FileSystemEntityType.file) result.add((item, stat));
       }
@@ -1198,38 +1324,133 @@ class _PlaybackCache {
   Future<void> trim(Set<String> Function() pins) => _mutate(pins, clear: false);
   Future<void> clear(Set<String> Function() pins) => _mutate(pins, clear: true);
 
-  Future<void> _mutate(Set<String> Function() pins, {required bool clear}) {
-    final account = _account;
-    final operation = _pending.then((_) async {
-      final files = await _files(account);
-      var size = files.fold<int>(0, (bytes, file) => bytes + file.$2.size);
-      if (clear) _pendingClear.addAll(pins());
-      files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
-      for (final (file, stat) in files) {
-        if (!clear &&
-            !_pendingClear.contains(file.path) &&
-            size <= limitBytes) {
-          continue;
-        }
-        if (pins().contains(file.path)) continue;
-        if (await file.exists()) await file.delete();
-        final sidecar = File('${file.path}.mime');
-        if (await sidecar.exists()) await sidecar.delete();
-        _pendingClear.remove(file.path);
-        size -= stat.size;
-      }
-    });
+  Future<void> _serialize(Future<void> Function() action) {
+    final operation = _pending.then((_) => action());
     _pending = operation.then((_) {}, onError: (Object _, StackTrace _) {});
     return operation;
+  }
+
+  static Future<void> _deleteAudio(String target) async {
+    for (final name in [target, '$target.mime']) {
+      try {
+        await File(name).delete();
+      } on PathNotFoundException {
+        // Temporary files may already have been evicted.
+      }
+    }
+  }
+
+  void retryPendingClear(Set<String> Function() pins, {String? target}) {
+    if (_pendingClear.isEmpty) return;
+    unawaited(_serialize(() => _releasePending(pins, target: target)));
+  }
+
+  Future<void> _releasePending(
+    Set<String> Function() pins, {
+    String? target,
+    bool save = false,
+  }) async {
+    final released = <String>{};
+    // A late completion belongs to the original directory, even if another
+    // account is now playing. Never run an account-wide trim from a writer.
+    for (final name in target == null ? _pendingClear : [target]) {
+      if (!_pendingClear.contains(name)) continue;
+      final directory = await FileSystemEntity.type(
+        path.dirname(name),
+        followLinks: false,
+      );
+      final writer = _Segment._writerFor(name);
+      if (writer != null) {
+        writer.afterDownload(() => retryPendingClear(pins, target: name));
+        continue;
+      }
+      if (pins().contains(name)) continue;
+      if (directory == FileSystemEntityType.directory) await _deleteAudio(name);
+      released.add(name);
+    }
+    if (!save && released.isEmpty) return;
+    // Persist only account-relative names. App container paths can change
+    // across launches. An interrupted deletion is safe to finish on startup.
+    final remaining = [
+      for (final name in _pendingClear)
+        if (!released.contains(name))
+          path.posix.join(
+            path.basename(path.dirname(name)),
+            path.basename(name),
+          ),
+    ];
+    final saved = remaining.isEmpty
+        ? await _storage.remove(_clearKey)
+        : await _storage.setStringList(_clearKey, remaining);
+    if (!saved) throw const FileSystemException('无法保存缓存清理状态');
+    _pendingClear.removeAll(released);
+  }
+
+  Future<void> _mutate(Set<String> Function() pins, {required bool clear}) {
+    final account = _account;
+    final directory = _forAccount(account).path;
+    bool belongs(String target) =>
+        path.dirname(target) == directory && _cacheName(path.basename(target));
+    final requested = <String>{
+      if (clear) ...pins().where(belongs),
+      if (clear)
+        for (final target in _Segment._writers.keys)
+          if (belongs(target) && _Segment._writerFor(target) != null) target,
+    };
+    return _serialize(() async {
+      _pendingClear.addAll(requested);
+      if (_pendingClear.isNotEmpty) {
+        await _releasePending(pins, save: requested.isNotEmpty);
+      }
+      final files = await _files(account);
+      var size = files.fold<int>(0, (bytes, file) => bytes + file.$2.size);
+      if (!clear && size <= limitBytes) return;
+      if (!clear) {
+        files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      }
+      var deferred = false;
+      for (final (file, stat) in files) {
+        if (!clear && size <= limitBytes) break;
+        if (_pendingClear.contains(file.path)) continue;
+        if (pins().contains(file.path) ||
+            _Segment._writerFor(file.path) != null) {
+          if (clear) {
+            _pendingClear.add(file.path);
+            deferred = true;
+          }
+          continue;
+        }
+        await _deleteAudio(file.path);
+        size -= stat.size;
+      }
+      if (deferred) await _releasePending(pins, save: true);
+    });
   }
 }
 
 class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
   _PipoAudioHandler(this.engine);
   final PlaybackEngine engine;
+  final bool _mobile =
+      (Platform.isIOS || Platform.isAndroid) && sharedDesktopStyle;
+  bool get _closed => _mobile && engine._disposed;
+  Uri? _artSource;
+
+  Uri? _artUri(String cover) {
+    if (_mobile || Platform.isWindows) {
+      if (cover.startsWith('//')) cover = 'https:$cover';
+      if (isLocalPath(cover)) return Uri.file(cover);
+      if (_mobile && cover.startsWith('http://')) {
+        cover = cover.replaceFirst('http://', 'https://');
+      }
+    }
+    final art = Uri.tryParse(cover);
+    if (art == null) return null;
+    if (Platform.isAndroid && art.scheme == 'content') return art;
+    return const {'http', 'https', 'file'}.contains(art.scheme) ? art : null;
+  }
 
   MediaItem _item(Track track, int token, {int? duration}) {
-    final art = Uri.tryParse(track.cover);
     final length = duration ?? track.durationMs;
     return MediaItem(
       id: '$token:${track.key}',
@@ -1237,27 +1458,91 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
       artist: track.artist,
       album: track.album,
       duration: length > 0 ? Duration(milliseconds: length) : null,
-      artUri:
-          art != null && const {'http', 'https', 'file'}.contains(art.scheme)
-          ? art
-          : null,
+      artUri: _artUri(track.cover),
     );
   }
 
-  void publishQueue() => queue.add(
-    engine.externalPlayback
-        ? engine.queue.indexed
-              .map((entry) => _item(entry.$2, entry.$1))
-              .toList()
-        : engine._entries
-              .map((entry) => _item(entry.track, entry.token))
-              .toList(),
-  );
+  void publishQueue() {
+    if (_closed) return;
+    queue.add(
+      engine.externalPlayback
+          ? engine.queue.indexed
+                .map((entry) => _item(entry.$2, entry.$1))
+                .toList()
+          : engine._entries
+                .map((entry) => _item(entry.track, entry.token))
+                .toList(),
+    );
+  }
+
+  // audio_service ignores null media items, so an in-flight network cover can
+  // otherwise restore Now Playing after stop. Only publish the resolved file
+  // while its source still belongs to the active session.
+  Future<void> _loadArtwork(Uri source) async {
+    try {
+      final file = await AudioService.cacheManager.getSingleFile(
+        source.toString(),
+        headers: const {
+          HttpHeaders.userAgentHeader: 'Pipo',
+          HttpHeaders.acceptHeader: 'image/*',
+        },
+      );
+      final item = mediaItem.value;
+      if (!engine._disposed && identical(source, _artSource) && item != null) {
+        mediaItem.add(item.copyWith(artUri: file.uri));
+      }
+    } catch (_) {
+      // Metadata and transport remain usable when the cover is unavailable.
+    }
+  }
+
+  void _publishMobileItem(MediaItem item) {
+    final previous = mediaItem.value;
+    final source = item.artUri;
+    final changedArt = source != _artSource;
+    if (!changedArt &&
+        item.id == previous?.id &&
+        item.duration == previous?.duration &&
+        item.title == previous?.title &&
+        item.artist == previous?.artist &&
+        item.album == previous?.album) {
+      return;
+    }
+    if (previous?.id != item.id) unawaited(seekForward(false));
+    if (changedArt) _artSource = source;
+    if (source != null &&
+        (source.scheme == 'https' || source.scheme == 'http')) {
+      mediaItem.add(
+        item.copyWith(artUri: changedArt ? null : previous?.artUri),
+      );
+      if (changedArt) unawaited(_loadArtwork(source));
+    } else {
+      mediaItem.add(item);
+    }
+  }
+
+  void _clearMobileSession() {
+    if (!_mobile || mediaItem.value == null) return;
+    unawaited(seekForward(false));
+    _artSource = null;
+    mediaItem.add(null);
+    playbackState.add(PlaybackState());
+  }
 
   void publish() {
+    if (_closed) return;
     final entry = engine._playingEntry;
     final external = engine.externalPlayback;
     final track = external ? engine.current : entry?.track;
+    final loading =
+        engine.loading && (!_mobile || external || engine.localPlayRequested);
+    final active = engine.playing || (_mobile && !external && loading);
+    // Restoring a saved queue or editing it after Stop must not claim the
+    // system player. A real play request starts the session even while loading.
+    if (_mobile && (track == null || (!active && mediaItem.value == null))) {
+      _clearMobileSession();
+      return;
+    }
     final item = track == null
         ? null
         : _item(
@@ -1265,12 +1550,19 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
             external ? engine.index : entry!.token,
             duration: engine.durationMs,
           );
-    if (item?.id != mediaItem.value?.id ||
+    if (_mobile && item != null) {
+      // Publish text immediately. Don't fetch a new cover for every skipped
+      // item while its audio source is still being prepared.
+      _publishMobileItem(
+        !external && engine._initializingSource && item.artUri != _artSource
+            ? item.copyWith(artUri: null)
+            : item,
+      );
+    } else if (item?.id != mediaItem.value?.id ||
         item?.duration != mediaItem.value?.duration) {
       mediaItem.add(item);
     }
     final mode = engine._mode;
-    final active = engine.playing;
     playbackState.add(
       PlaybackState(
         controls: [
@@ -1278,7 +1570,9 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
           active ? MediaControl.pause : MediaControl.play,
           MediaControl.skipToNext,
         ],
-        systemActions: const {
+        systemActions: {
+          if (_mobile) MediaAction.stop,
+          if (_mobile) MediaAction.playPause,
           MediaAction.seek,
           MediaAction.seekForward,
           MediaAction.seekBackward,
@@ -1287,12 +1581,15 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
         androidCompactActionIndices: const [0, 1, 2],
         processingState: track == null
             ? AudioProcessingState.idle
-            : engine.loading
+            : loading && _mobile && !external && !engine._initializingSource
+            ? AudioProcessingState.buffering
+            : loading
             ? AudioProcessingState.loading
             : !external && engine._finished
             ? AudioProcessingState.completed
             : AudioProcessingState.ready,
         playing: active,
+        speed: _mobile && loading ? 0 : 1,
         updatePosition: Duration(milliseconds: engine.positionMs),
         bufferedPosition: Duration(
           milliseconds: engine._pcm != null && !external
@@ -1311,7 +1608,7 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
         repeatMode: switch (mode) {
           'SingleLoop' => AudioServiceRepeatMode.one,
           'PlaylistLoop' || 'ShufflePlay' => AudioServiceRepeatMode.all,
-          'AiRadio' when Platform.isMacOS && !engine._mixing =>
+          'AiRadio' when isDesktop && !engine._mixing =>
             AudioServiceRepeatMode.all,
           _ => AudioServiceRepeatMode.none,
         },
@@ -1320,50 +1617,62 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   @override
-  Future<void> play() async {
-    if (engine.externalPlayback) {
-      if (!engine.playing) await engine.toggle();
-      return;
+  Future<void> play() => _dispatch(() => engine.setPlaying(true));
+
+  @override
+  Future<void> pause() => _dispatch(() => engine.setPlaying(false));
+
+  @override
+  Future<void> stop() async {
+    await pause();
+    if (_mobile &&
+        !engine._disposed &&
+        !engine.externalPlayback &&
+        !engine.playing &&
+        !engine.localPlayRequested) {
+      _clearMobileSession();
     }
-    if (!engine._intentToPlay || engine._finished) await engine.toggle();
   }
 
+  Future<void> _dispatch(Future<void> Function() command) =>
+      _closed ? Future<void>.value() : command();
+
+  // The published state can lag a local load or a pending room command.
   @override
-  Future<void> pause() async {
-    if (engine.externalPlayback) {
-      if (engine.playing) await engine.toggle();
-      return;
-    }
-    await engine.pauseLocal();
-  }
+  Future<void> click([MediaButton button = MediaButton.media]) =>
+      _mobile && button == MediaButton.media
+      ? _dispatch(engine.toggle)
+      : super.click(button);
 
   @override
-  Future<void> stop() => pause();
+  Future<void> skipToNext() => _dispatch(engine.next);
 
   @override
-  Future<void> skipToNext() => engine.next();
+  Future<void> skipToPrevious() => _dispatch(engine.previous);
 
   @override
-  Future<void> skipToPrevious() => engine.previous();
+  Future<void> skipToQueueItem(int index) =>
+      _dispatch(() => engine.jump(index));
 
   @override
-  Future<void> skipToQueueItem(int index) => engine.jump(index);
+  Future<void> seek(Duration position) =>
+      _dispatch(() => engine.seek(position.inMilliseconds));
 
   @override
-  Future<void> seek(Duration position) => engine.seek(position.inMilliseconds);
-
-  @override
-  Future<void> setShuffleMode(AudioServiceShuffleMode mode) => engine.setPref(
-    'playbackMode',
-    mode == AudioServiceShuffleMode.none ? 'PlaylistLoop' : 'ShufflePlay',
+  Future<void> setShuffleMode(AudioServiceShuffleMode mode) => _dispatch(
+    () => engine.setPref(
+      'playbackMode',
+      mode == AudioServiceShuffleMode.none ? 'PlaylistLoop' : 'ShufflePlay',
+    ),
   );
 
   @override
-  Future<void> setRepeatMode(AudioServiceRepeatMode mode) =>
-      engine.setPref('playbackMode', switch (mode) {
-        AudioServiceRepeatMode.one => 'SingleLoop',
-        AudioServiceRepeatMode.all ||
-        AudioServiceRepeatMode.group => 'PlaylistLoop',
-        _ => 'OrderOnce',
-      });
+  Future<void> setRepeatMode(AudioServiceRepeatMode mode) => _dispatch(
+    () => engine.setPref('playbackMode', switch (mode) {
+      AudioServiceRepeatMode.one => 'SingleLoop',
+      AudioServiceRepeatMode.all ||
+      AudioServiceRepeatMode.group => 'PlaylistLoop',
+      _ => 'OrderOnce',
+    }),
+  );
 }

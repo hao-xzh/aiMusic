@@ -53,6 +53,8 @@ class BehaviorLog(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val mutex = Mutex()
+    /** Parsed events; [log] is the only writer, so it replaces this snapshot under [mutex]. */
+    private var cached: List<BehaviorEvent>? = null
 
     suspend fun recentPlay(): RecentPlay {
         val events = readAll()
@@ -80,11 +82,13 @@ class BehaviorLog(context: Context) {
             JSONArray().apply { list.forEach { put(it) } }
         } else arr
         prefs.edit().putString(KEY, capped.toString()).apply()
+        cached = null
     }
 
     suspend fun readAll(): List<BehaviorEvent> = mutex.withLock {
-        val arr = readArrayLocked()
-        (0 until arr.length()).mapNotNull { jsonToEvent(arr.optJSONObject(it)) }
+        cached ?: readArrayLocked().let { arr ->
+            (0 until arr.length()).mapNotNull { jsonToEvent(arr.optJSONObject(it)) }
+        }.also { cached = it }
     }
 
     suspend fun summary(): BehaviorSummary {

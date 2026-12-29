@@ -100,7 +100,7 @@ fun DistillStatusChip() {
                     )
                 } else if (error != null) {
                     Text(
-                        text = "蒸馏失败：${error?.take(40) ?: ""}",
+                        text = "口味分析失败，请稍后重试",
                         color = Color(0xFFFFB4B4),
                         style = TextStyle(fontSize = 12.sp),
                     )
@@ -117,11 +117,9 @@ fun DistillStatusChip() {
 }
 
 private fun chipLabel(p: DistillProgress?): String = when (p) {
-    is DistillProgress.LoadingTracks -> "蒸馏 · 拉曲目 ${p.done}/${p.total}"
-    DistillProgress.Sampling -> "蒸馏 · 分层采样"
-    DistillProgress.CallingAi -> "蒸馏 · AI 写画像"
-    is DistillProgress.TaggingTracks -> "蒸馏 · 单曲打标 ${p.done}/${p.total}"
-    is DistillProgress.EmbeddingTracks -> "蒸馏 · 向量索引 ${p.done}/${p.total}"
-    DistillProgress.Done -> "蒸馏 · 完成"
-    null -> "蒸馏中…"
+    is DistillProgress.LoadingTracks -> "正在分析你的口味 · 读取歌单 ${p.done}/${p.total}"
+    DistillProgress.Sampling, DistillProgress.CallingAi, null -> "正在分析你的口味…"
+    is DistillProgress.TaggingTracks -> "正在分析你的口味 · 歌曲 ${p.done}/${p.total}"
+    is DistillProgress.EmbeddingTracks -> "正在分析你的口味 · 整理 ${p.done}/${p.total}"
+    DistillProgress.Done -> "口味分析完成"
 }

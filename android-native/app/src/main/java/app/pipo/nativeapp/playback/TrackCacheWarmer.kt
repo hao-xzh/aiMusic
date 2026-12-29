@@ -49,6 +49,7 @@ internal class TrackCacheWarmer(
     /** READY / 换曲时调用（主线程）。同 key 已在灌或已灌完则为 no-op。 */
     fun maybeWarmCurrent(player: Player) {
         val item = player.currentMediaItem ?: return
+        PlaybackLoudness.requestAnalysis(appContext, item)
         val local = item.localConfiguration ?: return
         val uri = local.uri
         val scheme = uri.scheme?.lowercase()
@@ -91,6 +92,7 @@ internal class TrackCacheWarmer(
                 result.fold(
                     onSuccess = {
                         completedKeys.add(key)
+                        PlaybackLoudness.requestAnalysis(appContext, item)
                         failedAttempts.remove(key)
                         if (completedKeys.size > COMPLETED_KEYS_MAX) {
                             completedKeys.remove(completedKeys.first())
@@ -154,6 +156,21 @@ internal class TrackCacheWarmer(
         return false
     }
 
+    /** A seek can leave the whole-file writer downloading behind the playback position. */
+    fun yieldForPlayback(player: Player) {
+        if (activeWriter == null || !player.isPlaying) return
+        val item = player.currentMediaItem ?: return
+        val local = item.localConfiguration ?: return
+        if ((local.customCacheKey ?: local.uri.toString()) != activeKey) return
+        val position = player.currentPosition.coerceAtLeast(0L)
+        if (player.duration > 0 && player.duration - position <= MIN_REMAINING_TO_WARM_MS) return
+        val ahead = (player.bufferedPosition - position).coerceAtLeast(0L)
+        if (ahead >= YIELD_BUFFER_MS) return
+        cancel()
+        DiagnosticsLogStore.record("playback", "track_cache_yielded",
+            mapOf("mediaId" to item.mediaId, "bufferedAheadMs" to ahead))
+    }
+
     fun cancel() {
         generation += 1L
         job?.cancel()
@@ -178,6 +195,7 @@ internal class TrackCacheWarmer(
     private companion object {
         private const val WARM_START_GRACE_MS = 1_500L
         private const val MIN_BUFFERED_AHEAD_BEFORE_WARM_MS = 12_000L
+        private const val YIELD_BUFFER_MS = 4_000L
         private const val MIN_REMAINING_TO_WARM_MS = 5_000L
         private const val BUFFER_HEADROOM_POLL_MS = 500L
         private const val BUFFER_HEADROOM_MAX_WAIT_MS = 30_000L

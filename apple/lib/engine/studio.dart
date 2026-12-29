@@ -4,6 +4,8 @@ class _Studio {
   _Studio(this.app);
   final PlaybackEngine app;
   final Map<String, String> _active = {};
+  final Map<String, String> _nativeChild = {};
+  int _nextChild = 0;
   final Map<String, File> _jobCancellation = {};
   Future<List<String>>? _stemModels;
   bool _stemsVerified = false;
@@ -73,9 +75,35 @@ class _Studio {
     }
     if (!_bridgeTools.contains(command)) throw ArgumentError('未识别的 Studio 操作');
     final request = values['requestId'];
+    if (request is String &&
+        request.isNotEmpty &&
+        const {
+          'audio_get_features',
+          'audio_get_structure',
+          'audio_decode_window',
+        }.contains(command)) {
+      if (_active.containsKey(request)) {
+        throw ArgumentError('Studio 作业编号无效或正在使用。');
+      }
+      _active[request] = 'native-audio';
+      try {
+        return await _bridgeAudio(command.toString(), values, request);
+      } finally {
+        _active.remove(request);
+      }
+    }
+    return _bridgeAudio(command.toString(), values, null);
+  }
+
+  Future<Json> _bridgeAudio(
+    String command,
+    Json values,
+    String? request,
+  ) async {
     if (values['track'] case final Json song) {
       final track = Track.fromJson(song);
       final input = await app._source(track);
+      if (request != null) _checkJob(request);
       if (input.isApple) throw StateError('这首歌没有可编辑的音频。');
       values.remove('track');
       if (command == 'audio_decode_window') {
@@ -88,30 +116,42 @@ class _Studio {
       }
     }
     if (command == 'audio_decode_window') {
+      if (values['targetSampleRate'] == null) values['actualFramesOnly'] = true;
       final output = values['outputPath'];
       if (output != null) {
-        final decoded = await Bridge.call(command.toString(), values);
+        final decoded = await Bridge.call(command, values);
+        if (request != null) _checkJob(request);
         if (decoded is! Json) throw const BridgeException('invalid_response');
         return decoded;
       }
       final wave = await _output('decode');
       final raw = File('${wave.path}.pcm');
+      var complete = false;
       try {
-        final result = await Bridge.call(command.toString(), {
+        if (request != null) _checkJob(request);
+        final result = await Bridge.call(command, {
           ...values,
           'outputPath': raw.path,
         });
-        if (result is! Json) throw const BridgeException('invalid_response');
+        if (request != null) _checkJob(request);
+        if (result is! Json || _integer(result['frames']) <= 0) {
+          throw const BridgeException('invalid_response');
+        }
         final frames = await _packagePcm(wave, raw, result);
+        if (request != null) _checkJob(request);
         final duration = (frames * 1000 / _integer(result['sampleRate']))
             .round();
-        return {
+        final response = {
           ...result,
           'path': wave.path,
+          'request_id': ?request,
           'durationMs': duration,
           'track': _asTrack(wave, '音频片段', duration),
         };
+        complete = true;
+        return response;
       } finally {
+        if (!complete && await wave.exists()) await wave.delete();
         if (await raw.exists()) await raw.delete();
       }
     }
@@ -119,30 +159,27 @@ class _Studio {
         command == 'audio_render_splice' ||
         command == 'audio_edit_stem') {
       values['outputPath'] ??= (await _output(
-        command.toString(),
+        command,
         extension: command == 'audio_edit_stem' ? 'f32' : 'wav',
       )).path;
     }
-    try {
-      final result = await Bridge.call(command.toString(), values);
-      if (result is! Json) return {'ok': true, 'result': result};
-      final output = result['path'] ?? values['outputPath'];
-      if (output is String && await File(output).exists()) {
-        return {
-          ...result,
-          'path': output,
-          if (command != 'audio_edit_stem')
-            'track': _asTrack(
-              File(output),
-              command.toString(),
-              _integer(result['totalMs'] ?? result['durationMs']),
-            ),
-        };
-      }
-      return result;
-    } finally {
-      if (request is String) _active.remove(request);
+    final result = await Bridge.call(command, values);
+    if (request != null) _checkJob(request);
+    if (result is! Json) return {'ok': true, 'result': result};
+    final output = result['path'] ?? values['outputPath'];
+    if (output is String && await File(output).exists()) {
+      return {
+        ...result,
+        'path': output,
+        if (command != 'audio_edit_stem')
+          'track': _asTrack(
+            File(output),
+            command,
+            _integer(result['totalMs'] ?? result['durationMs']),
+          ),
+      };
     }
+    return result;
   }
 
   Future<Json> _transform(Json args) async {
@@ -168,7 +205,7 @@ class _Studio {
       throw ArgumentError('变速或移调超出支持范围。');
     }
     _active[request] = 'preparing';
-    File? temporary;
+    Directory? work;
     try {
       final track = args['track'] is Json
           ? Track.fromJson(args['track'] as Json)
@@ -188,7 +225,7 @@ class _Studio {
         if (path.extension(source.path).toLowerCase() == '.wav') wave = source;
       }
       if (wave == null) {
-        final input = track != null
+        var input = track != null
             ? await app._source(track)
             : source != null
             ? _MediaInput(
@@ -204,10 +241,34 @@ class _Studio {
         if (_active[request] == 'cancelled') {
           throw const BridgeException('cancelled');
         }
-        temporary = File(
-          path.join(app._cache.splice.path, '$request-input.wav'),
-        );
-        _active[request] = 'decoding';
+        work = await app._cache.splice.createTemp('studio-input-');
+        _checkJob(request);
+        // Keep one local source for all decode windows.
+        if (input.localPath == null) {
+          final uri = input.uri!;
+          final ext = path.posix.extension(uri.path).toLowerCase();
+          final source = File(
+            path.join(
+              work.path,
+              _PlaybackCache._extensions.contains(ext)
+                  ? 'source$ext'
+                  : 'source',
+            ),
+          );
+          final prepared = await _nativeStep(request, 'studio_prepare_input', {
+            'trackId': _rustTrackId(input.track, input.account),
+            'url': uri.toString(),
+            'outputPath': source.path,
+          });
+          _checkJob(request);
+          if (prepared is! Json ||
+              prepared['ok'] != true ||
+              prepared['path'] != source.path) {
+            throw const BridgeException('invalid_response');
+          }
+          input = _MediaInput(input.track, source.uri, account: input.account);
+        }
+        final temporary = File(path.join(work.path, 'input.wav'));
         await _decodeTrack(input, temporary, request);
         wave = temporary;
       }
@@ -215,15 +276,14 @@ class _Studio {
         throw const BridgeException('cancelled');
       }
       final requested = args['output'];
-      final output = requested is String && requested.isNotEmpty
+      final customOutput = requested is String && requested.isNotEmpty;
+      final output = customOutput
           ? File(requested)
           : await _output('transform');
       if (_active[request] == 'cancelled') {
         throw const BridgeException('cancelled');
       }
-      _active[request] = 'transform';
-      final result = await Bridge.call('studio_transform', {
-        'request_id': request,
+      final result = await _nativeStep(request, 'studio_transform', {
         'input': wave.absolute.path,
         'output': output.absolute.path,
         'speed': speed,
@@ -233,6 +293,10 @@ class _Studio {
       });
       if (result is! Json || result['ok'] != true || !await output.exists()) {
         throw const BridgeException('studio_transform_failed');
+      }
+      if (_active[request] == 'cancelled') {
+        if (!customOutput) await output.delete();
+        throw const BridgeException('cancelled');
       }
       final rate = _integer(result['sample_rate']);
       final duration = rate > 0
@@ -251,9 +315,27 @@ class _Studio {
       };
     } finally {
       _active.remove(request);
-      if (temporary != null && await temporary.exists()) {
-        await temporary.delete();
+      if (work != null && await work.exists()) {
+        await work.delete(recursive: true);
       }
+    }
+  }
+
+  // One parent can decode several sources and transform multiple spans.
+  // A retired native ID must never mask an early cancellation of the next call.
+  Future<dynamic> _nativeStep(String request, String command, Json args) async {
+    _checkJob(request);
+    final transform = command == 'studio_transform';
+    final child = '$request-step-${++_nextChild}';
+    _active[request] = transform ? 'transform' : 'decoding';
+    _nativeChild[request] = child;
+    try {
+      return await Bridge.call(command, {
+        ...args,
+        if (transform) 'request_id': child else 'requestId': child,
+      });
+    } finally {
+      _nativeChild.remove(request);
     }
   }
 
@@ -265,17 +347,22 @@ class _Studio {
     final stage = _active[request];
     if (stage == null) return {'ok': true, 'cancelled': false};
     _active[request] = 'cancelled';
+    final signals = <Future<dynamic>>[];
     if (_jobCancellation[request] case final file?) {
-      await file.writeAsString('cancelled', flush: true);
+      signals.add(file.writeAsString('cancelled', flush: true));
     }
-    if (stage == 'decoding') {
-      await Bridge.call('audio_cancel_features', {
-        'requestId': '$request-duration',
-      });
-      await Bridge.call('audio_cancel_features', {
-        'requestId': '$request-decode',
-      });
-    } else if (stage == 'native-preview' || stage == 'layered-preview') {
+    if (stage == 'decoding' || stage == 'transform') {
+      final child = _nativeChild[request];
+      if (child != null) {
+        signals.add(
+          stage == 'transform'
+              ? Bridge.call('studio_cancel', {'request_id': child})
+              : Bridge.call('audio_cancel_features', {'requestId': child}),
+        );
+      }
+    } else if (stage == 'native-audio' ||
+        stage == 'native-preview' ||
+        stage == 'layered-preview') {
       final ids = [
         request,
         if (stage == 'layered-preview') ...[
@@ -286,14 +373,13 @@ class _Studio {
           '$request-melody-edit',
         ],
       ];
-      await Future.wait(
+      signals.addAll(
         ids.map(
           (id) => Bridge.call('audio_cancel_features', {'requestId': id}),
         ),
       );
-    } else if (stage == 'transform') {
-      await Bridge.call('studio_cancel', {'request_id': request});
     }
+    await Future.wait(signals);
     return {'ok': true, 'cancelled': true};
   }
 
@@ -424,19 +510,17 @@ class _Studio {
   Future<void> _decodeTrack(
     _MediaInput input,
     File output,
-    String request,
-  ) async {
-    var duration = input.track.durationMs;
-    if (duration <= 0) {
-      final result = await Bridge.call('audio_get_features', {
-        ...input.deck(0, gapless: true),
-        'requestId': '$request-duration',
-        'maxWorkMs': 30000,
-      });
-      final seconds = result is Json ? result['durationS'] : null;
-      if (seconds is num) duration = (seconds * 1000).round();
+    String request, {
+    ({int frames, int rate, int channels})? legacyImport,
+  }) async {
+    const maxBytes = 1024 * 1024 * 1024 - 44;
+    if (legacyImport != null &&
+        legacyImport.frames > maxBytes ~/ (legacyImport.channels * 4)) {
+      throw StateError('音频格式或大小超出 Studio 的移动处理范围。');
     }
-    if (duration <= 0) throw StateError('无法确定音频时长。');
+    final duration = legacyImport == null
+        ? input.track.durationMs
+        : (legacyImport.frames * 1000 / legacyImport.rate).round();
     final raw = File('${output.path}.pcm');
     final writer = await output.open(mode: FileMode.writeOnly);
     try {
@@ -444,34 +528,80 @@ class _Studio {
       var dataBytes = 0;
       var rate = 0;
       var channels = 0;
-      // Rust's window decoder emits raw PCM. Keep its working allocation bounded.
+      // Unknown durations end at the first short window, or an empty window
+      // when the source ends exactly on a boundary.
       const window = 12000;
-      for (var start = 0; start < duration; start += window) {
-        if (_active[request] == 'cancelled') {
-          throw const BridgeException('cancelled');
-        }
-        final result = await Bridge.call('audio_decode_window', {
-          'requestId': '$request-decode',
+      for (var start = 0; duration <= 0 || start < duration; start += window) {
+        final end = duration > 0
+            ? math.min(duration, start + window)
+            : start + window;
+        final result = await _nativeStep(request, 'audio_decode_window', {
           'deck': input.deck(start, gapless: true),
-          'endMs': math.min(duration, start + window),
+          'endMs': end,
+          'actualFramesOnly': true,
           'outputPath': raw.path,
         });
+        _checkJob(request);
         if (result is! Json) throw const BridgeException('invalid_response');
         final nextRate = _integer(result['sampleRate']);
         final nextChannels = _integer(result['channels']);
+        final frames = result['frames'];
         rate = rate == 0 ? nextRate : rate;
         channels = channels == 0 ? nextChannels : channels;
         final bytes = await raw.length();
-        if (rate != nextRate ||
+        if (rate <= 0 ||
+            channels <= 0 ||
+            (legacyImport != null &&
+                (legacyImport.rate != rate ||
+                    legacyImport.channels != channels)) ||
+            rate != nextRate ||
             channels != nextChannels ||
-            bytes != _integer(result['frames']) * channels * 4 ||
-            dataBytes + bytes > 1024 * 1024 * 1024 - 44) {
+            frames is! int ||
+            frames < 0 ||
+            bytes != frames * channels * 4 ||
+            dataBytes + bytes > maxBytes) {
           throw StateError('音频格式或大小超出 Studio 的移动处理范围。');
         }
+        if (frames == 0) break;
         await for (final chunk in raw.openRead()) {
+          _checkJob(request);
           await writer.writeFrom(chunk);
         }
         dataBytes += bytes;
+        if (frames * 1000 < (end - start) * rate) break;
+      }
+      _checkJob(request);
+      if (dataBytes == 0) throw StateError('无法读取可编辑的音频。');
+      if (legacyImport != null) {
+        final registeredBytes = legacyImport.frames * channels * 4;
+        if (registeredBytes > dataBytes) {
+          // Legacy imports measured untrimmed audio in float seconds rounded
+          // to milliseconds. Probe only that endpoint, allowing for both
+          // rounding steps, before restoring the last window's silent tail.
+          if (registeredBytes - dataBytes >
+              window ~/ 1000 * rate * channels * 4) {
+            throw StateError('音频素材与登记格式或选区不一致。');
+          }
+          final tail = await _nativeStep(request, 'audio_decode_window', {
+            'deck': input.deck(math.max(0, duration - 3), gapless: false),
+            'endMs': duration,
+            'actualFramesOnly': true,
+            'outputPath': raw.path,
+          });
+          _checkJob(request);
+          if (tail is! Json ||
+              tail['sampleRate'] != rate ||
+              tail['channels'] != channels ||
+              _integer(tail['frames']) <= 0 ||
+              await raw.length() != _integer(tail['frames']) * channels * 4) {
+            throw StateError('音频素材与登记格式或选区不一致。');
+          }
+          _checkJob(request);
+        }
+        if (registeredBytes != dataBytes) {
+          await writer.truncate(44 + registeredBytes);
+          dataBytes = registeredBytes;
+        }
       }
       await writer.setPosition(0);
       await writer.writeFrom(_waveHeader(rate, channels, dataBytes));

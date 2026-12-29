@@ -26,6 +26,15 @@ class DiscRotation extends InheritedWidget {
   static Animation<double> of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<DiscRotation>()!.turns;
 
+  // The shared controller lives above the Navigator. Disconnect only the
+  // covered route's print, keeping the live angle for Hero flights.
+  static Animation<double> visibleTurns(BuildContext context) {
+    final spin = of(context);
+    return TickerMode.valuesOf(context).enabled
+        ? spin
+        : AlwaysStoppedAnimation(spin.value);
+  }
+
   @override
   bool updateShouldNotify(DiscRotation oldWidget) => turns != oldWidget.turns;
 }
@@ -108,12 +117,15 @@ typedef _DiscPose = ({Offset center, double zoom, _View view, double z});
 class _DiscCamera {
   // Only the available viewport sets the scale. A playlist and an expanded
   // transport use the same projection, perspective, spacing and depth order.
-  _DiscCamera(this.size)
+  _DiscCamera(this.size, {this.phone = false})
     : focal =
-          math.min(size.height, size.width / 1.36) /
+          (phone
+              ? math.min(size.height * 1.14, size.width / .87)
+              : math.min(size.height, size.width / 1.36)) /
           (2 * math.tan(math.pi / 9));
   final Size size;
   final double focal;
+  final bool phone;
   static const distance = 4.4;
   static const cos30 = .8660254037844386;
   static const scale = 1.08;
@@ -207,18 +219,57 @@ class DiscPlane extends StatelessWidget {
   final Matrix4? projection;
 
   static Matrix4 playingProjection(double d) => _View.player.project(d);
-  Widget _plane(double d) => Transform(
+  // The innermost band is centered at .066d with a stroke width of .002d.
+  static const _hubRadius = .065;
+
+  /// Map the unit circle to the projected rim and clear hub in lyric space.
+  /// Both native overlays use this affine form, independent of print rotation.
+  static List<List<double>> playingRings(Rect frame) {
+    final m = playingProjection(frame.width);
+    final tx = m.entry(0, 3), ty = m.entry(1, 3);
+    final p = m.entry(3, 0), q = m.entry(3, 1);
+    // Separate the post-projection translation from the perspective divide.
+    final a = m.entry(0, 0) - tx * p, b = m.entry(0, 1) - tx * q;
+    final c = m.entry(1, 0) - ty * p, d = m.entry(1, 1) - ty * q;
+    List<double> ring(double radius) {
+      // Completing the square gives the ellipse center and shape matrix.
+      // Its triangular factor maps a unit circle onto that exact ellipse.
+      final r2 = radius * radius;
+      final k = r2 / (1 - r2 * (p * p + q * q));
+      final x = -k * (a * p + b * q);
+      final y = -k * (c * p + d * q);
+      final sx = math.sqrt(k * (a * a + b * b) + x * x);
+      final shear = (k * (a * c + b * d) + x * y) / sx;
+      final sy = math.sqrt(k * (c * c + d * d) + y * y - shear * shear);
+      return [
+        sx,
+        shear,
+        0,
+        sy,
+        frame.center.dx + tx + x,
+        frame.center.dy + ty + y,
+      ];
+    }
+
+    return [ring(frame.width / 2), ring(frame.width * _hubRadius)];
+  }
+
+  Widget _plane(double d, {bool hitMetal = false}) => Transform(
     alignment: Alignment.center,
     transform: projection ?? _view.project(d, dx: dx, dy: dy),
     child: lift == null
-        ? _surface(child)
+        ? _surface(child, hitDiameter: hitMetal ? d : null)
         : CompositedTransformTarget(
             link: lift!,
             child: const SizedBox.expand(),
           ),
   );
 
-  static Widget _surface(Widget child, {bool raised = false}) => Stack(
+  static Widget _surface(
+    Widget child, {
+    bool raised = false,
+    double? hitDiameter,
+  }) => Stack(
     fit: StackFit.expand,
     clipBehavior: Clip.none,
     children: [
@@ -227,8 +278,11 @@ class DiscPlane extends StatelessWidget {
       ),
       child,
       IgnorePointer(
+        ignoring: hitDiameter == null,
         child: RepaintBoundary(
-          child: CustomPaint(painter: _DiscFinish(raised: raised)),
+          child: CustomPaint(
+            painter: _DiscFinish(raised: raised, hitDiameter: hitDiameter),
+          ),
         ),
       ),
     ],
@@ -237,7 +291,10 @@ class DiscPlane extends StatelessWidget {
   Widget build(BuildContext context) {
     final size = diameter;
     if (size != null) return _plane(size);
-    return LayoutBuilder(builder: (_, box) => _plane(box.maxWidth));
+    final hitMetal = identical(_view, _View.player) && phoneLayout(context);
+    return LayoutBuilder(
+      builder: (_, box) => _plane(box.maxWidth, hitMetal: hitMetal),
+    );
   }
 }
 
@@ -255,13 +312,20 @@ class DiscFace extends StatelessWidget {
   final Widget? artwork;
   final int resolution;
 
-  static Widget _art(ImageProvider image, int width) => Image(
-    image: image,
-    fit: BoxFit.cover,
-    gaplessPlayback: true,
-    errorBuilder: (_, _, _) =>
-        Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover),
-  );
+  static Widget _art(ImageProvider image, int width, {VoidCallback? onReady}) =>
+      Image(
+        image: image,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        frameBuilder: onReady == null
+            ? null
+            : (_, child, frame, _) {
+                if (frame == 0) onReady();
+                return child;
+              },
+        errorBuilder: (_, _, _) =>
+            Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover),
+      );
 
   @override
   Widget build(BuildContext context) => RepaintBoundary(
@@ -409,8 +473,20 @@ class _DiscShadow extends CustomPainter {
 }
 
 class _DiscFinish extends CustomPainter {
-  const _DiscFinish({required this.raised});
+  const _DiscFinish({required this.raised, this.hitDiameter});
   final bool raised;
+  final double? hitDiameter;
+
+  @override
+  bool hitTest(Offset position) {
+    final d = hitDiameter;
+    if (d == null) return false;
+    // The parent Transform has already inverted the camera projection.
+    // Metal catches a tap, the clear hub and exposed lyrics still pass it on.
+    final radius = (position - Offset(d / 2, d / 2)).distance;
+    return radius <= d / 2 && radius >= d * DiscPlane._hubRadius;
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final center = size.center(Offset.zero);
@@ -537,10 +613,12 @@ class DiscScrollMotion extends ValueNotifier<bool> {
   DiscScrollMotion() : super(false);
 
   final strength = ValueNotifier<double>(0);
-  final _clock = Stopwatch()..start();
+  final _inputClock = Stopwatch()..start();
   Timer? _idle;
   int? _lastTime;
   double _distance = 0, _interval = 0;
+  double _velocity = 0;
+  double get velocity => _velocity;
 
   void input(double delta, Duration? timestamp) {
     if (delta == 0) {
@@ -548,33 +626,39 @@ class DiscScrollMotion extends ValueNotifier<bool> {
       return;
     }
     final now = timestamp == null || timestamp == Duration.zero
-        ? _clock.elapsedMicroseconds
+        ? _inputClock.elapsedMicroseconds
         : timestamp.inMicroseconds;
     final dt = now - (_lastTime ?? now);
-    final first = _lastTime == null || dt < 0 || dt > 70000;
+    final first =
+        _lastTime == null || dt < 0 || dt > 70000 || delta * velocity < 0;
     _lastTime = now;
     // Weight distance and time equally. Closely spaced events (even several
     // with one timestamp) accumulate instead of competing for a frame.
-    final weight = first ? 0.0 : math.exp(-dt / 16000);
-    _distance = _distance * weight + delta.abs();
+    final weight = first ? 0.0 : math.exp(-dt / 22000);
+    _distance = _distance * weight + delta;
     _interval = _interval * weight + (first ? 16000 : dt);
+    _velocity = _distance * 1000000 / math.max(8000, _interval);
     // A single ordinary detent has no measured speed yet. A large first
     // jump can already cross the selected centre and needs an instant trail.
     if (first && !value && delta.abs() < .55) return;
-    final speed = _distance * 1000000 / math.max(8000, _interval);
+    final speed = velocity.abs();
     if (speed < (value ? 9 : 16)) {
-      if (value) stop();
+      if (value) {
+        _idle?.cancel();
+        value = false;
+      }
       return;
     }
     strength.value = (1 - math.exp(-(speed - 9) / 44)).clamp(0.0, 1.0);
     value = true;
     _idle?.cancel();
-    _idle = Timer(const Duration(milliseconds: 40), stop);
+    _idle = Timer(const Duration(milliseconds: 55), stop);
   }
 
   void stop() {
     _idle?.cancel();
     _lastTime = null;
+    _velocity = 0;
     value = false;
   }
 
@@ -586,8 +670,176 @@ class DiscScrollMotion extends ValueNotifier<bool> {
   }
 }
 
+/// One cursor for the playlist and both queue presentations. Actions and the
+/// ruler follow [position] directly. Only text and artwork may skip records.
+class DiscCatalogMotion extends DiscScrollMotion {
+  DiscCatalogMotion(this.position, this._last)
+    : selection = ValueNotifier(position.value.round()),
+      artwork = ValueNotifier(position.value.round()) {
+    position.addListener(_sample);
+    addListener(_syncSelection);
+  }
+
+  final AnimationController position;
+  final ValueGetter<int> _last;
+  final ValueNotifier<int> selection, artwork;
+  final _clock = Stopwatch()..start();
+  int _lastLabel = 0, _lastCrossing = 0;
+  late int _previous = selection.value;
+  int? _landing;
+  double _peak = 0;
+  int? _candidate;
+  bool _anticipated = false;
+  Timer? _preview;
+  int _previewDue = 0;
+  bool rapid = false;
+  int get index => position.value.round().clamp(0, _last());
+  bool get coasting => _landing != null;
+
+  void _syncSelection() {
+    if (!value) {
+      selection.value = index;
+      _peak = 0;
+      _anticipated = false;
+      _candidate = null;
+    }
+  }
+
+  @override
+  void input(double delta, Duration? timestamp) {
+    if (delta * velocity < 0) {
+      _peak = 0;
+      _candidate = null;
+      _anticipated = false;
+    }
+    super.input(delta, timestamp);
+    if (value) _peak = math.max(_peak, velocity.abs());
+  }
+
+  void scrub(double next, {required bool reduced}) {
+    _landing = null;
+    final at = next.clamp(0.0, _last().toDouble());
+    if (!reduced) input(at - position.value, null);
+    position.value = at;
+  }
+
+  void _showArtwork(int target) {
+    _preview?.cancel();
+    _preview = null;
+    artwork.value = target.clamp(0, _last());
+  }
+
+  void _previewIfQuiet() {
+    final remaining = _previewDue - _clock.elapsedMicroseconds;
+    if (remaining > 0) {
+      _preview = Timer(Duration(microseconds: remaining), _previewIfQuiet);
+    } else {
+      _showArtwork(index);
+    }
+  }
+
+  void _sample() {
+    final now = _clock.elapsedMicroseconds;
+    final current = index;
+    final speed = position.isAnimating
+        ? position.velocity.abs()
+        : velocity.abs();
+    final changed = current != _previous;
+    if (changed) {
+      rapid =
+          value ||
+          speed > 8 ||
+          (current - _previous).abs() > 1 ||
+          (_lastCrossing != 0 && now - _lastCrossing < 110000);
+      _previous = current;
+      _lastCrossing = now;
+    }
+    if ((!value && (!position.isAnimating || speed < 16)) ||
+        now - _lastLabel >= 56000) {
+      if (selection.value != current) {
+        selection.value = current;
+        _lastLabel = now;
+      }
+    }
+    // The landing is known during a fling. Start the real cover and tint
+    // together while the last few discs are still under the moving print.
+    final landing = _landing;
+    if (landing != null) {
+      if ((landing - position.value).abs() <= 1.6 || speed < 11) {
+        _showArtwork(landing);
+      }
+      return;
+    }
+    // During native momentum the OS owns the destination. Require two
+    // consecutive samples pointing to the same slot after a clear slowdown.
+    if (value && speed < 19 && speed < _peak * .72 && !_anticipated) {
+      final next = (position.value + velocity * .048).round().clamp(0, _last());
+      if (_candidate == next) {
+        _anticipated = true;
+        _showArtwork(next);
+      }
+      _candidate = next;
+    } else {
+      _candidate = null;
+    }
+    if (!value && (!rapid || speed < 8)) {
+      _showArtwork(current);
+      return;
+    }
+    if ((!changed && !value) || (value && _anticipated)) return;
+    // A wheel stream may stop abruptly or keep delivering native momentum.
+    // Start warming before the blur clears, never once per passing record.
+    _previewDue = now + 28000;
+    _preview ??= Timer(const Duration(milliseconds: 28), _previewIfQuiet);
+  }
+
+  void _beginLanding(int target) {
+    _idle?.cancel();
+    _preview?.cancel();
+    _preview = null;
+    _landing = target;
+    if ((target - position.value).abs() <= 1.6) _showArtwork(target);
+  }
+
+  void _endLanding() {
+    _landing = null;
+    _showArtwork(index);
+    stop();
+  }
+
+  void reset() {
+    _landing = null;
+    stop();
+    _lastLabel = _lastCrossing = 0;
+    rapid = false;
+    _previous = index;
+    selection.value = index;
+    _showArtwork(index);
+  }
+
+  @override
+  void dispose() {
+    _preview?.cancel();
+    position.removeListener(_sample);
+    selection.dispose();
+    artwork.dispose();
+    super.dispose();
+  }
+}
+
+// Evaluate the Hermite segment directly so the camera also gets a smooth
+// velocity when the animation controller samples two very close positions.
+class _DiscLandingCurve extends Curve {
+  const _DiscLandingCurve(this.slope);
+  final double slope;
+
+  @override
+  double transformInternal(double t) =>
+      t * (slope + t * (3 - 2 * slope + t * (slope - 2)));
+}
+
 /// The same finite fan is used in a playlist and the expanded transport.
-/// [position] is measured in tracks so resizing cannot change the selection.
+/// [DiscCatalogMotion.position] is measured in tracks, independent of viewport size.
 class DiscFan extends StatefulWidget {
   // Project the edge through the same camera as the focused record. Only a
   // menu opening or a resize needs this path. Pointer sway remains independent.
@@ -600,7 +852,7 @@ class DiscFan extends StatefulWidget {
         box.size.isEmpty) {
       return null;
     }
-    final camera = _DiscCamera(box.size);
+    final camera = _DiscCamera(box.size, phone: phoneLayout(context));
     final pose = camera.pose(0, 0);
     final transform = box.getTransformTo(null)
       ..multiply(Matrix4.translationValues(pose.center.dx, pose.center.dy, 0))
@@ -620,6 +872,17 @@ class DiscFan extends StatefulWidget {
     return (edge: edge, diameter: camera.diameter);
   }
 
+  // An interactive pull starts before Navigator can take over the pointer.
+  // The preview and the eventual Hero must agree on the same camera bounds.
+  static Rect focusBounds(Size size, {required bool phone}) {
+    final camera = _DiscCamera(size, phone: phone);
+    final pose = camera.pose(0, 0);
+    return Rect.fromCircle(
+      center: pose.center,
+      radius: camera.diameter * pose.zoom / 2,
+    );
+  }
+
   static TickerFuture centerOn(AnimationController position, int index) {
     final distance = (index - position.value).abs();
     return position.animateTo(
@@ -634,36 +897,34 @@ class DiscFan extends StatefulWidget {
   const DiscFan({
     super.key,
     required this.tracks,
-    required this.position,
+    required this.rushing,
     required this.menu,
     required this.onTap,
     required this.onSettle,
     this.onMore,
     this.busy = false,
     this.focusKey,
+    this.focusHeroTag,
     this.departure,
     this.arrival,
     this.extraction,
     this.caseRect,
     this.pendingCount = 0,
-    this.semanticIndex,
-    this.rushing,
     this.surface = discStock,
     this.loading,
   });
   final List<Track> tracks;
   final DiscMenuLayer menu;
-  final AnimationController position;
   final ValueChanged<int> onTap, onSettle;
   final ValueChanged<int>? onMore;
   final bool busy;
   final GlobalKey? focusKey;
+  final String Function(Track)? focusHeroTag;
   final ValueListenable<String?>? departure;
   final Animation<double>? arrival, loading, extraction;
   final Rect? caseRect;
   final int pendingCount;
-  final ValueListenable<int>? semanticIndex;
-  final DiscScrollMotion? rushing;
+  final DiscCatalogMotion rushing;
   final Color surface;
 
   @override
@@ -675,28 +936,83 @@ class _DiscFanState extends State<DiscFan> {
   static const _backLayers = 4;
   static const _rimStep = Offset(.024, -.020);
   Timer? _wheelEnd;
-  double _wheelTarget = 0;
+  int _gesture = 0;
   double? _lastPaintedPosition;
-  _RushPrints? _textures;
+  final _textures = _RushPrints();
+  Timer? _paletteDelay;
+  double _blurAmount = 0;
+  String? _warming;
 
-  _RushPrints _preparePrints() {
+  @override
+  void initState() {
+    super.initState();
+    widget.rushing.artwork.addListener(_warmLanding);
+    _queuePalette();
+  }
+
+  int get _printWidth =>
+      widget.focusKey == null ? DiscFace.gallerySize : DiscFace.rackSize;
+
+  void _warmLanding() {
+    _queuePalette();
+    final motion = widget.rushing;
+    if (_locked ||
+        (!motion.rapid && !motion.value && motion._landing == null)) {
+      return;
+    }
+    final cover = widget.tracks.elementAtOrNull(motion.artwork.value)?.cover;
+    if (cover == null || cover.isEmpty || _warming == cover) return;
+    // Decode just the likely centre using exactly the cache key of _RackDisc.
+    // Tint sampling uses the same cover download with a smaller decode.
+    _warming = cover;
+    unawaited(
+      precacheImage(
+        ResizeImage(coverProvider(cover), width: _printWidth),
+        context,
+        onError: (_, _) {},
+      ).whenComplete(() {
+        if (_warming == cover) _warming = null;
+      }),
+    );
+  }
+
+  // Collect the actual prints after the visible covers arrive. Never
+  // replace a palette in the middle of a gesture or its fading tail.
+  void _queuePalette() {
+    if (!mounted || widget.rushing.value) return;
+    _paletteDelay?.cancel();
+    _paletteDelay = Timer(
+      Duration(milliseconds: _textures.needsNeighbours ? 36 : 155),
+      () {
+        if (mounted &&
+            !_locked &&
+            _last >= 0 &&
+            _blurAmount == 0 &&
+            !widget.rushing.value &&
+            !_dragging &&
+            !_position.isAnimating &&
+            !(_wheelEnd?.isActive ?? false)) {
+          _preparePrints();
+        }
+      },
+    );
+  }
+
+  void _preparePrints() {
     final index = (_lastPaintedPosition ?? _position.value).round().clamp(
       0,
       _last,
     );
-    return _textures ??= _RushPrints(
-      widget.tracks[index].cover,
-      widget.surface,
-    );
+    _textures.prepare(widget.tracks, index, _printWidth, widget.surface);
   }
 
-  bool _dragging = false;
+  bool _dragging = false, _trackpad = false;
   bool get _locked =>
       widget.busy ||
       widget.extraction?.isCompleted == false ||
       widget.arrival?.isCompleted == false;
   double get _flow => _position.isAnimating ? _position.velocity : 0;
-  AnimationController get _position => widget.position;
+  AnimationController get _position => widget.rushing.position;
   int get _last => widget.tracks.length - 1;
 
   void _options(int index) {
@@ -708,6 +1024,15 @@ class _DiscFanState extends State<DiscFan> {
   @override
   void didUpdateWidget(DiscFan oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.rushing != oldWidget.rushing) {
+      oldWidget.rushing.artwork.removeListener(_warmLanding);
+      widget.rushing.artwork.addListener(_warmLanding);
+    }
+    if (oldWidget.tracks != widget.tracks ||
+        oldWidget.busy != widget.busy ||
+        oldWidget.surface != widget.surface) {
+      _queuePalette();
+    }
     if (widget.busy || widget.tracks.length != oldWidget.tracks.length) {
       _wheelEnd?.cancel();
       _dragging = false;
@@ -717,31 +1042,96 @@ class _DiscFanState extends State<DiscFan> {
   @override
   void dispose() {
     _wheelEnd?.cancel();
-    _textures?.dispose();
+    widget.rushing.artwork.removeListener(_warmLanding);
+    _paletteDelay?.cancel();
+    _textures.dispose();
     super.dispose();
+  }
+
+  // Trackpads already supply momentum. Add only the last fraction of a
+  // record to a wheel stream. A released drag owns its whole glide.
+  Future<void> _coast(double speed, {bool wheel = false}) async {
+    final gesture = ++_gesture;
+    final controller = _position;
+    final motion = widget.rushing;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final travel = reduced || speed.abs() < 1.6
+        ? 0.0
+        : wheel
+        ? (speed * .018).clamp(-.36, .36)
+        : speed * (.105 + .055 / (1 + speed.abs() / 28));
+    final glide = phoneLayout(context) && !wheel
+        ? travel.clamp(-4.0, 4.0)
+        : travel;
+    final target = (controller.value + glide).round().clamp(0, _last);
+    final delta = target - controller.value;
+    final distance = delta.abs();
+    if (reduced || distance < .001) {
+      controller.value = target.toDouble();
+      motion._endLanding();
+      widget.onSettle(target);
+      _queuePalette();
+      return;
+    }
+    // A cubic Hermite segment matches release velocity, then reaches the
+    // exact slot at zero speed. Limit the initial tangent to avoid overshoot
+    // at either boundary or when the closest slot lies behind the finger.
+    final incoming = delta * speed > 0 ? speed.abs() : 0.0;
+    final duration = incoming < 1.6
+        ? .125 + .115 * math.sqrt(distance)
+        : (2.5 * distance / incoming).clamp(.085, wheel ? .22 : .46);
+    final slope = (incoming * duration / distance).clamp(0.0, 3.0);
+    motion._beginLanding(target);
+    var previous = controller.value;
+    void sample() {
+      if (!mounted || _gesture != gesture) return;
+      if (controller.value == previous) return;
+      motion.input(controller.value - previous, controller.lastElapsedDuration);
+      previous = controller.value;
+    }
+
+    controller.addListener(sample);
+    try {
+      await controller
+          .animateTo(
+            target.toDouble(),
+            curve: _DiscLandingCurve(slope),
+            duration: Duration(microseconds: (duration * 1000000).round()),
+          )
+          .orCancel;
+      if (mounted && _gesture == gesture && !_locked && !_dragging) {
+        widget.onSettle(target);
+      }
+    } on TickerCanceled {
+      // A new gesture, queue update or navigation owns the coordinate now.
+    } finally {
+      controller.removeListener(sample);
+      if (mounted && _gesture == gesture) {
+        motion._endLanding();
+        _queuePalette();
+      }
+    }
   }
 
   void _turn(double delta, double step, Duration timestamp) {
     if (_locked || _dragging || delta == 0 || _last <= 0) return;
-    if (_wheelEnd?.isActive != true) _wheelTarget = _position.value;
+    ++_gesture;
     _wheelEnd?.cancel();
-    final before = _wheelTarget;
-    _wheelTarget = (before + delta / step).clamp(0.0, _last.toDouble());
+    final before = _position.value;
+    final next = (before + delta / step).clamp(0.0, _last.toDouble());
     final reduce = MediaQuery.disableAnimationsOf(context);
-    if (!reduce) widget.rushing?.input(_wheelTarget - before, timestamp);
-    if (reduce || widget.rushing != null || delta.abs() < step * .24) {
-      // Update in this event. Flutter coalesces paints at vsync, while the
-      // controller retains every detent, including an immediate reversal.
-      _position.value = _wheelTarget;
-    } else {
-      _position.animateTo(
-        _wheelTarget,
-        curve: Curves.easeOutCubic,
-        duration: const Duration(milliseconds: 125),
-      );
-    }
-    _wheelEnd = Timer(const Duration(milliseconds: 110), () {
-      if (mounted && !_locked) widget.onSettle(_wheelTarget.round());
+    final motion = widget.rushing;
+    motion._landing = null;
+    if (!reduce) motion.input(next - before, timestamp);
+    _position.value = next;
+    final velocity = motion.velocity;
+    _wheelEnd = Timer(Duration(milliseconds: motion.value ? 36 : 66), () {
+      if (mounted &&
+          !_locked &&
+          !_position.isAnimating &&
+          _position.value == next) {
+        unawaited(_coast(velocity * .48, wheel: true));
+      }
     });
   }
 
@@ -750,18 +1140,60 @@ class _DiscFanState extends State<DiscFan> {
     builder: (context, box) {
       if (_last < 0 || box.biggest.isEmpty) return const SizedBox.shrink();
       final size = box.biggest;
-      final camera = _DiscCamera(size);
+      final phone = phoneLayout(context);
+      final camera = _DiscCamera(size, phone: phone);
       // During the numeric orbit only the counter moves. This cache lives
       // for a single layout, so a resize or newly loaded track replaces it.
       Widget? stillStack;
       final rimPrints = <Track, DiscFace>{};
       final step = math.max(
         1.0,
-        math.min(size.width / 5.7, camera.diameter * .6),
+        phone
+            ? camera.diameter * .66
+            : math.min(size.width / 5.7, camera.diameter * .6),
       );
       double wheelAxis(Offset delta) =>
           delta.dy.abs() > delta.dx.abs() ? delta.dy : delta.dx;
       double dragAxis(Offset delta) => delta.dx - .31 * delta.dy;
+      void begin(DragStartDetails event) {
+        if (_locked) return;
+        ++_gesture;
+        _wheelEnd?.cancel();
+        widget.rushing._landing = null;
+        widget.rushing.stop();
+        _position.stop();
+        _trackpad = event.kind == PointerDeviceKind.trackpad;
+        _dragging = true;
+      }
+
+      void move(DragUpdateDetails event) {
+        if (!_dragging) return;
+        final delta = dragAxis(event.delta);
+        final next = (_position.value - delta / step).clamp(
+          0.0,
+          _last.toDouble(),
+        );
+        if (!MediaQuery.disableAnimationsOf(context)) {
+          widget.rushing.input(next - _position.value, event.sourceTimeStamp);
+        }
+        _position.value = next;
+      }
+
+      void end(DragEndDetails event) {
+        if (!_dragging) return;
+        _dragging = false;
+        final speed = dragAxis(event.velocity.pixelsPerSecond);
+        unawaited(_coast(-speed / step, wheel: _trackpad));
+      }
+
+      void cancel() {
+        if (_dragging) {
+          widget.rushing.stop();
+          widget.onSettle(_position.value.round().clamp(0, _last));
+        }
+        _dragging = false;
+      }
+
       return Listener(
         onPointerSignal: (event) {
           if (event is PointerScrollEvent && !_locked) {
@@ -776,45 +1208,15 @@ class _DiscFanState extends State<DiscFan> {
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onPanStart: (_) {
-            if (_locked) return;
-            _wheelEnd?.cancel();
-            widget.rushing?.stop();
-            _position.stop();
-            _dragging = true;
-          },
-          onPanUpdate: (event) {
-            if (!_dragging) return;
-            final delta = dragAxis(event.delta);
-            final next = (_position.value - delta / step).clamp(
-              0.0,
-              _last.toDouble(),
-            );
-            if (!MediaQuery.disableAnimationsOf(context)) {
-              widget.rushing?.input(
-                next - _position.value,
-                event.sourceTimeStamp,
-              );
-            }
-            _position.value = next;
-          },
-          onPanEnd: (event) {
-            if (!_dragging) return;
-            _dragging = false;
-            widget.rushing?.stop();
-            final speed = dragAxis(event.velocity.pixelsPerSecond);
-            final travel = MediaQuery.disableAnimationsOf(context)
-                ? 0.0
-                : (speed * .12 / step).clamp(-4.0, 4.0);
-            widget.onSettle((_position.value - travel).round().clamp(0, _last));
-          },
-          onPanCancel: () {
-            if (_dragging) {
-              widget.rushing?.stop();
-              widget.onSettle(_position.value.round().clamp(0, _last));
-            }
-            _dragging = false;
-          },
+          dragStartBehavior: DragStartBehavior.down,
+          onPanStart: phone ? null : begin,
+          onPanUpdate: phone ? null : move,
+          onPanEnd: phone ? null : end,
+          onPanCancel: phone ? null : cancel,
+          onHorizontalDragStart: phone ? begin : null,
+          onHorizontalDragUpdate: phone ? move : null,
+          onHorizontalDragEnd: phone ? end : null,
+          onHorizontalDragCancel: phone ? cancel : null,
           child: ClipRect(
             // The catalogue shares its edges with the window. Its outer
             // discs continue under the glass and title bar just like the
@@ -827,8 +1229,7 @@ class _DiscFanState extends State<DiscFan> {
                 ExcludeSemantics(
                   child: RepaintBoundary(
                     child: ValueListenableBuilder<bool>(
-                      valueListenable:
-                          widget.rushing ?? const AlwaysStoppedAnimation(false),
+                      valueListenable: widget.rushing,
                       child: AnimatedBuilder(
                         animation: Listenable.merge([
                           _position,
@@ -845,59 +1246,64 @@ class _DiscFanState extends State<DiscFan> {
                         },
                       ),
                       builder: (context, rushing, rack) {
-                        if (widget.rushing == null) return rack!;
                         final enabled =
                             !_locked &&
                             !MediaQuery.disableAnimationsOf(context);
-                        // Warm once after the reveal, off the first wheel event.
-                        if (enabled && !rushing && _textures == null) {
-                          WidgetsBinding.instance.addPostFrameCallback((_) {
-                            if (mounted && !_locked && _last >= 0) {
-                              _preparePrints();
-                            }
-                          });
-                        }
-                        Widget? streaks;
-                        if (enabled && rushing) {
-                          final textures = _preparePrints();
-                          // The next clear frame is the destination, not a
-                          // giant step from the start of the gesture.
-                          _lastPaintedPosition = null;
-                          streaks = SizedBox.expand(
-                            child: _DiscRush(
-                              position: _position,
-                              strength: widget.rushing!.strength,
-                              camera: camera,
-                              last: _last,
-                              textures: textures,
-                              onTap: (index) {
-                                _wheelEnd?.cancel();
-                                widget.onTap(index);
-                              },
-                              onMore: widget.onMore == null ? null : _options,
-                            ),
-                          );
-                        }
-                        // Unmount the expensive rack immediately. On release
-                        // the real discs are interactive under the fading blur.
-                        return Stack(
-                          fit: StackFit.expand,
-                          clipBehavior: Clip.none,
-                          children: [
-                            if (streaks == null) rack!,
-                            if (enabled)
-                              IgnorePointer(
-                                key: const ValueKey('rush'),
-                                ignoring: !rushing,
-                                child: AnimatedSwitcher(
-                                  duration: Duration.zero,
-                                  reverseDuration: const Duration(
-                                    milliseconds: 32,
+                        final fast = enabled && rushing;
+                        if (fast && _textures.isEmpty) _preparePrints();
+                        // Crossfade the two renderers on the very same planes.
+                        // Keep the expensive rack unmounted during a long fling.
+                        return TweenAnimationBuilder<double>(
+                          tween: Tween(begin: 0, end: fast ? 1 : 0),
+                          duration: !enabled
+                              ? Duration.zero
+                              : Duration(milliseconds: fast ? 64 : 122),
+                          curve: Curves.easeInOut,
+                          child: rack,
+                          onEnd: () {
+                            if (!fast) _queuePalette();
+                          },
+                          builder: (_, amount, clear) {
+                            _blurAmount = amount;
+                            if (amount == 1) _lastPaintedPosition = null;
+                            return Stack(
+                              fit: StackFit.expand,
+                              clipBehavior: Clip.none,
+                              children: [
+                                if (amount < 1)
+                                  IgnorePointer(
+                                    ignoring: amount >= .5,
+                                    child: Opacity(
+                                      opacity: ((1 - amount) * 1.65).clamp(
+                                        0.0,
+                                        1.0,
+                                      ),
+                                      child: clear!,
+                                    ),
                                   ),
-                                  child: streaks,
-                                ),
-                              ),
-                          ],
+                                if (amount > 0)
+                                  IgnorePointer(
+                                    key: const ValueKey('rush'),
+                                    ignoring: amount < .5,
+                                    child: _DiscRush(
+                                      position: _position,
+                                      strength: widget.rushing.strength,
+                                      amount: amount,
+                                      camera: camera,
+                                      tracks: widget.tracks,
+                                      textures: _textures,
+                                      onTap: (index) {
+                                        _wheelEnd?.cancel();
+                                        widget.onTap(index);
+                                      },
+                                      onMore: widget.onMore == null
+                                          ? null
+                                          : _options,
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
                         );
                       },
                     ),
@@ -917,16 +1323,13 @@ class _DiscFanState extends State<DiscFan> {
                     ),
                   ),
                 if (!_locked)
-                  if (widget.semanticIndex case final index?)
-                    ValueListenableBuilder<int>(
-                      valueListenable: index,
-                      builder: (_, focus, _) => Stack(
-                        fit: StackFit.expand,
-                        children: _accessibleDiscs(camera, focus).toList(),
-                      ),
-                    )
-                  else
-                    ..._accessibleDiscs(camera, _position.value.round()),
+                  ValueListenableBuilder<int>(
+                    valueListenable: widget.rushing.selection,
+                    builder: (_, focus, _) => Stack(
+                      fit: StackFit.expand,
+                      children: _accessibleDiscs(camera, focus).toList(),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -981,7 +1384,9 @@ class _DiscFanState extends State<DiscFan> {
     _lastPaintedPosition = position;
     final arrive = widget.arrival?.value ?? 1;
     final extraction = widget.extraction?.value ?? 1;
-    final returning = widget.extraction?.status == AnimationStatus.reverse;
+    final returning =
+        widget.extraction?.status == AnimationStatus.reverse ||
+        (camera.phone && extraction < 1 && arrive > 0);
     // The numeric orbit owns the first part of the timeline. Nothing in
     // the stack fans out until the final number has left the screen.
     final spread =
@@ -1012,16 +1417,15 @@ class _DiscFanState extends State<DiscFan> {
         _position.isAnimating ||
         _dragging ||
         (_wheelEnd?.isActive ?? false);
-    final bounds = widget.focusKey != null
+    final bounds = widget.focusKey != null || camera.phone
         ? Offset.zero & size
         : -const Offset(desktopRailWidth, desktopTitleInset) &
               MediaQuery.sizeOf(context);
     final flow = _flow;
     final rapid =
         !stacked &&
-        widget.focusKey == null &&
-        inMotion &&
-        (travel > .16 || flow.abs() > 10);
+        (widget.rushing.value ||
+            (inMotion && (travel > .16 || flow.abs() > 10)));
     // A bounded arc prevents the far side of the ring from wrapping back
     // into view, and keeps the decoded set independent of playlist length.
     final start = math.max(0, focus - 5);
@@ -1078,7 +1482,9 @@ class _DiscFanState extends State<DiscFan> {
             center += (stackCenter - hub) * (1 - peel);
             scale *= stackSize / diameter;
           }
-          center += _rimStep * (stackSize * spacing * (.35 + .65 * slide));
+          center +=
+              (camera.phone ? const Offset(.046, -.042) : _rimStep) *
+              (stackSize * spacing * (.35 + .65 * slide));
           z = camera.pose(settled.toDouble(), 0).z - .001 * depth;
         }
       } else if (stacked) {
@@ -1123,7 +1529,9 @@ class _DiscFanState extends State<DiscFan> {
               track: track,
               active: active,
               queue: widget.focusKey != null,
+              heroTag: active ? widget.focusHeroTag?.call(track) : null,
               rapid: rapid,
+              onReady: _queuePalette,
               onActivate: () {
                 _wheelEnd?.cancel();
                 widget.onTap(i);
@@ -1182,8 +1590,24 @@ class _DiscFanState extends State<DiscFan> {
 // A rush borrows colour from a resident print only. Never start a request
 // (even for a local file) or wait for a pending decode to finish.
 class _ResidentPrint extends ResizeImage {
-  _ResidentPrint(String cover)
-    : super(coverProvider(cover), width: DiscFace.gallerySize);
+  const _ResidentPrint(
+    super.imageProvider, {
+    required super.width,
+    super.height,
+  });
+
+  static ImageInfo? nearby(String cover, int width) {
+    final provider = coverProvider(cover);
+    // The player, dock and smaller queue can already have the same artwork
+    // at different resolutions. Reuse it without allocating a new decode.
+    final other = width == DiscFace.gallerySize
+        ? DiscFace.rackSize
+        : DiscFace.gallerySize;
+    return _ResidentPrint(provider, width: width).current() ??
+        _ResidentPrint(provider, width: other).current() ??
+        _ResidentPrint(provider, width: 128).current() ??
+        _ResidentPrint(provider, width: 32, height: 32).current();
+  }
 
   @override
   void resolveStreamForKey(
@@ -1211,101 +1635,182 @@ class _ResidentPrint extends ResizeImage {
 }
 
 class _RushPrints {
-  // Blur once on a tiny transparent surface. Camera projection maps the
-  // local horizontal streak onto the diagonal path of the rack.
+  // One strip per blur level, one row per distinct cover. The painter still
+  // needs at most two draws per CD, independent of the number of colours.
   static const _diameter = 96.0;
   static const _width = 192, _height = 120;
-  final Color surface;
-  late final List<ui.Image> images;
+  static const _stride = _height + 12;
+  static const _limit = 5;
+  final _rows = <String, int>{};
+  final images = <ui.Image>[];
+  Color? _surface;
+  int _first = 0;
+  bool get isEmpty => images.isEmpty;
+  bool get needsNeighbours => _rows.length < 2;
 
-  _RushPrints(String cover, this.surface) {
-    final sample = _ResidentPrint(cover).current();
+  void prepare(List<Track> tracks, int focus, int width, Color surface) {
+    final samples = <int, ImageInfo>{};
+    final seen = <String>{};
     try {
-      images = List.generate(3, (i) => _bake(sample?.image, i));
+      // Only probe the same bounded arc as the normal rack. The small
+      // thumbnail used for tint is useful when the full face isn't ready.
+      for (final offset in const [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5]) {
+        final i = focus + offset;
+        if (i < 0 || i >= tracks.length) continue;
+        final cover = tracks[i].cover;
+        if (cover.isEmpty || !seen.add(cover)) continue;
+        final info = _ResidentPrint.nearby(cover, width);
+        if (info != null) samples[i] = info;
+        if (samples.length == _limit) break;
+      }
+      final indices = samples.keys.toList()..sort();
+      final rows = <String, int>{
+        for (final (row, i) in indices.indexed) tracks[i].cover: row,
+      };
+      _first = indices.firstOrNull ?? focus;
+      if (_surface == surface &&
+          rows.length == _rows.length &&
+          rows.entries.every((e) => _rows[e.key] == e.value)) {
+        return;
+      }
+      final prints = [for (final i in indices) samples[i]!.image];
+      final next = <ui.Image>[];
+      try {
+        for (var level = 0; level < 3; level++) {
+          next.add(_bake(prints, surface, level));
+        }
+      } catch (_) {
+        for (final image in next) {
+          image.dispose();
+        }
+        rethrow;
+      }
+      _clear();
+      _surface = surface;
+      _rows.addAll(rows);
+      images.addAll(next);
     } finally {
-      sample?.dispose();
+      for (final info in samples.values) {
+        info.dispose();
+      }
     }
   }
 
-  ui.Image _bake(ui.Image? sample, int variant) {
+  Rect source(int index, String cover) {
+    // Uncached records borrow nearby colours in list order. Keep the choice
+    // tied to the track, so reversing direction never recolours a visible CD.
+    final row = _rows[cover] ?? (index - _first) % math.max(1, _rows.length);
+    return Rect.fromLTWH(
+      0,
+      row * _stride.toDouble(),
+      _width.toDouble(),
+      _height.toDouble(),
+    );
+  }
+
+  ui.Image _bake(List<ui.Image> prints, Color surface, int variant) {
     const size = Size.square(_diameter);
     final rect = Offset.zero & size;
+    final height = math.max(1, prints.length) * _stride;
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     const pad = (_width - _diameter) / 2;
-    canvas.translate(pad, (_height - _diameter) / 2);
     canvas.saveLayer(
-      rect.inflate(pad),
+      Rect.fromLTWH(0, 0, _width.toDouble(), height.toDouble()),
       Paint()
         ..imageFilter = ui.ImageFilter.blur(
-          sigmaX: 4 + 6.0 * variant,
-          sigmaY: 1.6 + .8 * variant,
+          sigmaX: 2.6 + 6.7 * variant,
+          sigmaY: 1.1 + 1.05 * variant,
           tileMode: TileMode.decal,
         ),
     );
-    const _DiscShadow().paint(canvas, size);
-    canvas.save();
-    canvas.clipPath(const _DiscPrint().getClip(size));
-    canvas.drawRect(
-      rect.inflate(24),
-      Paint()
-        ..shader = ui.Gradient.linear(
-          Offset.zero,
-          rect.bottomRight,
-          [discStock, surface, discInk, surface, discStock],
-          const [0, .32, .49, .58, 1],
-        ),
-    );
-    if (sample != null) {
-      // Only broad bands of the print survive, never a legible wrong title.
-      paintImage(
-        canvas: canvas,
-        rect: rect,
-        image: sample,
-        fit: BoxFit.cover,
-        opacity: .78,
-        filterQuality: FilterQuality.low,
+    for (var i = 0; i < math.max(1, prints.length); i++) {
+      canvas.save();
+      canvas.translate(pad, (_height - _diameter) / 2 + i * _stride);
+      const _DiscShadow().paint(canvas, size);
+      canvas.save();
+      canvas.clipPath(const _DiscPrint().getClip(size));
+      canvas.drawRect(
+        rect.inflate(24),
+        Paint()
+          ..shader = ui.Gradient.linear(
+            Offset.zero,
+            rect.bottomRight,
+            [discStock, surface, discInk, surface, discStock],
+            const [0, .32, .49, .58, 1],
+          ),
       );
+      if (prints.isNotEmpty) {
+        // Keep the centre dominated by its own artwork. At higher speeds
+        // adjacent colours bleed in from opposite edges, not a flat average.
+        void layer(int row, double shift, double opacity) {
+          paintImage(
+            canvas: canvas,
+            rect: rect.shift(Offset(shift, 0)),
+            image: prints[row],
+            fit: BoxFit.cover,
+            opacity: opacity,
+            filterQuality: FilterQuality.low,
+          );
+        }
+
+        layer(i, 0, .92);
+        if (prints.length > 1 && variant > 0) {
+          final offset = _diameter * (.53 - variant * .085);
+          final bleed = .12 * variant;
+          layer((i - 1) % prints.length, -offset, bleed);
+          layer((i + 1) % prints.length, offset, bleed);
+        }
+      }
+      canvas.restore();
+      const _DiscFinish(raised: false).paint(canvas, size);
+      canvas.restore();
     }
-    canvas.restore();
-    const _DiscFinish(raised: false).paint(canvas, size);
     canvas.restore();
     final picture = recorder.endRecording();
     try {
-      return picture.toImageSync(_width, _height);
+      return picture.toImageSync(_width, height);
     } finally {
       picture.dispose();
     }
   }
 
-  void dispose() {
+  void _clear() {
     for (final image in images) {
       image.dispose();
     }
+    images.clear();
+    _rows.clear();
+    _surface = null;
   }
+
+  void dispose() => _clear();
 }
 
 class _DiscRush extends StatelessWidget {
   const _DiscRush({
     required this.position,
     required this.strength,
+    required this.amount,
     required this.camera,
-    required this.last,
+    required this.tracks,
     required this.textures,
     required this.onTap,
     required this.onMore,
   });
   final AnimationController position;
   final ValueListenable<double> strength;
+  final double amount;
   final _DiscCamera camera;
-  final int last;
+  final List<Track> tracks;
+  int get last => tracks.length - 1;
   final _RushPrints textures;
   final ValueChanged<int> onTap;
   final ValueChanged<int>? onMore;
 
   @override
   Widget build(BuildContext context) {
-    final painter = _RushPainter(this, textures.images);
+    final painter = _RushPainter(this);
     void select(Offset point, ValueChanged<int>? action) {
       final index = painter.pick(point);
       if (index != null) action?.call(index);
@@ -1322,10 +1827,9 @@ class _DiscRush extends StatelessWidget {
 }
 
 class _RushPainter extends CustomPainter {
-  _RushPainter(this.rack, this.prints)
+  _RushPainter(this.rack)
     : super(repaint: Listenable.merge([rack.position, rack.strength]));
   final _DiscRush rack;
-  final List<ui.Image> prints;
   final _frames = <({int index, _DiscPose pose})>[];
 
   @override
@@ -1348,17 +1852,27 @@ class _RushPainter extends CustomPainter {
     final d = camera.diameter;
     // Interpolate prefiltered prints, without a full-size blur pass per
     // event. Only this painter observes the continuously changing strength.
-    final level = rack.strength.value * (prints.length - 1);
+    final prints = rack.textures.images;
+    final opacity = (rack.amount * 1.4).clamp(0.0, 1.0);
+    final level = rack.strength.value * rack.amount * (prints.length - 1);
     final lower = level.floor();
     final mix = level - lower;
     // Taper the underlying pass near the next level so translucent rims
     // are continuous as the two prefiltered images exchange roles.
     final brush = Paint()
       ..filterQuality = FilterQuality.low
-      ..color = Colors.white.withValues(alpha: 1 - mix * mix * mix * mix);
+      ..color = Colors.white.withValues(
+        alpha: opacity * (1 - mix * mix * mix * mix),
+      );
     final blend = Paint()
       ..filterQuality = FilterQuality.low
-      ..color = Colors.white.withValues(alpha: mix);
+      ..color = Colors.white.withValues(alpha: opacity * mix);
+    const dest = Rect.fromLTWH(
+      -_RushPrints._width / 2,
+      -_RushPrints._height / 2,
+      _RushPrints._width * 1.0,
+      _RushPrints._height * 1.0,
+    );
     for (final frame in _frames) {
       final pose = frame.pose;
       canvas.save();
@@ -1366,10 +1880,13 @@ class _RushPainter extends CustomPainter {
       canvas.scale(pose.zoom);
       canvas.transform(pose.view.project(d).storage);
       canvas.scale(d / _RushPrints._diameter);
-      const origin = Offset(-_RushPrints._width / 2, -_RushPrints._height / 2);
-      canvas.drawImage(prints[lower], origin, brush);
+      final src = rack.textures.source(
+        frame.index,
+        rack.tracks[frame.index].cover,
+      );
+      canvas.drawImageRect(prints[lower], src, dest, brush);
       if (mix > 0) {
-        canvas.drawImage(prints[lower + 1], origin, blend);
+        canvas.drawImageRect(prints[lower + 1], src, dest, blend);
       }
       canvas.restore();
     }
@@ -1418,7 +1935,9 @@ class _PassingCover extends ResizeImage {
       super.resolveStreamForKey(configuration, stream, key, handleError);
       return;
     }
-    Timer(const Duration(milliseconds: 50), () {
+    // Let the short entry blend finish before an uncached passing face
+    // can start a request. The predicted landing is warmed independently.
+    Timer(const Duration(milliseconds: 82), () {
       if (!visible()) return;
       try {
         super.resolveStreamForKey(configuration, stream, key, handleError);
@@ -1437,17 +1956,20 @@ class _RackDisc extends StatefulWidget {
     required this.track,
     required this.active,
     required this.queue,
+    required this.heroTag,
     required this.rapid,
+    required this.onReady,
     required this.busy,
     required this.onActivate,
     required this.onMore,
   });
   final Track track;
   final DiscMenuLayer? menu;
+  final String? heroTag;
   final bool active, queue, busy, rapid;
   final double diameter;
   final _View view;
-  final VoidCallback onActivate;
+  final VoidCallback onActivate, onReady;
   final VoidCallback? onMore;
 
   @override
@@ -1465,16 +1987,17 @@ class _RackDiscState extends State<_RackDisc>
     return DiscFace(
       track,
       resolution: size,
-      artwork: widget.rapid && remote
-          ? DiscFace._art(
-              _PassingCover(
+      artwork: DiscFace._art(
+        widget.rapid && remote
+            ? _PassingCover(
                 coverProvider(url),
                 () => mounted && widget.track.cover == url,
                 width: size,
-              ),
-              size,
-            )
-          : null,
+              )
+            : ResizeImage(coverProvider(url), width: size),
+        size,
+        onReady: widget.onReady,
+      ),
     );
   }
 
@@ -1606,7 +2129,8 @@ class _RackDiscState extends State<_RackDisc>
     return HeroMode(
       enabled: widget.active,
       child: Hero(
-        tag: 'cover:${track.key}',
+        tag: widget.heroTag ?? 'cover:${track.key}',
+        transitionOnUserGestures: phoneLayout(context),
         createRectTween: (a, b) => RectTween(begin: a, end: b),
         child: face,
       ),

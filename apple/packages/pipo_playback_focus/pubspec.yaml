@@ -1,0 +1,15 @@
+name: pipo_playback_focus
+description: Playback focus shared by the Android UI and background media engine.
+publish_to: none
+version: 0.1.0
+environment:
+  sdk: ^3.11.0
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: app.pipo.flutter.focus
+        pluginClass: PlaybackFocusPlugin

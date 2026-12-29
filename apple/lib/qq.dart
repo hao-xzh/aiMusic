@@ -9,12 +9,17 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'core.dart';
+import 'entry/qr_panel.dart';
+
+part 'qq_scan.dart';
 
 /// Artist, playlist and audio requests use the same typed IDs as QqMusicProvider.
-/// Only the provider's authorization page handles sign-in.
+/// The provider handles user approval. Both entry points share the same account exchange.
 abstract final class Qq {
   // Keep pagination separate from authorization, playback and lyric requests.
   static final _catalogClient = IOClient(
@@ -26,7 +31,10 @@ abstract final class Qq {
   static (int, Json?)? _directoryOwner;
 
   static const _store = FlutterSecureStorage();
-  static const _key = 'pipo.qq.account';
+  // Existing Windows installations used the desktop project's storage key.
+  static String get _key => defaultTargetPlatform == TargetPlatform.windows
+      ? 'pipo.mac.qq.account'
+      : 'pipo.qq.account';
   static const _debugStorage = MethodChannel('app.pipo.flutter/qq.debug');
   static bool get _localMac =>
       defaultTargetPlatform == TargetPlatform.macOS &&
@@ -39,6 +47,8 @@ abstract final class Qq {
   static Json? _verifiedProfile;
   static final _dirs = <String, int>{'0': 201};
   static String get _id => _session?['id'] ?? '';
+  static bool matchesAccount(Object? id) =>
+      _id.isNotEmpty && _id == id?.toString();
   static String get _encrypted => _session?['encryptUin'] ?? '';
   static bool get loginConfigured =>
       _AuthorizeState._hasQq || _AuthorizeState._hasWechat;
@@ -97,7 +107,10 @@ abstract final class Qq {
     final verified = _verifiedProfile;
     _verifiedProfile = null;
     if (verified != null) return verified;
-    return _profile(session);
+    final owner = _owner;
+    final profile = await _profile(session);
+    _checkOwner(owner);
+    return profile;
   }
 
   static Future<Json> _profile(Json auth) async {
@@ -164,7 +177,7 @@ abstract final class Qq {
   }) async {
     final account = type == null ? (auth ?? _session) : null;
     final catalog =
-        defaultTargetPlatform == TargetPlatform.macOS &&
+        isDesktop &&
         const {
           'GetPlaylistByUin',
           'CgiGetPlaylistFavInfo',
@@ -208,8 +221,7 @@ abstract final class Qq {
     }
     if (response.statusCode != 200) throw StateError('暂时无法连接 QQ 音乐');
     final bytes = response.bodyBytes;
-    if (defaultTargetPlatform == TargetPlatform.macOS &&
-        bytes.length >= 32768) {
+    if (isDesktop && bytes.length >= 32768) {
       return compute(_decodeResponse, bytes);
     }
     return _decodeResponse(bytes);
@@ -404,8 +416,10 @@ abstract final class Qq {
         );
         _checkOwner(owner);
         final rows = r['v_list'] as List;
+        final more = {1, true}.contains(r['hasmore']);
+        if (rows.isEmpty && more) throw StateError('QQ 收藏歌单未完整加载');
         add(rows, false);
-        if (rows.isEmpty || !{1, true}.contains(r['hasmore'])) break;
+        if (!more) break;
         offset += rows.length;
       }
     }
@@ -417,7 +431,7 @@ abstract final class Qq {
     if (!_dirs.containsKey(list.id)) await playlists();
     _checkOwner(owner);
     final songs = <Track>[];
-    var offset = 0;
+    var expected = 0, offset = 0;
     while (true) {
       final response = await _call('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
         'disstid': int.parse(list.id),
@@ -434,12 +448,16 @@ abstract final class Qq {
       final rows = response['songlist'] as List;
       songs.addAll(_tracks(rows));
       offset += rows.length;
-      if (rows.isEmpty ||
-          (!{true, 1}.contains(response['hasmore']) &&
-              offset >= (response['total_song_num'] ?? 0))) {
+      final total = int.tryParse("${response['total_song_num']}");
+      if (total != null) expected = max(expected, total);
+      final more = {true, 1}.contains(response['hasmore']);
+      if (rows.isEmpty) {
+        if (more || offset < expected) throw IncompletePlaylist(songs);
         break;
       }
+      if (!more && offset >= expected) break;
     }
+    if (songs.length < offset) throw IncompletePlaylist(songs);
     return songs;
   }
 
@@ -457,14 +475,21 @@ abstract final class Qq {
   static Future<void> modify(
     Playlist list,
     List<Track> tracks,
-    bool remove,
-  ) async {
+    bool remove, {
+    bool Function()? canWrite,
+  }) async {
     if (!list.owned || tracks.any((t) => t.extra['numericId'] == null)) {
       throw StateError('无法编辑歌单');
     }
     final owner = _owner;
-    if (!_dirs.containsKey(list.id)) await playlists();
+    if (!_dirs.containsKey(list.id)) {
+      final directory = await playlists();
+      if (!directory.any((p) => p.key == list.key && p.owned)) {
+        throw StateError('无法编辑歌单');
+      }
+    }
     _checkOwner(owner);
+    if (canWrite?.call() == false) throw StateError('无法编辑歌单');
     final result = await _call(
       'music.musicasset.PlaylistDetailWrite',
       remove ? 'DelSonglist' : 'AddSonglist',
@@ -481,10 +506,19 @@ abstract final class Qq {
         ],
       },
     );
+    _checkOwner(owner);
     if ((result['retcode'] ?? result['code'] ?? 0) != 0) {
       throw StateError('QQ 歌单写入失败');
     }
   }
+}
+
+enum _LoginMethod {
+  scan('QQ 扫码'),
+  wechat('微信扫码');
+
+  const _LoginMethod(this.label);
+  final String label;
 }
 
 class _Authorize extends StatefulWidget {
@@ -493,14 +527,26 @@ class _Authorize extends StatefulWidget {
   State<_Authorize> createState() => _AuthorizeState();
 }
 
-class _AuthorizeState extends State<_Authorize> {
+class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
   static const qqClientId = String.fromEnvironment('PIPO_QQ_CLIENT_ID');
   static const wechatId = String.fromEnvironment('PIPO_WECHAT_APP_ID');
   static final _hasQq = RegExp(r'^[0-9]+$').hasMatch(qqClientId);
   static final _hasWechat = RegExp(r'^wx[0-9a-fA-F]{16}$').hasMatch(wechatId);
   static final _redirect = Uri.https('y.qq.com', '/portal/wx_redirect.html');
-  late WebViewController controller;
-  bool wechat = false, busy = false;
+  static const _desktopAgent =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+      'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+  late final _phone = sharedDesktopStyle && !isDesktop;
+  late final _nativeScan =
+      _hasQq && _phone && defaultTargetPlatform == TargetPlatform.android;
+  late final _methods = [
+    if (_hasQq) _LoginMethod.scan,
+    if (_hasWechat) _LoginMethod.wechat,
+  ];
+  Widget? _webView;
+  _QqScan? _scan;
+  late _LoginMethod _method;
+  bool busy = false;
   bool _saving = false, _closed = false;
   String? error;
   int generation = 0;
@@ -509,7 +555,14 @@ class _AuthorizeState extends State<_Authorize> {
   @override
   void initState() {
     super.initState();
-    _open(!_hasQq && _hasWechat);
+    if (_nativeScan) WidgetsBinding.instance.addObserver(this);
+    _open(_methods.first);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Resume the existing scan. Foregrounding alone never authorizes a login.
+    _scan?.setForeground(state == AppLifecycleState.resumed);
   }
 
   bool _isActive(int id) => mounted && !_closed && generation == id;
@@ -519,9 +572,13 @@ class _AuthorizeState extends State<_Authorize> {
       url.authority == _redirect.authority &&
       url.path == _redirect.path;
 
-  void _open(bool wx) {
+  void _open(_LoginMethod method) {
     _expiry?.cancel();
-    wechat = wx;
+    _scan?.close();
+    _scan = null;
+    _webView = null;
+    _method = method;
+    final wx = method == _LoginMethod.wechat;
     error = null;
     final id = ++generation;
     final loginType = wx ? '2' : '1';
@@ -529,6 +586,21 @@ class _AuthorizeState extends State<_Authorize> {
     final state = base64Url.encode(
       List.generate(24, (_) => random.nextInt(256)),
     );
+    if (method == _LoginMethod.scan && _nativeScan) {
+      final scan = _scan = _QqScan(
+        state,
+        onChanged: () {
+          if (_isActive(id)) setState(() {});
+        },
+        onAuthorized: (code) {
+          if (!_isActive(id) || busy) return;
+          setState(() => busy = true);
+          unawaited(_finish(code, false, id));
+        },
+      );
+      unawaited(scan.start());
+      return;
+    }
     final uri = Uri.https(
       wx ? 'open.weixin.qq.com' : 'graph.qq.com',
       wx ? '/connect/qrconnect' : '/oauth2.0/authorize',
@@ -543,16 +615,18 @@ class _AuthorizeState extends State<_Authorize> {
       },
     );
     var awaitingCallback = true;
+    bool active() => _isActive(id) && awaitingCallback;
+    const loadError = '二维码加载失败，请检查网络后刷新';
 
     void fail(String message) {
-      if (!_isActive(id) || !awaitingCallback) return;
+      if (!active()) return;
       awaitingCallback = false;
       _expiry?.cancel();
       setState(() => error = message);
     }
 
     NavigationDecision receiveCallback(Uri url, {required bool topLevel}) {
-      if (!_isActive(id) || !awaitingCallback) {
+      if (!active()) {
         return NavigationDecision.prevent;
       }
       Map<String, List<String>> parameters;
@@ -577,7 +651,9 @@ class _AuthorizeState extends State<_Authorize> {
               (code == null ||
                   code.isEmpty ||
                   parameters.containsKey('error')))) {
-        if (topLevel) fail('授权已失效，请刷新二维码后重试');
+        if (topLevel) {
+          fail('授权已失效，请刷新二维码后重试');
+        }
         return NavigationDecision.prevent;
       }
       // WebKit forwards popup requests to the main WebView. An iframe itself
@@ -597,11 +673,33 @@ class _AuthorizeState extends State<_Authorize> {
       return NavigationDecision.prevent;
     }
 
-    controller = WebViewController();
+    _expiry = Timer(const Duration(minutes: 3), () {
+      fail('扫码已超时，请刷新二维码后重试');
+    });
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      _webView = _WindowsAuthorization(
+        key: ValueKey(id),
+        uri: uri,
+        redirect: _redirect,
+        onCallback: (url) {
+          if (!active()) return;
+          if (url == null || !_isCallback(url)) {
+            fail(loadError);
+            return;
+          }
+          receiveCallback(url, topLevel: true);
+          if (active()) fail(loadError);
+        },
+      );
+      return;
+    }
+
+    final view = WebViewController();
+    _webView = WebViewWidget(key: ValueKey(id), controller: view);
     final delegate = NavigationDelegate(
       onNavigationRequest: (nav) {
         final url = Uri.tryParse(nav.url);
-        if (!_isActive(id) || url == null || url.scheme != 'https') {
+        if (!active() || url == null || url.scheme != 'https') {
           return NavigationDecision.prevent;
         }
         if (!_isCallback(url)) return NavigationDecision.navigate;
@@ -620,20 +718,11 @@ class _AuthorizeState extends State<_Authorize> {
             e.errorCode == 102) {
           return;
         }
-        fail('二维码加载失败，请检查网络后刷新');
+        fail(loadError);
       },
     );
-    _expiry = Timer(const Duration(minutes: 3), () {
-      fail('扫码已超时，请刷新二维码后重试');
-    });
     unawaited(
-      _load(
-        controller,
-        delegate,
-        uri,
-        () => _isActive(id) && awaitingCallback,
-        fail,
-      ),
+      _load(view, delegate, uri, active, () => fail(loadError), method: method),
     );
   }
 
@@ -642,14 +731,20 @@ class _AuthorizeState extends State<_Authorize> {
     NavigationDelegate delegate,
     Uri uri,
     bool Function() isActive,
-    void Function(String) fail,
-  ) async {
+    VoidCallback fail, {
+    required _LoginMethod method,
+  }) async {
     try {
       await view.setNavigationDelegate(delegate);
       await view.setJavaScriptMode(JavaScriptMode.unrestricted);
+      if (!isActive()) return;
+      if (_phone && method == _LoginMethod.scan) {
+        await view.setUserAgent(_desktopAgent);
+        await view.enableZoom(true);
+      }
       if (isActive()) await view.loadRequest(uri);
     } catch (_) {
-      fail('二维码加载失败，请检查网络后刷新');
+      fail();
     }
   }
 
@@ -665,6 +760,10 @@ class _AuthorizeState extends State<_Authorize> {
       if (!_isActive(id)) return;
       message = Qq._localMac
           ? '无法在这台 Mac 上安全保存登录状态，请重试'
+          : defaultTargetPlatform == TargetPlatform.windows
+          ? '无法保存 QQ 音乐登录状态，请检查 Windows 凭据管理器后重试'
+          : defaultTargetPlatform == TargetPlatform.android
+          ? '无法在此设备保存 QQ 音乐登录状态，请重试'
           : '无法保存 QQ 音乐登录状态，请检查系统钥匙串后重试';
       setState(() => _saving = true);
       await WidgetsBinding.instance.endOfFrame;
@@ -688,8 +787,134 @@ class _AuthorizeState extends State<_Authorize> {
 
   @override
   void dispose() {
+    if (_nativeScan) WidgetsBinding.instance.removeObserver(this);
+    _scan?.close();
     _expiry?.cancel();
     super.dispose();
+  }
+
+  Widget _methodPicker() {
+    if (_methods.length == 1) {
+      return Text(
+        _method.label,
+        style: const TextStyle(
+          color: DesktopPalette.paper,
+          fontWeight: FontWeight.w500,
+        ),
+      );
+    }
+    final buttons = SegmentedButton<_LoginMethod>(
+      showSelectedIcon: !_phone,
+      style: SegmentedButton.styleFrom(
+        padding: _phone ? const EdgeInsets.symmetric(horizontal: 12) : null,
+        foregroundColor: DesktopPalette.paper,
+        backgroundColor: Colors.transparent,
+        selectedForegroundColor: DesktopPalette.rail,
+        selectedBackgroundColor: DesktopPalette.paper,
+        disabledForegroundColor: DesktopPalette.muted,
+        disabledBackgroundColor: DesktopPalette.rail,
+        side: const BorderSide(color: DesktopPalette.line),
+        shape: const StadiumBorder(),
+      ),
+      segments: [
+        for (final method in _methods)
+          ButtonSegment(value: method, label: Text(method.label)),
+      ],
+      selected: {_method},
+      onSelectionChanged: busy || (_scan?.connecting ?? false)
+          ? null
+          : (selection) => setState(() => _open(selection.first)),
+    );
+    if (!_phone) return buttons;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: buttons,
+    );
+  }
+
+  Widget _body(BuildContext context, BoxConstraints bounds) {
+    final scan = _scan;
+    if (scan != null) {
+      final png = scan.image;
+      return SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _methodPicker(),
+            const SizedBox(height: 16),
+            LoginQrPanel(
+              // Match the native 200 dp QR before adding its white margin.
+              imageWidth: 224,
+              image: png == null
+                  ? null
+                  : ColoredBox(
+                      color: Colors.white,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: AspectRatio(
+                          aspectRatio: 1,
+                          child: Image(
+                            image: png,
+                            semanticLabel: 'QQ 音乐登录二维码',
+                            fit: BoxFit.contain,
+                            filterQuality: FilterQuality.none,
+                          ),
+                        ),
+                      ),
+                    ),
+              status: busy ? '正在登录…' : error ?? scan.status,
+              onRefresh: busy || scan.connecting
+                  ? null
+                  : () => setState(() => _open(_LoginMethod.scan)),
+            ),
+          ],
+        ),
+      );
+    }
+    final controls = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _methodPicker(),
+        SizedBox(
+          height:
+              _phone &&
+                  MediaQuery.orientationOf(context) == Orientation.landscape
+              ? 8
+              : 20,
+        ),
+        if (error != null)
+          Text(
+            error!,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: DesktopPalette.muted),
+          ),
+        if (busy)
+          const LinearProgressIndicator(
+            color: DesktopPalette.gold,
+            backgroundColor: DesktopPalette.panel,
+          ),
+      ],
+    );
+    return Column(
+      children: [
+        if (_phone)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: bounds.maxHeight * .5),
+            child: SingleChildScrollView(child: controls),
+          )
+        else
+          controls,
+        Expanded(
+          child:
+              defaultTargetPlatform == TargetPlatform.windows &&
+                  (busy || error != null)
+              ? const SizedBox.shrink()
+              : _webView!,
+        ),
+      ],
+    );
   }
 
   @override
@@ -698,53 +923,123 @@ class _AuthorizeState extends State<_Authorize> {
     onPopInvokedWithResult: (didPop, _) {
       if (didPop) {
         _closed = true;
+        _scan?.close();
         _expiry?.cancel();
       }
     },
     child: Scaffold(
+      backgroundColor: DesktopPalette.background,
       appBar: AppBar(
+        backgroundColor: DesktopPalette.background,
+        foregroundColor: DesktopPalette.paper,
+        titleTextStyle: DesktopPalette.heading(23),
         title: const Text('QQ 音乐'),
         actions: [
-          IconButton(
-            onPressed: busy ? null : () => setState(() => _open(wechat)),
-            icon: const Icon(Icons.refresh),
-          ),
+          if (_scan == null)
+            IconButton(
+              tooltip: '刷新',
+              onPressed: busy ? null : () => setState(() => _open(_method)),
+              color: DesktopPalette.paper,
+              disabledColor: DesktopPalette.muted,
+              icon: const Icon(Icons.refresh_rounded),
+            ),
         ],
       ),
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 620),
-            child: Column(
-              children: [
-                if (_hasQq && _hasWechat)
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('QQ 扫码')),
-                      ButtonSegment(value: true, label: Text('微信扫码')),
-                    ],
-                    selected: {wechat},
-                    onSelectionChanged: busy
-                        ? null
-                        : (s) => setState(() => _open(s.first)),
-                  )
-                else
-                  Text(_hasWechat ? '微信扫码' : 'QQ 扫码'),
-                const SizedBox(height: 20),
-                if (error != null)
-                  Text(error!, style: const TextStyle(color: muted)),
-                if (busy) const LinearProgressIndicator(),
-                Expanded(
-                  child: WebViewWidget(
-                    key: ValueKey(generation),
-                    controller: controller,
-                  ),
-                ),
-              ],
-            ),
+            child: LayoutBuilder(builder: _body),
           ),
         ),
       ),
     ),
   );
+}
+
+// WebView2 owns a child HWND on Windows. The Flutter route still owns the
+// authorization attempt, its timeout and the exact space below the controls.
+class _WindowsAuthorization extends StatefulWidget {
+  const _WindowsAuthorization({
+    super.key,
+    required this.uri,
+    required this.redirect,
+    required this.onCallback,
+  });
+
+  final Uri uri, redirect;
+  final ValueChanged<Uri?> onCallback;
+
+  @override
+  State<_WindowsAuthorization> createState() => _WindowsAuthorizationState();
+}
+
+class _WindowsAuthorizationState extends State<_WindowsAuthorization> {
+  static const _channel = MethodChannel('pipo/qq_webview');
+  static int _nextId = 0;
+  final int _id = ++_nextId;
+  Rect? _bounds;
+  bool _opening = false, _sent = false;
+
+  Future<void> _place() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.isEmpty) return;
+    final scale = View.of(context).devicePixelRatio;
+    final bounds = box.localToGlobal(Offset.zero) * scale & (box.size * scale);
+    if (bounds == _bounds) return;
+    _bounds = bounds;
+    try {
+      if (_sent) {
+        await _channel.invokeMethod<void>('resize', _placement());
+        return;
+      }
+      if (_opening) return;
+      _opening = true;
+      final support = await getApplicationSupportDirectory();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      _sent = true;
+      final url = await _channel.invokeMethod<String>('open', {
+        ..._placement(),
+        'url': widget.uri.toString(),
+        'redirect': widget.redirect.toString(),
+        'profile': path.join(support.path, 'qq_webview2'),
+      });
+      if (mounted) widget.onCallback(url == null ? null : Uri.tryParse(url));
+    } on Exception {
+      if (mounted) widget.onCallback(null);
+    }
+  }
+
+  Map<String, int> _placement() => {
+    'id': _id,
+    'left': _bounds!.left.round(),
+    'top': _bounds!.top.round(),
+    'right': _bounds!.right.round(),
+    'bottom': _bounds!.bottom.round(),
+  };
+
+  @override
+  void dispose() {
+    if (_sent) unawaited(_channel.invokeMethod<void>('close', {'id': _id}));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final route = ModalRoute.of(context);
+    MediaQuery.sizeOf(context);
+    MediaQuery.devicePixelRatioOf(context);
+    return AnimatedBuilder(
+      animation: route?.animation ?? kAlwaysCompleteAnimation,
+      builder: (context, _) => LayoutBuilder(
+        builder: (context, constraints) {
+          if (route?.animation?.isCompleted ?? true) {
+            WidgetsBinding.instance.addPostFrameCallback((_) => _place());
+          }
+          return const SizedBox.expand();
+        },
+      ),
+    );
+  }
 }

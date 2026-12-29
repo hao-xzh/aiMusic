@@ -1,10 +1,18 @@
 package app.pipo.nativeapp.data
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import app.pipo.nativeapp.DiagnosticsLogStore
+import app.pipo.nativeapp.StabilityDiagnostics
+import app.pipo.nativeapp.apple.playbackLookupArtist
+import app.pipo.nativeapp.apple.selectPlaybackCatalogMatch
+import app.pipo.nativeapp.playback.MediaCacheAudioFiles
 import app.pipo.nativeapp.playback.PipoMediaCache
+import app.pipo.nativeapp.data.agent.lifecycle.AgentStorageLifecycle
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,10 +22,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.Closeable
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 
 /**
  * Repository implementation target for the full native build.
@@ -59,6 +76,8 @@ class RustBridgeRepository(
     private var cloudLibraryLoaded = false
     private val audioCacheStatsState = MutableStateFlow(AudioCacheStats(0, 0, 0))
     private val aiConfigState = MutableStateFlow(AiConfigView(activeProvider = "", providers = emptyList()))
+    private val aiConfigLoadMutex = Mutex()
+    @Volatile private var aiConfigTrusted = false
 
     /** 当前缓存快照是否过期 —— refreshPlaylists 决定要不要后台 revalidate */
     @Volatile
@@ -90,7 +109,7 @@ class RustBridgeRepository(
     override val playlists: Flow<List<PipoPlaylist>> = playlistState.asStateFlow()
     override val cloudTracks: Flow<List<NativeTrack>> = cloudTracksState.asStateFlow()
     override val distillState: Flow<DistillState> = fallback.distillState
-    override val settings: Flow<NativeSettings> = settingsStore?.settings ?: fallback.settings
+    override val settings: StateFlow<NativeSettings> = settingsStore?.settings ?: fallback.settings
     override val audioCacheStats: Flow<AudioCacheStats> = audioCacheStatsState.asStateFlow()
     override val aiConfig: Flow<AiConfigView> = aiConfigState.asStateFlow()
 
@@ -98,7 +117,11 @@ class RustBridgeRepository(
         accountRequestSequence.incrementAndGet()
     }
 
-    override suspend fun refreshAccount() {
+    override suspend fun refreshAccount() = refreshAccountInternal(reportFailure = false)
+
+    override suspend fun refreshAccountForBrowse() = refreshAccountInternal(reportFailure = true)
+
+    private suspend fun refreshAccountInternal(reportFailure: Boolean) {
         val accountRequest = nextAccountRequest()
         awaitCacheRecovery()
         val requestGeneration = currentCacheGeneration()
@@ -106,7 +129,8 @@ class RustBridgeRepository(
             bridge.neteaseAccount()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (reportFailure) throw e
             return
         }
         val reset = synchronized(cacheGenerationLock) {
@@ -561,37 +585,102 @@ class RustBridgeRepository(
         return safe({ bridge.neteaseSongUrls(ids, level) }, { fallback.songUrls(ids, level) })
     }
 
+    private data class LyricKey(
+        val generation: Long, val id: String, val source: String?, val title: String?, val artist: String?,
+        val appleReference: NativeTrack?,
+    )
+
+    private class LyricLoad(
+        val preview: CompletableDeferred<List<PipoLyricLine>>,
+        val result: Deferred<List<PipoLyricLine>>,
+        var readers: Int = 0,
+    )
+
+    private val lyricLoads = mutableMapOf<LyricKey, LyricLoad>()
+
     override suspend fun lyricsForTrack(trackId: String): List<PipoLyricLine> =
-        loadLyricsForTrack(trackId, cachedCloudTrackFor(trackId))
+        sharedLyrics(trackId, cachedCloudTrackFor(trackId))
 
     override suspend fun lyricsForTrack(track: NativeTrack): List<PipoLyricLine> =
-        loadLyricsForTrack(track.id, track)
+        sharedLyrics(track.id, track)
 
-    private suspend fun loadLyricsForTrack(trackId: String, metadata: NativeTrack?): List<PipoLyricLine> {
+    override suspend fun lyricsForPlayback(
+        track: NativeTrack, onPreview: (List<PipoLyricLine>) -> Unit,
+    ): List<PipoLyricLine> = sharedLyrics(track.id, track, onPreview)
+
+    // 前台、后台服务和智能切歌共享正在进行的请求，最后一位读者离开才取消。
+    private suspend fun sharedLyrics(
+        trackId: String, track: NativeTrack?, onPreview: ((List<PipoLyricLine>) -> Unit)? = null,
+    ): List<PipoLyricLine> = coroutineScope {
+        // A late album ID, duration or verified alternate is a new lookup, even if title and artist did not change.
+        val appleReference = track?.takeIf { it.musicSource?.providerId == MusicProviders.APPLE }
+            ?.copy(artworkUrl = null)
+        val key = LyricKey(currentCacheGeneration(), trackId, track?.sourceKey, track?.title, track?.artist, appleReference)
+        val load = synchronized(lyricLoads) {
+            lyricLoads.getOrPut(key) {
+                val preview = CompletableDeferred<List<PipoLyricLine>>()
+                val result = cacheRecoveryScope.async {
+                    loadLyricsForTrack(trackId, track) { lines -> preview.complete(lines) }
+                }
+                LyricLoad(preview, result)
+            }.also { it.readers++ }
+        }
+        val observer = if (onPreview != null) launch {
+            val lines = load.preview.await()
+            if (!load.result.isCompleted) onPreview(lines)
+        } else null
+        try {
+            load.result.await()
+        } finally {
+            observer?.cancel()
+            val lastReader = synchronized(lyricLoads) {
+                load.readers--
+                if (load.readers == 0) lyricLoads.remove(key) else null
+            }
+            lastReader?.result?.cancel()
+        }
+    }
+
+    override suspend fun refineLyricsAlignment(trackId: String): List<PipoLyricLine>? {
+        return reliableLyricsSource?.refineWithAudio(trackId)?.lines?.takeIf(::lyricsAreUsable)
+    }
+
+    private suspend fun loadLyricsForTrack(
+        trackId: String, metadata: NativeTrack?, onPreview: (List<PipoLyricLine>) -> Unit,
+    ): List<PipoLyricLine> {
+        if (metadata != null && metadata.musicSource?.providerId == MusicProviders.APPLE) {
+            return loadAppleLyrics(metadata, onPreview)
+        }
         if (metadata?.musicSource?.providerId?.let { it != MusicProviders.NETEASE } == true) {
-            return reliableLyricsSource?.lyricsForTrack(trackId, metadata)?.lines.orEmpty()
+            return reliableLyricsSource?.lyricsForTrack(trackId, metadata, onPreview = onPreview)?.lines.orEmpty()
         }
         val cloudTrack = cachedCloudTrackFor(trackId)
-        // Fetch NetEase once and let its real word timestamps compete with the external documents.
-        val primaryLines = loadLyricsCandidate(trackId)
-        val cloudLines = cloudTrack?.let { loadCloudLyricsById(trackId, it) }
-        val neteaseCandidates = mutableListOf<OnlineLyrics>()
-        primaryLines.takeIf(::lyricsAreUsable)?.let { neteaseCandidates += OnlineLyrics("netease", trackId, it) }
-        cloudLines?.takeIf(::lyricsAreUsable)?.let {
-            neteaseCandidates += OnlineLyrics("netease_cloud", cloudTrack?.neteaseId?.toString() ?: trackId, it)
+        var primaryLines = emptyList<PipoLyricLine>()
+        var cloudLines = emptyList<PipoLyricLine>()
+        suspend fun nativeCandidates(): List<OnlineLyrics> = coroutineScope {
+            val cloud = cloudTrack?.let { async { loadCloudLyricsById(trackId, it) } }
+            primaryLines = loadLyricsCandidate(trackId)
+            cloudLines = cloud?.await().orEmpty()
+            listOfNotNull(
+                primaryLines.takeIf(::lyricsAreUsable)?.let { OnlineLyrics("netease", trackId, it) },
+                cloudLines.takeIf(::lyricsAreUsable)?.let {
+                    OnlineLyrics("netease_cloud", cloudTrack?.neteaseId?.toString() ?: trackId, it)
+                },
+            )
         }
-        reliableLyricsSource?.lyricsForTrack(
+        if (reliableLyricsSource == null) nativeCandidates()
+        else reliableLyricsSource.lyricsForTrack(
             trackId,
             metadata ?: cloudTrack,
-            neteaseCandidates,
+            onPreview = onPreview,
+            loadNative = ::nativeCandidates,
         )?.takeIf { lyricsAreUsable(it.lines) }?.let { selected ->
-            return completeExternalTranslations(trackId, selected.lines, cloudTrack, cloudLines, primaryLines)
+            return selected.lines
         }
-        if (lyricsAreUsable(cloudLines.orEmpty())) {
-            return cloudLines.orEmpty()
-        }
-
-        if (lyricsAreUsable(primaryLines)) return primaryLines
+        fun fallbackVocals(lines: List<PipoLyricLine>, track: NativeTrack?) =
+            organizeTimedVocals(LyricSingerLabels.apply(lines, OnlineLyricSupport.artistNames(track?.artist.orEmpty())))
+        if (lyricsAreUsable(cloudLines)) return fallbackVocals(cloudLines, cloudTrack)
+        if (lyricsAreUsable(primaryLines)) return fallbackVocals(primaryLines, metadata)
 
         if (cloudTrack == null) return emptyList()
         DiagnosticsLogStore.record(
@@ -621,9 +710,7 @@ class RustBridgeRepository(
             matchedTrackId,
             matched,
             listOfNotNull(matchedNeteaseCandidate),
-        )?.takeIf { lyricsAreUsable(it.lines) }?.let { selected ->
-            completeExternalTranslations(matchedTrackId, selected.lines, neteaseDonor = matchedPrimaryLines)
-        } ?: matchedPrimaryLines
+        )?.lines?.takeIf(::lyricsAreUsable) ?: fallbackVocals(matchedPrimaryLines, matched)
         if (lyricsAreUsable(matchedLines)) {
             DiagnosticsLogStore.record(
                 area = "lyrics",
@@ -656,38 +743,112 @@ class RustBridgeRepository(
         return emptyList()
     }
 
-    private suspend fun completeExternalTranslations(
-        trackId: String,
-        lines: List<PipoLyricLine>,
-        cloudTrack: NativeTrack? = null,
-        cloudDonor: List<PipoLyricLine>? = null,
-        neteaseDonor: List<PipoLyricLine> = emptyList(),
+    private suspend fun loadAppleLyrics(
+        track: NativeTrack, onPreview: (List<PipoLyricLine>) -> Unit,
     ): List<PipoLyricLine> {
-        if (lines.all { it.role != PipoLyricRole.Primary || OnlineLyricSupport.hasTranslation(it) }) return lines
-        return try {
-            val translationDonor = neteaseDonor.takeIf { it.any(OnlineLyricSupport::hasTranslation) }
-                ?: cloudDonor ?: cloudTrack?.let { loadCloudLyricsById(trackId, it) }
-            val donor = translationDonor?.takeIf { it.any(OnlineLyricSupport::hasTranslation) }
-                ?: neteaseDonor
-            val completed = OnlineLyricSupport.withMissingTranslations(lines, donor)
-            DiagnosticsLogStore.record(
-                area = "lyrics", event = "translation_resolve",
-                fields = mapOf(
-                    "trackId" to trackId, "source" to "netease",
-                    "beforeCount" to lines.count(OnlineLyricSupport::hasTranslation),
-                    "afterCount" to completed.count(OnlineLyricSupport::hasTranslation),
-                ),
-            )
-            completed
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DiagnosticsLogStore.record(
-                area = "lyrics", event = "translation_resolve",
-                fields = mapOf("trackId" to trackId, "outcome" to "failed", "errorType" to e::class.java.simpleName),
-            )
-            lines
+        val resolver = reliableLyricsSource ?: return emptyList()
+        suspend fun resolve(reference: NativeTrack): List<PipoLyricLine> {
+            // Release the verified ID to the community index as soon as the catalog agrees.
+            // A missing NetEase document does not imply a missing TTML entry for that ID.
+            val matchedId = CompletableDeferred<String?>()
+            return resolver.lyricsForTrack(track.id, reference, onPreview = onPreview, matchedNeteaseId = matchedId) {
+                try {
+                    loadAppleNeteaseLyrics(reference) { matchedId.complete(it.toString()) }
+                } finally {
+                    matchedId.complete(null)
+                }
+            }?.lines.orEmpty()
         }
+
+        // Start with the session and its cached documents. A metadata retry must never
+        // delay a usable preview or replace it with an empty result.
+        val usable = track.durationMs > 0L
+        if (usable) resolve(track).takeIf { it.isNotEmpty() }?.let { return it }
+        if (MusicProviders.APPLE !in settings.value.searchProviderIds) return emptyList()
+        val exact = try {
+            withTimeoutOrNull(3_000L) { AppleMusicCatalog.lyricReference(track) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val changed = exact != null && (exact.title != track.title || exact.artist != track.artist ||
+            exact.album != track.album || exact.durationMs != track.durationMs)
+        DiagnosticsLogStore.record("lyrics", "apple_lyric_reference", mapOf(
+            "trackId" to track.id, "hasDuration" to usable, "confirmed" to (exact != null), "changed" to changed))
+        if (exact == null || !changed || MusicProviders.APPLE !in settings.value.searchProviderIds) return emptyList()
+        return resolve(exact)
+    }
+
+    private suspend fun loadAppleNeteaseLyrics(track: NativeTrack, onMatch: (Long) -> Unit): List<OnlineLyrics> {
+        if (MusicProviders.NETEASE !in settings.value.searchProviderIds) return emptyList()
+
+        suspend fun loadCandidate(id: Long): OnlineLyrics? {
+            val trackId = id.toString()
+            // The synchronous JNI read can finish after the Apple lyric request stops waiting.
+            val read = cacheRecoveryScope.async { loadLyricsCandidate(trackId) }
+            val lines = try {
+                read.await()
+            } finally {
+                read.cancel()
+            }
+            return lines.takeIf {
+                lyricsAreUsable(it) && OnlineLyricSupport.usableLyricsDocument(it, track.durationMs)
+            }?.let { OnlineLyrics("netease", trackId, it) }
+        }
+
+        var lookup = "alternate"
+        var inspected = 0
+        var matched = false
+        val candidates = try {
+            withTimeoutOrNull(6_000L) {
+                val linkedId = track.alternateSources.firstNotNullOfOrNull { it.neteaseId }
+                if (linkedId != null) {
+                    withTimeoutOrNull(2_500L) { loadCandidate(linkedId) }
+                        ?.let { return@withTimeoutOrNull listOf(it) }
+                }
+
+                lookup = "catalog"
+                val artist = playbackLookupArtist(track) ?: return@withTimeoutOrNull emptyList()
+                val primary = "${track.title} $artist"
+                val album = track.album.trim().takeUnless { it.isBlank() || it.equals("Unknown album", true) }
+                val queries = listOf(primary, if (album == null) track.title else "$primary $album").distinct()
+                val hits = mutableListOf<NativeTrack>()
+                for ((index, query) in queries.withIndex()) {
+                    if (MusicProviders.NETEASE !in settings.value.searchProviderIds) break
+                    if (index > 0) lookup = if (album == null) "title" else "album"
+                    hits += searchTracks(query, limit = 30).filter { it.musicSource?.neteaseId != null }
+                    inspected = hits.size
+                    // Keep earlier hits in the set so a narrower search cannot hide ambiguity.
+                    val id = selectPlaybackCatalogMatch(track, hits)?.musicSource?.neteaseId ?: continue
+                    matched = true
+                    if (id == linkedId || MusicProviders.NETEASE !in settings.value.searchProviderIds) break
+                    onMatch(id)
+                    return@withTimeoutOrNull listOfNotNull(loadCandidate(id))
+                }
+                emptyList()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            DiagnosticsLogStore.record(
+                area = "lyrics", event = "apple_netease_lyric_fallback",
+                fields = mapOf("trackId" to track.id, "lookup" to lookup, "outcome" to "failed",
+                    "errorType" to error::class.java.simpleName),
+            )
+            return emptyList()
+        }
+        DiagnosticsLogStore.record(
+            area = "lyrics", event = "apple_netease_lyric_fallback",
+            fields = mapOf("trackId" to track.id, "lookup" to lookup, "inspected" to inspected, "outcome" to when {
+                candidates == null -> "timeout"
+                candidates.isEmpty() && matched -> "no_document"
+                candidates.isEmpty() -> "miss"
+                else -> "loaded"
+            }),
+        )
+        return candidates.orEmpty()
     }
 
     private suspend fun loadLyricsById(trackId: String, outcome: String = "fallback"): List<PipoLyricLine> {
@@ -1008,7 +1169,7 @@ class RustBridgeRepository(
             val owner = checkNotNull(accountState.value?.userId) { "请先登录网易云" }
             val previous = favoriteSongsState.value.takeIf { it.userId == owner }
                 ?: FavoriteSongsState(userId = owner)
-            check(!previous.isPending(id)) { "这首歌的收藏操作正在同步，请稍后再试" }
+            userCheck(!previous.isPending(id)) { "正在同步这首歌的喜欢状态，请稍后再试" }
             // 所有入口共享待同步状态；弹窗销毁后仍保留即时红心。
             favoriteSongsState.value = previous.copy(pendingSongs = previous.pendingSongs + (id to like))
             owner to cacheGeneration
@@ -1089,7 +1250,7 @@ class RustBridgeRepository(
 
     override suspend fun createPlaylist(name: String): Long {
         val cleanName = name.trim()
-        require(cleanName.isNotEmpty()) { "歌单名称不能为空" }
+        userCheck(cleanName.isNotEmpty()) { "请输入歌单名称" }
         val userId = accountState.value?.userId
         val requestGeneration = currentCacheGeneration()
         return try {
@@ -1117,8 +1278,36 @@ class RustBridgeRepository(
         }
     }
 
-    override suspend fun updateSettings(settings: NativeSettings) {
-        settingsStore?.update(settings) ?: fallback.updateSettings(settings)
+    private val settingsWriteMutex = Mutex()
+
+    override suspend fun updateSettings(settings: NativeSettings) = updateSettings { settings }
+
+    internal suspend fun updateSettings(transform: (NativeSettings) -> NativeSettings) {
+        settingsWriteMutex.withLock {
+            withContext(Dispatchers.IO) {
+                settingsStore?.update(transform) ?: fallback.updateSettings(transform(settings.value))
+            }
+        }
+    }
+
+    internal fun settingsAccountGeneration(): Long = currentCacheGeneration()
+
+    internal suspend fun updateUserFacts(
+        facts: String,
+        generation: Long,
+        neteaseId: Long?,
+        isQqAccountCurrent: () -> Boolean,
+        taste: UserTasteStore,
+    ): Boolean = settingsWriteMutex.withLock {
+        withContext(Dispatchers.IO) {
+            synchronized(cacheGenerationLock) {
+                if (generation != cacheGeneration || neteaseId != account.value?.userId || !isQqAccountCurrent()) {
+                    return@synchronized false
+                }
+                taste.updateUserFacts(facts)
+                true
+            }
+        }
     }
 
     private fun publishLibraryMutation(userId: Long?, generation: Long, playlistIds: Set<Long>?) {
@@ -1142,67 +1331,268 @@ class RustBridgeRepository(
         }
     }
 
-    override suspend fun refreshAudioCacheStats() {
-        val bridgeStats = safe(
-            { bridge.audioCacheStats() },
-            { AudioCacheStats(totalBytes = 0, count = 0, maxBytes = 2L * 1024L * 1024L * 1024L) },
-        )
-        val mediaStats = appContext?.let { PipoMediaCache.stats(it) }
-        audioCacheStatsState.value = if (mediaStats == null) {
-            bridgeStats
-        } else {
+    private val audioCacheSettingsMutex = Mutex()
+
+    /**
+     * 音频缓存口径：容量上限包括 Media3 播放缓存和 AI 制作成品，占用另含 Rust 渲染片段
+     * 与分析中的临时文件，“清除”会一并清掉。特征/结构分析结果不算缓存、不清除。
+     */
+    override suspend fun refreshAudioCacheStats() = audioCacheSettingsMutex.withLock {
+        publishAudioCacheStats(trim = true)
+    }
+
+    private suspend fun publishAudioCacheStats(trim: Boolean = false) {
+        val nativeResidue = bridge.audioCacheStats()
+        val context = appContext
+        audioCacheStatsState.value = if (context == null) {
+            nativeResidue
+        } else withContext(Dispatchers.IO) {
+            // 打开设置页时顺带按当前剩余空间收缩一次（自动档平时靠写入时检查）。
+            if (trim) AgentStorageLifecycle.manageAudio(context)
+            val media = PipoMediaCache.stats(context)
             AudioCacheStats(
-                totalBytes = bridgeStats.totalBytes + mediaStats.totalBytes,
-                count = bridgeStats.count + mediaStats.count,
-                maxBytes = bridgeStats.maxBytes + mediaStats.maxBytes,
+                totalBytes = media.totalBytes + nativeResidue.totalBytes + MediaCacheAudioFiles.residueBytes(context),
+                count = media.count,
+                maxBytes = media.maxBytes,
+                auto = media.auto,
             )
         }
     }
 
-    override suspend fun setCacheMaxMb(mb: Long) {
-        val perCacheMb = (mb / 2L).coerceAtLeast(64L)
-        appContext?.let { PipoMediaCache.setMaxBytes(it, perCacheMb * 1024L * 1024L) }
-        safe({ bridge.audioCacheSetMaxMb(perCacheMb) }, { Unit })
-        refreshAudioCacheStats()
+    override suspend fun setCacheMaxMb(mb: Long) = audioCacheSettingsMutex.withLock {
+        val context = appContext ?: throw UserFacingException("无法设置缓存容量")
+        val maxBytes = if (mb <= AudioCacheStats.AUTO_MAX_MB) null else mb * 1024L * 1024L
+        val persisted = withContext(Dispatchers.IO) { PipoMediaCache.setLimit(context, maxBytes) }
+        userCheck(persisted) { "保存缓存容量失败，请重试" }
+        publishAudioCacheStats(trim = true)
     }
 
-    override suspend fun clearAudioCache() {
-        appContext?.let { PipoMediaCache.clear(it) }
-        safe({ bridge.audioCacheClear() }, { Unit })
-        refreshAudioCacheStats()
+    override suspend fun clearAudioCache() = audioCacheSettingsMutex.withLock {
+        var failed = false
+        suspend fun clearPart(source: String, action: suspend () -> Boolean) {
+            try {
+                if (!action()) failed = true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                failed = true
+                DiagnosticsLogStore.record("audio_cache", "clear_failed", mapOf("source" to source, "errorType" to error.javaClass.simpleName))
+            }
+        }
+        appContext?.let { context ->
+            withContext(Dispatchers.IO) {
+                clearPart("playback") { PipoMediaCache.clear(context) }
+                clearPart("generated") { AgentStorageLifecycle.manageAudio(context, clear = true) }
+                clearPart("analysis") { MediaCacheAudioFiles.clearIdle(context) }
+            }
+        }
+        clearPart("native") { bridge.audioCacheClear(); true }
+        try {
+            publishAudioCacheStats()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            DiagnosticsLogStore.record("audio_cache", "stats_failed", mapOf("errorType" to error.javaClass.simpleName))
+            if (!failed) throw UserFacingException("缓存已清除，容量统计刷新失败")
+        }
+        userCheck(!failed) { "部分缓存未能清除，请重试" }
     }
 
-    override suspend fun audioFeatures(trackId: Long, url: String, cacheBytes: Boolean): AudioFeatures {
-        return bridge.audioGetFeatures(trackId, url, cacheBytes)
+    override suspend fun audioFeatures(trackId: Long, url: String, cacheKey: String?): AudioFeatures {
+        // 已有分析结果就不为它读/下载音频。
+        bridge.audioGetFeatures(trackId, AudioAnalysisSource.CACHED_RESULT_ONLY)?.let { return it }
+        return withAnalysisAudio(url, cacheKey) { path ->
+            bridge.audioGetFeatures(trackId, AudioAnalysisSource(url = url, path = path))
+                ?: throw RustBridgeException("audio_get_features", "empty result")
+        }
     }
+
+    override suspend fun audioStructureCached(trackId: Long): TrackStructure? =
+        runCatching { bridge.audioGetStructure(trackId, AudioAnalysisSource.CACHED_RESULT_ONLY) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+
+    override suspend fun audioStructure(trackId: Long, url: String, cacheKey: String?): TrackStructure? {
+        bridge.audioGetStructure(trackId, AudioAnalysisSource.CACHED_RESULT_ONLY)?.let { return it }
+        return withAnalysisAudio(url, cacheKey) { path ->
+            bridge.audioGetStructure(trackId, AudioAnalysisSource(url = url, path = path))
+        }
+    }
+
+    override suspend fun audioRenderTransition(pairKey: Long, args: JSONObject): RenderedTransition? {
+        bridge.audioRenderTransition(pairKey, JSONObject(args.toString()).put("cacheOnly", true))?.let { return it }
+        val outgoing = args.getJSONObject("outgoing")
+        val incoming = args.getJSONObject("incoming")
+        return withAnalysisAudio(outgoing.optString("url"), outgoing.optString("cacheKey")) { outgoingPath ->
+            withAnalysisAudio(incoming.optString("url"), incoming.optString("cacheKey")) { incomingPath ->
+                val withAudio = JSONObject(args.toString())
+                outgoingPath?.let { withAudio.getJSONObject("outgoing").put("path", it) }
+                incomingPath?.let { withAudio.getJSONObject("incoming").put("path", it) }
+                bridge.audioRenderTransition(pairKey, withAudio)
+            }
+        }
+    }
+
+    override suspend fun audioDecodeWindow(
+        trackId: Long, url: String, cacheKey: String?, startMs: Long, endMs: Long, outputPath: String, targetSampleRate: Int?,
+    ): AudioWindow =
+        withAnalysisAudio(url, cacheKey) { path ->
+            if (path == null) throw RustBridgeException("audio_decode_window", "versioned audio unavailable")
+            bridge.audioDecodeWindow(trackId, url, cacheKey, startMs, endMs, outputPath, path, targetSampleRate)
+        }
+
+    override suspend fun audioEditStem(args: JSONObject): JSONObject? = bridge.audioEditStem(args)
+
+    override suspend fun audioRenderSplice(pairKey: Long, args: JSONObject): SplicedTransition? {
+        val outgoing = args.getJSONObject("outgoing")
+        val incoming = args.getJSONObject("incoming")
+        // 上一首本身是拼接条目时已经带着本地文件路径，不经过播放缓存。
+        suspend fun deckAudio(deck: JSONObject): AnalysisAudio? =
+            if (deck.optString("path").isNotBlank()) null
+            else acquireAnalysisAudio(deck.optString("url"), deck.optString("cacheKey"))
+
+        suspend fun render(outgoingAudio: AnalysisAudio?, incomingAudio: AnalysisAudio?): SplicedTransition? {
+            val withAudio = JSONObject(args.toString())
+            outgoingAudio?.let { withAudio.getJSONObject("outgoing").put("path", it.path) }
+            incomingAudio?.let { withAudio.getJSONObject("incoming").put("path", it.path) }
+            return bridge.audioRenderSplice(pairKey, withAudio)
+        }
+
+        if (args.optBoolean("bridgeOnly")) {
+            var a: AnalysisAudio? = null
+            var b: AnalysisAudio? = null
+            try {
+                // 同时申请当前曲和下一曲，复用播放缓存正在进行的读取。两份租约都覆盖本次渲染。
+                coroutineScope {
+                    launch { a = deckAudio(outgoing) }
+                    launch { b = deckAudio(incoming) }
+                }
+                return render(a, b)
+            } finally {
+                b?.close()
+                a?.close()
+            }
+        }
+        return deckAudio(outgoing).use { outgoingAudio ->
+            deckAudio(incoming).use { incomingAudio -> render(outgoingAudio, incomingAudio) }
+        }
+    }
+
+    /**
+     * 从 Media3 播放缓存取整曲音频交给 Rust（[block] 收到临时文件路径，返回后删除）。
+     * 缓存层自身出错时传 null，由 Rust 按 url 临时下载兜底；网络/HTTP 失败与超时直接失败，
+     * 同一个地址让 Rust 再下一遍只会再失败一次。
+     */
+    private suspend fun <T> withAnalysisAudio(
+        url: String,
+        cacheKey: String?,
+        block: suspend (path: String?) -> T,
+    ): T = acquireAnalysisAudio(url, cacheKey).use { block(it?.path) }
+
+    private class AnalysisAudio(
+        val path: String,
+        private val lease: MediaCacheAudioFiles.Lease? = null,
+    ) : Closeable {
+        override fun close() {
+            lease?.close()
+        }
+    }
+
+    private suspend fun acquireAnalysisAudio(url: String, cacheKey: String?): AnalysisAudio? {
+        val context = appContext
+        if (url.startsWith("${MediaCacheAudioFiles.LEASE_SCHEME}:")) {
+            val local = context?.let { MediaCacheAudioFiles.activeLeaseFile(it, url) }
+                ?: throw RustBridgeException("media_cache_audio_read", "active local audio lease unavailable")
+            return AnalysisAudio(local.absolutePath)
+        }
+        if (context == null || url.isBlank()) return null
+        val lease = try {
+            MediaCacheAudioFiles.acquire(context, url, cacheKey, ANALYSIS_AUDIO_READ_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            recordAnalysisAudioReadFailure(cacheKey ?: url, e::class.java.simpleName, e.message)
+            if (e is HttpDataSource.HttpDataSourceException) throw e
+            return null
+        }
+        if (lease == null) {
+            recordAnalysisAudioReadFailure(cacheKey ?: url, "Timeout", null)
+            throw RustBridgeException("media_cache_audio_read", "timeout after ${ANALYSIS_AUDIO_READ_TIMEOUT_MS / 1000}s")
+        }
+        return AnalysisAudio(lease.file.absolutePath, lease)
+    }
+
+    private fun recordAnalysisAudioReadFailure(cacheKey: String, errorType: String, message: String?) {
+        DiagnosticsLogStore.record(
+            area = "playback",
+            event = "media_cache_audio_read_failed",
+            fields = mapOf("cacheKey" to cacheKey, "errorType" to errorType, "message" to message),
+        )
+    }
+
+    override suspend fun aiLiveCredentials(): AiLiveCredentials = bridge.aiLiveCredentials()
 
     override suspend fun setAiProvider(providerId: String) {
         safe({ bridge.aiSetProvider(providerId) }, { Unit })
         refreshAiConfig()
     }
 
+    override suspend fun loadAiConfigForRequest(): AiConfigView {
+        fun cached(): AiConfigView? {
+            val config = aiConfigState.value
+            return config.takeIf { aiConfigTrusted && it === aiConfigState.value && isAiConfigReady(it) }
+        }
+        cached()?.let { return it }
+        return aiConfigLoadMutex.withLock {
+            cached() ?: bridge.aiGetConfig().also { config ->
+                check(isAiConfigReady(config)) { "AI configuration is unavailable" }
+                aiConfigTrusted = false
+                aiConfigState.value = config
+                aiConfigTrusted = true
+            }
+        }
+    }
+
+    private fun isAiConfigReady(config: AiConfigView): Boolean = config.activeProvider.isNotBlank() &&
+        config.providers.any { it.id == config.activeProvider && it.model.isNotBlank() }
+
     override suspend fun refreshAiConfig() {
-        aiConfigState.value = safe(
-            { bridge.aiGetConfig() },
-            {
-                AiConfigView(
-                    activeProvider = "deepseek",
-                    providers = listOf(
-                        AiProviderView("deepseek", "DeepSeek", false, null, "deepseek-chat", "https://api.deepseek.com"),
-                        AiProviderView("openai", "OpenAI", false, null, "gpt-5.5", "https://api.openai.com/v1"),
-                        AiProviderView("xiaomi-mimo", "MiMo", false, null, "mimo-vl", "https://platform.xiaomimimo.com"),
-                    ),
-                )
-            },
-        )
+        aiConfigLoadMutex.withLock {
+            var fromBridge = false
+            val config = safe(
+                { bridge.aiGetConfig().also { fromBridge = true } },
+                {
+                    AiConfigView(
+                        activeProvider = "deepseek",
+                        providers = listOf(
+                            AiProviderView("deepseek", "DeepSeek", false, null, "deepseek-chat", "https://api.deepseek.com"),
+                            AiProviderView("openai", "OpenAI", false, null, "gpt-5.5", "https://api.openai.com/v1"),
+                        ),
+                    )
+                },
+            )
+            aiConfigTrusted = false
+            aiConfigState.value = config
+            aiConfigTrusted = fromBridge && isAiConfigReady(config)
+        }
     }
 
     override suspend fun aiListModels(providerId: String): List<ModelOption> {
         return safe({ bridge.aiListModels(providerId) }, { fallback.aiListModels(providerId) })
     }
 
+    override suspend fun aiFetchModels(providerId: String): AiModelCatalog {
+        val catalog = bridge.aiFetchModels(providerId)
+        refreshAiConfig()
+        return catalog
+    }
+
+    override suspend fun aiSetBaseUrl(providerId: String, baseUrl: String) {
+        bridge.aiSetBaseUrl(providerId, baseUrl)
+    }
+
     override suspend fun aiSetApiKey(providerId: String, key: String) {
-        safe({ bridge.aiSetApiKey(providerId, key) }, { Unit })
+        bridge.aiSetApiKey(providerId, key)
         // 立即从 bridge 拉一次最新 config，让 UI 看到 hasKey / keyPreview 更新
         refreshAiConfig()
     }
@@ -1212,11 +1602,21 @@ class RustBridgeRepository(
     }
 
     override suspend fun aiSetModel(providerId: String, model: String) {
-        safe({ bridge.aiSetModel(providerId, model) }, { Unit })
+        bridge.aiSetModel(providerId, model)
+    }
+
+    override suspend fun aiSetReasoningEffort(providerId: String, effort: String) {
+        bridge.aiSetReasoningEffort(providerId, effort)
     }
 
     override suspend fun aiPing(): String {
-        return safe({ bridge.aiPing() }, { "AI bridge unavailable." })
+        return try {
+            bridge.aiPing()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RustBridgeException) {
+            throw UserFacingException(AiRequestPolicy.connectionTestMessage(e))
+        }
     }
 
     override suspend fun aiChat(
@@ -1225,7 +1625,12 @@ class RustBridgeRepository(
         temperature: Float?,
         maxTokens: Int?,
     ): String {
-        return bridgeAiCall("ai_chat") { bridge.aiChat(system, user, temperature, maxTokens) }
+        // 记下提示词 / 回复的字符量：诊断里能看出 AI 用量花在哪（2026-10-29 用户反馈消耗快）。
+        return bridgeAiCall(
+            "ai_chat",
+            extra = mapOf("promptChars" to (system?.length ?: 0) + user.length, "maxTokens" to maxTokens),
+            responseChars = { it.length },
+        ) { bridge.aiChat(system, user, temperature, maxTokens) }
     }
 
     override suspend fun aiChatTools(
@@ -1237,6 +1642,16 @@ class RustBridgeRepository(
         return bridgeAiCall("ai_chat_tools") {
             bridge.aiChatTools(messagesJson, toolsJson, temperature, maxTokens)
         }
+    }
+
+    override suspend fun aiChatToolsStreaming(
+        messagesJson: String,
+        toolsJson: String,
+        temperature: Float?,
+        maxTokens: Int?,
+        onText: (String) -> Unit,
+    ): String = bridgeAiCall("ai_chat_tools") {
+        bridge.aiChatToolsStreaming(messagesJson, toolsJson, temperature, maxTokens, onText)
     }
 
     override suspend fun aiEmbed(inputs: List<String>): List<FloatArray> {
@@ -1326,30 +1741,40 @@ class RustBridgeRepository(
     }
 
     /** AI bridge 失败不能退成空字符串/演示结果，否则 Agent 会误判为模型正常返回。 */
-    private suspend fun <T> bridgeAiCall(stage: String, call: suspend () -> T): T {
-        val startedAt = System.currentTimeMillis()
+    private suspend fun <T> bridgeAiCall(
+        stage: String,
+        extra: Map<String, Any?> = emptyMap(),
+        responseChars: ((T) -> Int)? = null,
+        call: suspend () -> T,
+    ): T {
+        val startedAt = SystemClock.elapsedRealtime()
+        val startSnapshot = StabilityDiagnostics.requestSnapshot()
         return try {
             call().also {
                 DiagnosticsLogStore.record(
                     area = "ai_agent",
                     event = "bridge_ai_stage",
-                    fields = mapOf("stage" to stage, "elapsedMs" to (System.currentTimeMillis() - startedAt), "success" to true),
+                    fields = mapOf("stage" to stage, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt), "success" to true) +
+                        extra + mapOf("responseChars" to responseChars?.invoke(it)),
                 )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            DiagnosticsLogStore.record(
-                area = "ai_agent",
-                event = "bridge_ai_stage",
-                fields = mapOf(
-                    "stage" to stage,
-                    "elapsedMs" to (System.currentTimeMillis() - startedAt),
-                    "success" to false,
-                    "errorType" to e::class.java.simpleName,
-                    "providerError" to Regex("\\b[45]\\d\\d\\b").find(e.message.orEmpty())?.value.orEmpty(),
-                ),
-            )
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            runCatching {
+                DiagnosticsLogStore.record(
+                    area = "ai_agent",
+                    event = "bridge_ai_stage",
+                    fields = mapOf(
+                        "stage" to stage,
+                        "elapsedMs" to elapsedMs,
+                        "success" to false,
+                        "errorType" to e::class.java.simpleName,
+                        "providerError" to AiRequestPolicy.diagnostic(e.message.orEmpty(), e),
+                    ) + extra + StabilityDiagnostics.requestFailureFields(startSnapshot),
+                )
+            }
             throw e
         }
     }
@@ -1366,6 +1791,8 @@ const val CLOUD_DISK_PLAYLIST_ID: Long = -1L
 private const val CLOUD_COVER_MATCH_SCAN_LIMIT = 8
 private const val MAX_CACHED_PLAYLISTS = 32
 private const val MAX_CACHED_TRACKS = 5_000
+/** 分析/渲染从播放缓存读整曲的上限，同旧版 Rust 直接下载的 45s 总超时。 */
+private const val ANALYSIS_AUDIO_READ_TIMEOUT_MS = 45_000L
 
 private val NO_LYRIC_PLACEHOLDERS = setOf(
     "暂无歌词",
@@ -1377,6 +1804,20 @@ private val NO_LYRIC_PLACEHOLDERS = setOf(
     "nolyric",
     "nolyrics",
 )
+
+/**
+ * 分析音频来源：[path] 是从 Media3 播放缓存读出的临时文件，缺失时 Rust 按 [url] 下载到临时文件、
+ * 用完即删；[cacheOnly] 只查 Rust 已缓存的分析结果。
+ */
+data class AudioAnalysisSource(
+    val url: String = "",
+    val path: String? = null,
+    val cacheOnly: Boolean = false,
+) {
+    companion object {
+        val CACHED_RESULT_ONLY = AudioAnalysisSource(cacheOnly = true)
+    }
+}
 
 interface RustPipoBridge {
     suspend fun neteaseAccount(): PipoAccount?
@@ -1404,18 +1845,40 @@ interface RustPipoBridge {
     suspend fun neteaseLikeSong(id: Long, like: Boolean)
     suspend fun neteasePlaylistCreate(name: String): Long
     suspend fun neteasePlaylistModifyTracks(playlistId: Long, op: String, trackIds: List<Long>)
+    /** Rust 侧残留（渲染片段 + 临时下载）；音频字节本身只在 Media3 播放缓存。 */
     suspend fun audioCacheStats(): AudioCacheStats
-    suspend fun audioCacheSetMaxMb(mb: Long)
     suspend fun audioCacheClear()
-    suspend fun audioGetFeatures(trackId: Long, url: String, cacheBytes: Boolean): AudioFeatures
+    /** [AudioAnalysisSource.cacheOnly] 且没有已缓存结果时返回 null。 */
+    suspend fun audioGetFeatures(trackId: Long, source: AudioAnalysisSource): AudioFeatures?
+    suspend fun audioGetStructure(trackId: Long, source: AudioAnalysisSource): TrackStructure?
+    /** args 带 `cacheOnly: true` 且没有已渲染片段时返回 null。 */
+    suspend fun audioRenderTransition(pairKey: Long, args: JSONObject): RenderedTransition?
+    suspend fun audioRenderSplice(pairKey: Long, args: JSONObject): SplicedTransition? = null
+    suspend fun audioEditStem(args: JSONObject): JSONObject? = null
+    suspend fun audioDecodeWindow(
+        trackId: Long, url: String, cacheKey: String?, startMs: Long, endMs: Long, outputPath: String, path: String,
+        targetSampleRate: Int? = null,
+    ): AudioWindow =
+        throw IllegalStateException("audio bridge unavailable")
     suspend fun aiSetProvider(providerId: String)
     suspend fun aiGetConfig(): AiConfigView
+    suspend fun aiLiveCredentials(): AiLiveCredentials
     suspend fun aiListModels(providerId: String): List<ModelOption>
+    suspend fun aiFetchModels(providerId: String): AiModelCatalog
+    suspend fun aiSetBaseUrl(providerId: String, baseUrl: String)
     suspend fun aiSetApiKey(providerId: String, key: String)
     suspend fun aiClearApiKey(providerId: String)
     suspend fun aiSetModel(providerId: String, model: String)
+    suspend fun aiSetReasoningEffort(providerId: String, effort: String)
     suspend fun aiPing(): String
     suspend fun aiChat(system: String?, user: String, temperature: Float?, maxTokens: Int?): String
     suspend fun aiChatTools(messagesJson: String, toolsJson: String, temperature: Float?, maxTokens: Int?): String
+    suspend fun aiChatToolsStreaming(
+        messagesJson: String,
+        toolsJson: String,
+        temperature: Float?,
+        maxTokens: Int?,
+        onText: (String) -> Unit,
+    ): String = aiChatTools(messagesJson, toolsJson, temperature, maxTokens)
     suspend fun aiEmbed(inputs: List<String>): List<FloatArray>
 }

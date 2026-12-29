@@ -1,0 +1,1101 @@
+{
+  "manifest_version": 3,
+  "manifest_kind": "execution_control",
+  "scope_id": "android-dj-engine-station",
+  "objective": "在保留已完成 Android DJ/Mixtape 的基础上，持续实现专业歌曲制作：独立多轨工程、本地工作站与 REAPER、分轨采样、MIDI/编曲、插件/录音/混音、母带/导出、AI 制作与回听闭环。2026-11-09 用户已授权开始整个 Manifest 开发；沿用原项目验证和发布边界。",
+  "canonical_execution_manifest": "android-native/dj-manifest.json",
+  "work_queue_status": "complete",
+  "source_index_ref": "docs/development/pro-music-production-plan.md",
+  "run_checkpoint_ref": null,
+  "items": [
+    {
+      "item_id": "ENGINE-TEMPO",
+      "title": "DJ 变速与配对收口（±8%/有人声 ±4%；set 可混性超 8% 只给切法分）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DJ_MIX_TEMPO_DELTA 0.08 / 有人声 0.04；DjSetPlanner.tempoScore 超 8% 只给切法分；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-ANCHOR",
+      "title": "事件锚点：DJ 风格事件锚在 B 段落起点/A 乐句末，渲染按实际锚点重映射自动化进度",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DJ 风格 anchor:incoming-section + anchorT；规划器 incomingEventAnchor 对到 B 段落/乐句起点并加分；SpliceArgs.eventAnchorT；splice.rs 进度分段重映射；cargo check + compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-GATE",
+      "title": "对拍自检与校正：低频起音互相关测相位，≤80ms 平移 B 重变速，残差>15ms 不提交并排除该风格",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：splice.rs 低频起音互相关测相位、≤80ms 平移 B 重变速、残差/置信度回传；SpliceCoordinator 残差>15ms 且置信≥0.25 不提交并回调；SmartAutoMixer 按歌对排除风格并作废计划缓存；dry_run 干跑参数；静态检查通过，真机待验。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-LOUDNESS",
+      "title": "DJ 过渡窗口响度匹配（B ±6dB 窗口增益，尾段滑回整曲增益）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：splice.rs 仅 djOnly 风格按 A/B 重叠段 RMS 给 B ±6dB 窗口增益，尾段 2s 滑回；windowGainDb 回传；静态检查通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-PERCUSSIVE",
+      "title": "段落打击感指标 + 有鼓才长融合（结构字段可选，不升缓存版本）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：structure.rs 每小节 percussive（拍点低频起音占比×强度，可选字段不升版本）；Kotlin 解析；DJ 规划器两侧 <0.35 禁止 ≥8 小节长融合、都有鼓加分；DjSetPlanner 接缝项 0.1；静态检查通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-METER",
+      "title": "拍号判定附加字段（3/4 拍 vs 4/4），DJ 对非 4/4 不对拍",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：structure.rs estimate_meter（3 拍 vs 4/2 拍强拍对比度）附加字段 meter/meterConfidence；DJ djBeatsReliable 对确信三拍不对拍；默认路径不读；静态检查通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "ENGINE-LOOPBED",
+      "title": "循环床风格 dj-loop-bed（A 末 2 小节循环垫 B 无鼓前奏）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [
+        "ENGINE-PERCUSSIVE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：transition_styles.json 新增 dj-loop-bed（roll=8 拍循环床、低频在锚点交换）；TransitionStyle.loopBed；规划器要求 A 侧有鼓无人声、B 侧无鼓加分；静态检查通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:08:56+08:00"
+    },
+    {
+      "item_id": "STATION-MODEL",
+      "title": "电台数据模型与持久化（DjStation/DjBoundary/DjStationStore）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：data/dj/station/DjStation.kt（DjStation/DjBoundaryPlan/DjBoundaryCheck + JSON）、DjStationStore（filesDir/dj/stations.json + StateFlow，最多 16 个，重启时半成品标失败）；PipoGraph.djStations；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-BRIEF",
+      "title": "场景简报：LLM 自拟场景名与候选歌单（固定种子 + 口味/时段自拟）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-MODEL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DjSceneBriefer（固定 5 场景 + AI 自拟 2 场景，每场景一次 LLM JSON 调用：名字/一句话/语种配比/能量/BPM/40 首候选；不够再要 20 首；口味上下文复用 UserTasteStore.context + 行为简报）；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-RESOLVE",
+      "title": "多平台解析候选：剔除衍生版本/试听，搜不到就丢，不够补一批",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-BRIEF"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DjStationResolver（MusicCatalog 全平台搜索取最像原版、DjVersionFilter 剔衍生版、PlaybackUrlResolver 排除试听、songKey 去重、4 路并行、诊断 dj_station_resolve）；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-BUILD",
+      "title": "分析→排歌→逐接缝校验→冻结（含 Rust 干跑自检）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-RESOLVE",
+        "ENGINE-GATE",
+        "ENGINE-PERCUSSIVE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DjStationBuilder（简报→解析(+补一批)→LibraryAnalysis 分块分析+歌词人声/重复行→DjSetPlanner 排歌→逐接缝 TransitionPlanner(Dj, djRender) + Rust dry_run 对拍自检→不合格先换不对拍切法再换歌→冻结；仅 Wi‑Fi，进度写 store）；compileDebugKotlin 通过，真机耗时/效果待验。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-PLAYBACK",
+      "title": "按冻结计划播放：DjMode 携带 stationId，SmartAutoMixer 对冻结配对直接采用计划",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-MODEL",
+        "ENGINE-ANCHOR"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DjMode.Session.stationId（持久化）；PlayerViewModel.playDjStation（整组替换 + DJ 会话 + DjContinuousSource 续播，失败回滚）；SmartAutoMixer 对冻结配对直接采用 frozenPlan（起点已过/风格被拒绝/目录缺失时回到实时规划）；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-SCHEDULE",
+      "title": "每日首启触发 + 进程级协调器 + WorkManager 续跑",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-BUILD"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：DjStationScheduler（每日首次前台触发、互斥单链、无 Wi‑Fi 排 DjStationWorker(UNMETERED+电量) 续跑、旧天清理、diagnostics dj_station_run_*）；PipoApplication.onActivityStarted 接入；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "STATION-UI",
+      "title": "独立 Tab「串烧」：电台卡片、构建进度、播放入口、曲目与接法列表",
+      "source_ref": "docs/development/dj-engine-station-plan.md#3",
+      "contract_ref": null,
+      "depends_on": [
+        "STATION-MODEL",
+        "STATION-PLAYBACK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：BrowseTab.Dj「串烧」+ GraphicEq 图标；DjStationScreen（就绪卡片：封面拼贴/名称/一句话/曲数时长/鼓点融合数/展开曲目与接法；构建中进度行；失败列表与重试；现在生成）；BrowseHost 接 playDjStation；compileDebugKotlin 通过。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#3",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:28:34+08:00"
+    },
+    {
+      "item_id": "ENGINE-STRETCH",
+      "title": "变速器 spike：signalsmith-stretch 替换 DJ 分支 WSOLA/变调（交叉编译失败则保留并记录阻塞）",
+      "source_ref": "docs/development/dj-engine-station-plan.md#2",
+      "contract_ref": null,
+      "depends_on": [
+        "ENGINE-GATE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：signalsmith-stretch 0.1.3（MIT）接入 stretch.rs（预滚/丢输出延迟/flush、按 512 帧块更新速率与移调、位置表同 TABLE_HOP 约定）；splice.rs 仅 djOnly 风格且 B 需变速/变调时用它并按变调路径交叉回原声；host cargo check 与 cargo ndk arm64 release 通过；产物依赖 libc++_shared.so，用 --link-libcxx-shared 一并放入 jniLibs。听感待真机。",
+      "result_ref": "docs/development/dj-engine-station-plan.md#2",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:37:38+08:00"
+    },
+    {
+      "item_id": "VALIDATE-BUILD",
+      "title": "稳定批次验收：compileDebugKotlin、cargo check、cargo ndk 三 ABI、打包一次",
+      "source_ref": "docs/development/dj-engine-station-plan.md#4",
+      "contract_ref": null,
+      "depends_on": [
+        "ENGINE-TEMPO",
+        "ENGINE-ANCHOR",
+        "ENGINE-GATE",
+        "ENGINE-LOUDNESS",
+        "ENGINE-PERCUSSIVE",
+        "ENGINE-METER",
+        "ENGINE-LOOPBED",
+        "STATION-BUILD",
+        "STATION-PLAYBACK",
+        "STATION-SCHEDULE",
+        "STATION-UI",
+        "ENGINE-STRETCH"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：compileDebugKotlin、host cargo check 通过；cargo ndk 三 ABI（--link-libcxx-shared，含 libc++_shared.so）写入 jniLibs；assembleRelease 产出签名 APK 0.4.11/40（17.5MB，apksigner 校验通过，lib/arm64-v8a 含 libc++_shared.so 1.37MB + libpipo_native_bridge.so 7.5MB）。真机听感/构建耗时/流量由用户验证。",
+      "result_ref": "android-native/app/build/outputs/apk/release/app-release.apk",
+      "audit_ref": null,
+      "updated_at": "2026-10-27T18:43:32+08:00"
+    },
+    {
+      "item_id": "CHAT-REMIX-RESUME",
+      "title": "自然重试继续同一段 Mixtape",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/agent/runtime/AgentToolLoop.kt",
+      "contract_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "完成本机自然重试与安全负例验证。",
+      "result_ref": "output/mixtape-remix-20261106/auth/after.txt",
+      "audit_ref": null,
+      "updated_at": "2026-11-06T21:47:22+08:00"
+    },
+    {
+      "item_id": "CHAT-REMIX-EFFECTS",
+      "title": "独立片段音频处理和候选分析",
+      "source_ref": "android-native/native-bridge/src/audio/stem_edit.rs",
+      "contract_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "depends_on": [
+        "CHAT-REMIX-RESUME"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成原生声部编辑、Kotlin 工具接线及本机效果验证。",
+      "result_ref": "output/mixtape-remix-20261106/effects/host-validation.txt",
+      "audit_ref": null,
+      "updated_at": "2026-11-06T21:53:28+08:00"
+    },
+    {
+      "item_id": "CHAT-REMIX-WORKBENCH",
+      "title": "聊天 AI 控制剪辑、融合、验证和发布",
+      "source_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "contract_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "depends_on": [
+        "CHAT-REMIX-EFFECTS"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已通过自然续调、跨进程恢复、失败记录保留及曲序发布验证。",
+      "result_ref": "output/mixtape-remix-20261106/workbench/host-check.txt",
+      "audit_ref": null,
+      "updated_at": "2026-11-06T22:06:46+08:00"
+    },
+    {
+      "item_id": "CHAT-REMIX-BRIDGE",
+      "title": "编辑音符并生成局部过桥素材",
+      "source_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "contract_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "depends_on": [
+        "CHAT-REMIX-WORKBENCH"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已通过合成参数、实际分轨混入及真实曲目 A/B 渲染验证。",
+      "result_ref": "output/mixtape-remix-20261106/listening/qiuniang-bumiao-host-audio.json",
+      "audit_ref": null,
+      "updated_at": "2026-11-06T22:08:20+08:00"
+    },
+    {
+      "item_id": "CHAT-REMIX-ACCEPT",
+      "title": "本机对话和真实音频回归及 Release 交付",
+      "source_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "contract_ref": "docs/development/dj-engine-station-plan.md#17-对话-mixtape-制作工作台",
+      "depends_on": [
+        "CHAT-REMIX-BRIDGE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成真实音源融合、本机回归与签名 APK 验证，交付试混样片。",
+      "result_ref": "output/mixtape-remix-20261106/release/artifact-verification.txt",
+      "audit_ref": null,
+      "updated_at": "2026-11-06T22:19:56+08:00"
+    },
+    {
+      "item_id": "PRO-TOOL-FEEDBACK",
+      "title": "所有现有与新增 AI 工具的明确失败原因、修复动作和真实状态",
+      "source_ref": "docs/development/pro-music-production-plan.md#tool-feedback",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-PROJECT",
+      "title": "独立 SongProject、tempo/拍号、轨道/片段、修订与 undo/redo",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": "docs/development/pro-music-production-plan.md#project-contract",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-WORKER",
+      "title": "本地工作站、作业队列、断线重连、取消/重试、资源预算和配对",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-PROJECT"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-CAPABILITIES",
+      "title": "已安装工具/模型/插件能力探测和结构化 Agent 工具",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-WORKER",
+        "PRO-TOOL-FEEDBACK"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-INGEST",
+      "title": "本地音频/MIDI/采样导入、统一解码、源文件身份与波形",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-PROJECT",
+        "PRO-WORKER"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-LIBRARY",
+      "title": "素材库、标签、BPM/调性/音色检索、收藏和预听",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INGEST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-REAPER",
+      "title": "受控 Lua/ReaScript 适配器、轨道/片段/MIDI/FX/保存映射",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-a",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-CAPABILITIES",
+        "PRO-INGEST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-ANALYSIS",
+      "title": "整曲 BPM、拍点、调性、和弦候选、段落、人声/静音及响度",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INGEST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-SEPARATION",
+      "title": "Audio Separator worker、模型目录、整曲及区间分轨",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-CAPABILITIES",
+        "PRO-INGEST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-STEM-EDIT",
+      "title": "独立人声/鼓/贝斯/other 音轨、静音/独奏、替换与重组",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-SEPARATION"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-SLICES",
+      "title": "瞬态/拍点/等分/歌词候选/手工切片、重复/倒放/重排",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-ANALYSIS",
+        "PRO-STEM-EDIT"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-SAMPLER",
+      "title": "MIDI 映射采样器、one-shot/loop/gate、包络、音高、choke group",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-SLICES",
+        "PRO-MIDI",
+        "PRO-INSTRUMENTS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-WARP",
+      "title": "任意片段保调变速/移调、局部 warp marker、后端选择",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INGEST",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-REPAIR",
+      "title": "静音清理、DC/爆音检测、降噪/去齿/去嗡声及可逆修复",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-b",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-STEM-EDIT",
+        "PRO-METERING"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-MIDI",
+      "title": "MIDI 导入导出、钢琴卷帘数据、音阶/移调、量化、swing、人性化、CC/滑音",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-PROJECT",
+        "PRO-INGEST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-TRANSCRIPTION",
+      "title": "Basic Pitch 转录、人声/单乐器分轨到音符、阈值与人工纠错",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-SEPARATION",
+        "PRO-MIDI",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-INSTRUMENTS",
+      "title": "内置和工作站乐器注册、真实 MIDI-to-audio、预设/状态",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-MIDI",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-DRUMS",
+      "title": "鼓组/步进节奏、fill、break、groove、力度/微时序和 bass duck 目标",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INSTRUMENTS",
+        "PRO-ANALYSIS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-HARMONY",
+      "title": "和弦进行、声部连接、贝斯、旋律、对位/回答句、音域约束",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INSTRUMENTS",
+        "PRO-ANALYSIS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-ARRANGEMENT",
+      "title": "前奏/主歌/预副歌/副歌/桥段/间奏/尾奏、重复与变化、能量曲线",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-DRUMS",
+        "PRO-HARMONY",
+        "PRO-SLICES",
+        "PRO-WARP"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-INTERCHANGE",
+      "title": "REAPER 工程映射、通用 WAV/MIDI/切片清单，供 Ableton/Simpler 等接续",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-c",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-MIDI",
+        "PRO-SLICES",
+        "PRO-EXPORT"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-RECORDING",
+      "title": "录音轨、count-in、循环录音、take 管理、延迟偏移元数据",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INGEST",
+        "PRO-PROJECT"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-VOCALS",
+      "title": "多 take comp、人声时间/音高修整、呼吸与齿音控制、双轨/和声层",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-RECORDING",
+        "PRO-SLICES",
+        "PRO-WARP",
+        "PRO-TRANSCRIPTION",
+        "PRO-MIX-FX"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-PLUGIN-HOST",
+      "title": "Pedalboard、VST3/AU 插件扫描、白名单进程、预设与状态恢复",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INSTRUMENTS",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-ROUTING",
+      "title": "轨道/总线/发送返回、sidechain、声像、增益、延迟补偿",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-PROJECT",
+        "PRO-INSTRUMENTS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-MIX-FX",
+      "title": "EQ、压缩、gate、de-esser、混响、延迟、饱和、立体声与 limiter",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-ROUTING",
+        "PRO-PLUGIN-HOST"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-AUTOMATION",
+      "title": "音量/声像/FX 参数包络、节点/曲线、段落复制",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-MIX-FX",
+        "PRO-PROJECT"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-FREEZE",
+      "title": "音轨 freeze/unfreeze、局部重渲染、尾音、素材缓存",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-d",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-AUTOMATION",
+        "PRO-REAPER"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-PREVIEW",
+      "title": "指定小节/声部/版本试听、循环、原声对比、等响 A/B",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-e",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-ROUTING",
+        "PRO-METERING"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-METERING",
+      "title": "FFmpeg ebur128/astats、LUFS/真峰值/LRA/RMS/DC/静音/相关性",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-e",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-INGEST",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-MASTERING",
+      "title": "可调目标响度/真峰值、两遍归一化、limiter、采样率/位深与 dither",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-e",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-METERING",
+        "PRO-MIX-FX"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-EXPORT",
+      "title": "整曲、分轨、伴奏、人声版、MIDI、工程包及版本说明",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-e",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-MASTERING",
+        "PRO-ARRANGEMENT",
+        "PRO-MIDI"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-PORTABILITY",
+      "title": "collect media、相对路径、缺插件恢复、工程归档与恢复",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-e",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-EXPORT",
+        "PRO-FREEZE"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-AGENT-PLAN",
+      "title": "制作简报、参考范围、段落/声部计划、预算和分步执行",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-CAPABILITIES",
+        "PRO-ARRANGEMENT",
+        "PRO-EXPORT",
+        "PRO-PREVIEW"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-AGENT-REVISE",
+      "title": "基于真实试听产物的修订、受限候选比较、停止条件",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-AGENT-PLAN",
+        "PRO-AUTOMATION",
+        "PRO-PREVIEW"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-AUDIO-REVIEW",
+      "title": "渲染音频送分析适配器、时段定位、用户试听反馈",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": "docs/development/pro-music-production-plan.md#tool-contract",
+      "depends_on": [
+        "PRO-PREVIEW",
+        "PRO-CAPABILITIES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-PREFERENCES",
+      "title": "项目内 A/B 偏好、保留理由、参考音频对照",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-AGENT-REVISE",
+        "PRO-AUDIO-REVIEW"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-UI-PROJECT",
+      "title": "工程入口、版本、素材、连接状态和作业进度",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-PROJECT",
+        "PRO-WORKER"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-UI-EDITORS",
+      "title": "波形/轨道时间线、钢琴卷帘、鼓格、混音台及人声 take 编辑",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-UI-PROJECT",
+        "PRO-MIDI",
+        "PRO-SLICES",
+        "PRO-MIX-FX",
+        "PRO-PREVIEW"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "当前源码/静态交付已完成；实际运行、外部模型/插件与听感边界见工作站 README。",
+      "result_ref": "services/music-studio/README.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T13:05:58+08:00"
+    },
+    {
+      "item_id": "PRO-DELIVERY",
+      "title": "代表作品闭环、受影响回归、能力清单和使用说明",
+      "source_ref": "docs/development/pro-music-production-plan.md#phase-f",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-PROJECT",
+        "PRO-WORKER",
+        "PRO-CAPABILITIES",
+        "PRO-INGEST",
+        "PRO-LIBRARY",
+        "PRO-REAPER",
+        "PRO-ANALYSIS",
+        "PRO-SEPARATION",
+        "PRO-STEM-EDIT",
+        "PRO-SLICES",
+        "PRO-SAMPLER",
+        "PRO-WARP",
+        "PRO-REPAIR",
+        "PRO-MIDI",
+        "PRO-TRANSCRIPTION",
+        "PRO-INSTRUMENTS",
+        "PRO-DRUMS",
+        "PRO-HARMONY",
+        "PRO-ARRANGEMENT",
+        "PRO-INTERCHANGE",
+        "PRO-RECORDING",
+        "PRO-VOCALS",
+        "PRO-PLUGIN-HOST",
+        "PRO-ROUTING",
+        "PRO-MIX-FX",
+        "PRO-AUTOMATION",
+        "PRO-FREEZE",
+        "PRO-PREVIEW",
+        "PRO-METERING",
+        "PRO-MASTERING",
+        "PRO-EXPORT",
+        "PRO-PORTABILITY",
+        "PRO-AGENT-PLAN",
+        "PRO-AGENT-REVISE",
+        "PRO-AUDIO-REVIEW",
+        "PRO-PREFERENCES",
+        "PRO-UI-PROJECT",
+        "PRO-UI-EDITORS"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：本地真实工具链生成原创及中英双来源采样作品；运行修复已复测，母带/分轨/MIDI/工程包已交付。实际验证边界见 README。",
+      "result_ref": "services/music-studio/README.md#本批验证与未验证项",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T14:32:25+08:00"
+    },
+    {
+      "item_id": "PRO-CHAT-MIXTAPE",
+      "title": "聊天内工作站 Mixtape：自动素材、持久续作、试听播放与对话修改",
+      "source_ref": "docs/development/pro-music-production-plan.md#chat-mixtape",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-DELIVERY"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成聊天工具自主调用接线、素材传递、持久续作及试听播放卡；本地 HTTP、源码复核及签名 Release APK 核验通过。手机和模型端运行边界见 README。",
+      "result_ref": "services/music-studio/README.md#聊天-mixtape-接通2026-11-09",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T16:44:33+08:00"
+    },
+    {
+      "item_id": "PRO-ANDROID-STUDIO",
+      "title": "专业制作工具 Android 本地执行与聊天闭环",
+      "source_ref": "docs/development/pro-music-production-plan.md#android-local-studio",
+      "contract_ref": null,
+      "depends_on": [
+        "PRO-CHAT-MIXTAPE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机本地工具、工程/作业、聊天默认路由和版本交付已实现；源码审查、arm64原生及签名APK构建核验通过。设备运行、性能和听感边界见README。",
+      "result_ref": "services/music-studio/README.md#android-手机本地制作2026-11-09",
+      "audit_ref": null,
+      "updated_at": "2026-11-09T17:20:23+08:00"
+    }
+  ],
+  "updated_at": "2026-11-09T17:20:23+08:00"
+}

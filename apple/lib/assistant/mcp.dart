@@ -145,7 +145,7 @@ class _AssistantMcp {
     final response = request.response;
     response.headers.set('cache-control', 'no-store');
     var admitted = false;
-    final scope = owner._accountScope;
+    final session = _toolSession;
     try {
       final requestedHost = request.headers.value('host');
       final origin = request.headers.value('origin');
@@ -203,8 +203,17 @@ class _AssistantMcp {
         response.write(jsonEncode(_mcpError(null, -32700, 'Parse error')));
         return;
       }
-      final result = await _handle(data, request, token, scope);
-      if (owner._accountScope != scope) {
+      bool valid() =>
+          _server != null &&
+          _token == token &&
+          identical(session, _toolSession) &&
+          owner._accountScope == entryFactsPreferenceKey(owner.app);
+      if (!valid()) {
+        response.statusCode = HttpStatus.conflict;
+        return;
+      }
+      final result = await _handle(data, request, valid);
+      if (!valid()) {
         response.statusCode = HttpStatus.conflict;
         return;
       }
@@ -240,8 +249,7 @@ class _AssistantMcp {
   Future<Json?> _handle(
     Object? data,
     HttpRequest request,
-    String token,
-    String scope,
+    bool Function() valid,
   ) async {
     final rpc = _json(data);
     final method = _string(rpc['method']);
@@ -311,15 +319,10 @@ class _AssistantMcp {
         if (params['arguments'] != null && params['arguments'] is! Map) {
           return _mcpError(id, -32602, 'Invalid arguments');
         }
-        if (_server == null ||
-            _token != token ||
-            owner._accountScope != scope) {
-          return _mcpError(id, -32000, 'Authorization changed');
-        }
         Json receipt;
         final quick = _quick[name];
         if (quick != null && quick.validates(args)) {
-          receipt = await _callQuick(name, args, token, scope);
+          receipt = await _callQuick(name, args, valid);
         } else {
           final internal = name.startsWith('pipo_') ? name.substring(5) : '';
           final tool = _taskOnlyTools.contains(internal)
@@ -333,13 +336,10 @@ class _AssistantMcp {
             internal,
             args,
             userText: source,
-            valid: () =>
-                _server != null &&
-                _token == token &&
-                owner._accountScope == scope,
+            valid: valid,
           );
         }
-        if (_server != null) {
+        if (valid()) {
           _publish(receipt['ok'] == false ? '未完成 · $name' : '已响应 · $name');
         }
         result = {
@@ -384,16 +384,9 @@ class _AssistantMcp {
     };
   }
 
-  Future<Json> _callQuick(
-    String name,
-    Json args,
-    String token,
-    String scope,
-  ) async {
+  Future<Json> _callQuick(String name, Json args, bool Function() valid) async {
     final app = owner.app;
     final tools = _toolSession;
-    bool valid() =>
-        _server != null && _token == token && owner._accountScope == scope;
     switch (name) {
       case 'pipo_now_playing':
         return tools.call('playback_tool', {'operation': 'state'});
@@ -410,7 +403,10 @@ class _AssistantMcp {
           'query': request,
           'exact_match': true,
         }, valid: valid);
-        final track = tools.found.values
+        if (songs['ok'] != true) return songs;
+        final track = _storedObjects(songs['tracks'])
+            .map((row) => tools.found[_string(row['key'])])
+            .whereType<Track>()
             .where(
               (track) =>
                   _normalized(track.title) == _normalized(query) &&
@@ -418,9 +414,7 @@ class _AssistantMcp {
                       _normalized(track.artist).contains(_normalized(artist))),
             )
             .firstOrNull;
-        if (track == null) {
-          return songs['ok'] == false ? songs : _failed('没有找到匹配的歌曲。');
-        }
+        if (track == null) return _failed('没有找到匹配的歌曲。');
         return tools.call('playback_tool', {
           'operation': app.current == null ? 'play' : 'insert',
           'track_key': track.key,

@@ -13,12 +13,16 @@ class _LyricsView extends StatefulWidget {
     required this.visible,
     required this.hdrActive,
     this.centered = false,
+    this.focus = 0,
+    this.typeWindow = 1,
+    this.foregroundDisc,
   });
 
   final Pipo app;
   final List<_Lyric> lines;
   final _CoverPalette palette;
-  final double rowReveal;
+  final double rowReveal, focus, typeWindow;
+  final Rect? foregroundDisc;
   final bool translation, horizontal, loading, visible, hdrActive, centered;
 
   @override
@@ -34,6 +38,10 @@ class _LyricsViewState extends State<_LyricsView>
   late ValueNotifier<int> _clock;
   List<_LyricSlot> _slots = [];
   Object? _measureKey;
+  late double _typeWindow = widget.typeWindow;
+  Rect? _maskedDisc;
+  List<List<double>> _discRings = const [];
+  late bool _hdrEligible;
   Set<_LyricSlot> _painted = {};
   final _expansions = <(int, int)>[];
   bool _clockRunning = false;
@@ -43,7 +51,10 @@ class _LyricsViewState extends State<_LyricsView>
   int _translationAt = -1000;
   bool _reduced = false;
 
-  double _height = 0, _anchor = 0, _offset = 0, _target = 0;
+  double _height = 0, _offset = 0, _target = 0;
+  // Phone and desktop both follow the first visible row. Focus only reveals
+  // more of the rows below it as the disc descends.
+  double get _anchor => widget.centered ? 0 : (widget.horizontal ? 8 : 37);
   final _cascade = _LyricCascade();
   var _timeline = _LyricTimeline(const []);
   Map<int, double> _held = const {};
@@ -101,7 +112,7 @@ class _LyricsViewState extends State<_LyricsView>
       _timing?.removeListener(_onLyricTiming);
       _timing = timing?..addListener(_onLyricTiming);
     }
-    timing?._sync(widget.lines);
+    timing?._sync(widget.loading ? null : widget.lines);
   }
 
   void _onLyricTiming() {
@@ -194,7 +205,7 @@ class _LyricsViewState extends State<_LyricsView>
         discontinuity || selectedSeek || (value - _rawPosition).abs() > 750;
     _media = value;
     _mediaAt = now;
-    if (_macPlayer &&
+    if (widget.centered &&
         _macSeekSlot >= 0 &&
         (jump || (value - _macSeekAudioStart(_macSeekSlot)).abs() <= 80)) {
       _macSeekAcknowledged = true;
@@ -213,7 +224,7 @@ class _LyricsViewState extends State<_LyricsView>
         _fadeUntil = now + 260;
         _updateTicker();
       }
-      _follow(now, direct: !_macPlayer && jump, jumped: jump);
+      _follow(now, direct: !widget.centered && jump, jumped: jump);
       if (reflowed || previous != _active) {
         setState(() {});
       } else {
@@ -302,17 +313,19 @@ class _LyricsViewState extends State<_LyricsView>
         _holdUntil = now + 3000;
       }
     }
-    if (!_dragging && _fling == null && _holdUntil > 0 && now >= _holdUntil) {
+    final holdExpired =
+        !_dragging && _fling == null && _holdUntil > 0 && now >= _holdUntil;
+    if (holdExpired) {
       _holdUntil = 0;
       if (widget.centered) _fadeUntil = now + 260;
-      if (!_macPlayer) _active = -1;
+      if (!widget.centered) _active = -1;
       _follow(now, returning: true);
     }
     if (_holdUntil == 0 &&
         !_dragging &&
         _fling == null &&
         _macSeekSlot < 0 &&
-        !(_macPlayer && _transition && !_cascade.active)) {
+        !(widget.centered && _transition && !_cascade.active)) {
       _follow(now);
     }
     if (_transition &&
@@ -320,7 +333,7 @@ class _LyricsViewState extends State<_LyricsView>
             ? _cascade.settled(now)
             : now - _transitionAt >=
                   _transitionDuration +
-                      (_macPlayer
+                      (widget.centered
                           ? _manualTail
                           : _stagger
                           ? 240
@@ -339,7 +352,8 @@ class _LyricsViewState extends State<_LyricsView>
       _macSeekSlot = -1;
       _follow(now, jumped: true);
     }
-    if (reflowed ||
+    if (holdExpired ||
+        reflowed ||
         layoutMoving ||
         _transition ||
         oldAnchor != _active ||
@@ -356,7 +370,7 @@ class _LyricsViewState extends State<_LyricsView>
       (_slots.lastOrNull?.top ?? 0) + (widget.centered ? 0 : _height * .35);
 
   int _focusAt(int position) {
-    if (_macPlayer) return _timeline.follow(position).slot;
+    if (widget.centered) return _timeline.follow(position).slot;
     if (_slots.isEmpty) return -1;
     var low = 0, high = _slots.length;
     while (low < high) {
@@ -372,7 +386,7 @@ class _LyricsViewState extends State<_LyricsView>
 
   double _trackOffset(int index, int now) {
     if (_cascade.active) return _cascade.offset(index, now);
-    if (_macPlayer) {
+    if (widget.centered) {
       final held = _held[index] ?? 0;
       if (!_transition) return _offset + held;
       double eased(double elapsed) {
@@ -414,7 +428,7 @@ class _LyricsViewState extends State<_LyricsView>
     bool jumped = false,
   }) {
     final target = _focusAt(_position);
-    if (_macPlayer) {
+    if (widget.centered) {
       if (target < 0 ||
           _dragging ||
           _fling != null ||
@@ -544,7 +558,7 @@ class _LyricsViewState extends State<_LyricsView>
   }
 
   void _startBrowse([int? selected]) {
-    if (_macPlayer) {
+    if (widget.centered) {
       _holdRows(_now, selected);
       _macSeekSlot = -1;
     } else {
@@ -567,7 +581,7 @@ class _LyricsViewState extends State<_LyricsView>
     _pendingSeek = index;
     _confirmUntil = now + 2800;
     _holdUntil = now + (browsing ? 2800 : 300);
-    if (_macPlayer) _holdUntil = math.max(oldHoldUntil, _holdUntil);
+    if (widget.centered) _holdUntil = math.max(oldHoldUntil, _holdUntil);
     setState(() {});
     _updateTicker();
   }
@@ -587,7 +601,7 @@ class _LyricsViewState extends State<_LyricsView>
     final line = _slots[index].line;
     if (line.interlude) return;
     final now = _now;
-    if (_macPlayer) {
+    if (widget.centered) {
       final audioStart = _macSeekAudioStart(index);
       final current = _timeline.current(_position);
       final previewingNext =
@@ -671,13 +685,26 @@ class _LyricsViewState extends State<_LyricsView>
     return true;
   }
 
-  void _measure(BoxConstraints box, TextScaler scaler) {
-    final font = widget.centered
+  void _measure(BoxConstraints box, TextScaler scaler, double density) {
+    final phone = widget.centered && !_macPlayer;
+    final portraitPhone = phone && !widget.horizontal;
+    // Keep the current line breaks and glyph atlases while the disc moves.
+    // Only font size uses the unobstructed height above the disc.
+    if (phone && (widget.focus == 0 || widget.focus == 1)) {
+      _typeWindow = widget.typeWindow;
+    }
+    final typeHeight = box.maxHeight * (phone ? _typeWindow : 1);
+    final inset = portraitPhone ? 24.0 : 0.0;
+    final available = math.max(1.0, box.maxWidth - 2 * inset);
+    final font = widget.centered && _macPlayer
         ? math.min(box.maxWidth / 13.5, box.maxHeight / 16.2).clamp(20.0, 40.0)
-        : _macPlayer
-        ? math.min(box.maxWidth / 12.7, box.maxHeight / 14.0).clamp(25.0, 36.0)
-        : math.min(box.maxWidth / 10, box.maxHeight / 6).clamp(28.0, 34.0) *
+        : math.min(available / 10, typeHeight / 6).clamp(28.0, 34.0) *
               (widget.horizontal ? .88 : 1.0);
+    // The focused line can grow into the phone's side gutters. Reserve only
+    // the native two-pixel edge guard, without subtracting the zoom twice.
+    final lineWidth = phone
+        ? math.min(available, (available + inset - 2 / density) / 1.05)
+        : (box.maxWidth - 4) / 1.05;
     final artist = widget.centered ? _app.current?.artist ?? '' : '';
     final key = (
       _desktopLines,
@@ -685,6 +712,7 @@ class _LyricsViewState extends State<_LyricsView>
       box.maxWidth,
       box.maxHeight,
       font,
+      lineWidth,
       scaler,
       !widget.centered && widget.translation,
       widget.horizontal,
@@ -695,21 +723,9 @@ class _LyricsViewState extends State<_LyricsView>
     _height = box.maxHeight;
     final padding = widget.centered
         ? (box.maxHeight * .044).clamp(9.0, 31.0)
-        : _macPlayer
-        ? (box.maxHeight * .032).clamp(12.0, 28.0)
         : widget.horizontal
         ? 6.0
         : 7.75;
-    _anchor = widget.centered
-        ? 0
-        : _macPlayer
-        ? math.max(
-            0.0,
-            box.maxHeight * .34 - padding - scaler.scale(font) * .60,
-          )
-        : widget.horizontal
-        ? 8
-        : 37;
     final replacement = <_LyricSlot>[];
     _expansions.clear();
     _lastLayoutPosition = _position;
@@ -719,7 +735,7 @@ class _LyricsViewState extends State<_LyricsView>
           : _lineSwitch.transform(((_now - _enterAt) / 90).clamp(0.0, 1.0));
     }
     var top = 0.0;
-    final layoutLines = _macPlayer
+    final layoutLines = widget.centered
         ? identical(_timing?._document, widget.lines)
               ? _desktopLines
               : _LyricTimeline.layoutLines(_desktopLines, artist)
@@ -734,6 +750,8 @@ class _LyricsViewState extends State<_LyricsView>
         scaler,
         widget.translation,
         widget.centered,
+        lineWidth: lineWidth,
+        portraitPhone: portraitPhone,
       );
       if (widget.centered) {
         row.reflow(top, _position, _translationProgress);
@@ -747,7 +765,19 @@ class _LyricsViewState extends State<_LyricsView>
     }
     final previous = _slots;
     _slots = replacement;
-    if (_macPlayer) {
+    // Centered static lines never emit HDR glyphs. Include timed backing
+    // vocals and keep the separate iPad painter's static highlights.
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    _hdrEligible = widget.centered
+        ? _slots.any(
+            (slot) => slot.vocals.any(
+              (vocal) => vocal.text.selections.any(
+                (span) => !android || span.word.end > span.word.start,
+              ),
+            ),
+          )
+        : !android;
+    if (widget.centered) {
       _timeline = _LyricTimeline(replacement);
       _macSeekSlot = -1;
       _pendingSeek = -1;
@@ -856,8 +886,12 @@ class _LyricsViewState extends State<_LyricsView>
         if (box.maxHeight < 12 || box.maxWidth < 12) {
           return const SizedBox.shrink();
         }
-        _measure(box, scaler);
+        final density = MediaQuery.devicePixelRatioOf(context);
+        _measure(box, scaler, density);
         if (_slots.isEmpty) return const SizedBox.shrink();
+        // As on desktop, let the disc cover the text in paint order.
+        // Its bounding box would cut the exposed lines off on both sides.
+        final viewportHeight = box.maxHeight;
         final now = _now;
         final browsing = _dragging || _fling != null || _holdUntil > now;
         final rows = <(_LyricSlot, double, int)>[];
@@ -877,9 +911,9 @@ class _LyricsViewState extends State<_LyricsView>
         }
         for (var i = first; i < _slots.length; i++) {
           final slot = _slots[i];
-          if (slot.top > offset + box.maxHeight - _anchor + padding) break;
+          if (slot.top > offset + viewportHeight - _anchor + padding) break;
           final y = slot.top - _trackOffset(i, now) + _anchor;
-          if (y < box.maxHeight && y + slot.height > 0) rows.add((slot, y, i));
+          if (y < viewportHeight && y + slot.height > 0) rows.add((slot, y, i));
         }
         if (widget.centered) {
           final visible = rows.map((row) => row.$1).toSet();
@@ -890,16 +924,23 @@ class _LyricsViewState extends State<_LyricsView>
           }
           _painted = visible;
         }
-        final scale = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
-        final onMac = Theme.of(context).platform == TargetPlatform.macOS;
+        final scale = density.clamp(1.0, 2.5);
+        final onDesktop =
+            isDesktop || Theme.of(context).platform == TargetPlatform.macOS;
         final topFade = widget.centered
-            ? box.maxHeight * .05
-            : onMac
+            ? viewportHeight * .05
+            : onDesktop
             ? box.maxHeight * .12
             : widget.horizontal
             ? box.maxHeight * .05
             : math.min(box.maxHeight * .22, 38.0);
         const bottomFade = .10;
+        final hdrActive = widget.hdrActive && _hdrEligible;
+        final disc = hdrActive ? widget.foregroundDisc : null;
+        if (disc != _maskedDisc) {
+          _maskedDisc = disc;
+          _discRings = disc == null ? const [] : DiscPlane.playingRings(disc);
+        }
         final ink = CustomPaint(
           painter: _LyricsPainter(
             rows,
@@ -907,11 +948,12 @@ class _LyricsViewState extends State<_LyricsView>
             browsing,
             widget.palette,
             timeline: _timeline,
+            focusY: _anchor,
             entry: widget.rowReveal * _entry,
             selected: _selectedRow(now),
             readTime: () => (_position, _now),
             repaint: _repaint,
-            hdr: widget.hdrActive ? _hdr : null,
+            hdr: hdrActive ? _hdr : null,
             scale: scale,
             centered: widget.centered,
             animateFocus: widget.centered && !_reduced,
@@ -955,9 +997,10 @@ class _LyricsViewState extends State<_LyricsView>
             },
             child: PipoHdrLyrics(
               controller: _hdr,
-              active: widget.hdrActive && _entry >= .999,
+              active: hdrActive && _entry >= .999,
               fadeTop: topFade,
-              fadeBottom: box.maxHeight * bottomFade,
+              fadeBottom: viewportHeight * bottomFade,
+              discRings: _discRings,
               child: ShaderMask(
                 blendMode: BlendMode.dstIn,
                 shaderCallback: (rect) =>
@@ -978,7 +1021,7 @@ class _LyricsViewState extends State<_LyricsView>
                           top: math.max(0.0, y),
                           right: widget.centered ? slot.hitInset : 0,
                           height:
-                              math.min(box.maxHeight, y + slot.height) -
+                              math.min(viewportHeight, y + slot.height) -
                               math.max(0.0, y),
                           child: Semantics(
                             container: true,
@@ -998,9 +1041,9 @@ class _LyricsViewState extends State<_LyricsView>
             ),
           ),
         );
-        // A moving list of clipped button nodes can leave stale AX children
-        // on macOS. Give VoiceOver one stable lyrics element with seek actions.
-        if (!onMac) return viewport;
+        // A moving list of clipped buttons can leave stale accessibility
+        // nodes. Give desktop screen readers one stable element with seek actions.
+        if (!onDesktop) return viewport;
         final current = _active.clamp(0, _slots.length - 1);
         String spokenLine(int i) {
           final line = _slots[i].line;
@@ -1066,7 +1109,7 @@ class _LyricFragment {
   }) {
     final vocal = voice;
     final words = vocal?.words ?? const <_Word>[];
-    if (_macPlayer && vocal != null) {
+    if ((_macPlayer || alignment == TextAlign.center) && vocal != null) {
       final layout = _macLyricLayout(
         vocal.macText ?? text,
         vocal.macWords ?? words,
@@ -1157,12 +1200,12 @@ class _LyricFragment {
     color: Colors.white,
     fontFamily: 'InterDisplay',
     fontSize: font,
-    fontWeight: _macPlayer
+    fontWeight: _macPlayer || alignment == TextAlign.center
         ? _macLyricWeight(voice?.macText ?? text)
         : role == 0
         ? FontWeight.w700
         : FontWeight.w600,
-    height: 1.206,
+    height: !_macPlayer && alignment == TextAlign.center ? 1.2059624 : 1.206,
   );
 
   TextPainter _layout(Color tint) => TextPainter(
@@ -1208,18 +1251,23 @@ class _LyricSlot {
     this.padding,
     TextScaler scaler,
     bool translation,
-    bool centered,
-  ) {
+    bool centered, {
+    required double lineWidth,
+    required this.portraitPhone,
+  }) {
     if (line.interlude) {
       height = math.max(52, font * 1.206 + padding * 2);
       return;
     }
     if (centered) {
-      // Reserve space for the 1.05 focus scale without shifting the centre.
-      final contentWidth = math.max(1.0, (width - 4) / 1.05);
+      final contentWidth = math.max(1.0, lineWidth);
       for (final voice in [line, ...line.companions]) {
         final main = identical(voice, line);
-        final size = main ? font : font * 14 / 22;
+        final size = main
+            ? font
+            : portraitPhone
+            ? font * 22 / 34
+            : font * 14 / 22;
         _LyricFragment add(String text, double size, int role) {
           final fragment = _LyricFragment(
             text,
@@ -1238,10 +1286,20 @@ class _LyricSlot {
         vocals.add(
           _VocalLayout(
             add(voice.macText ?? voice.text, size, main ? 0 : 1),
-            voice.roman.isEmpty ? null : add(voice.roman, size * 15 / 22, 3),
+            voice.roman.isEmpty
+                ? null
+                : add(
+                    voice.roman,
+                    portraitPhone ? size * .64 : size * 15 / 22,
+                    3,
+                  ),
             voice.translation.isEmpty
                 ? null
-                : add(voice.translation, size * 13 / 22, 2),
+                : add(
+                    voice.translation,
+                    portraitPhone ? size * .54 : size * 13 / 22,
+                    2,
+                  ),
           ),
         );
       }
@@ -1278,6 +1336,7 @@ class _LyricSlot {
 
   final _Lyric line;
   final double width, font, padding;
+  final bool portraitPhone;
   double top;
   late double height;
   final vocals = <_VocalLayout>[];
@@ -1300,7 +1359,7 @@ class _LyricSlot {
         cursor,
         position,
         translation,
-        i == 1 ? font * 7.5 / 22 : 0,
+        i == 1 ? (portraitPhone ? 8 : font * 7.5 / 22) : 0,
       );
     }
     height = math.max(52, cursor + inset);
@@ -1337,6 +1396,7 @@ class _LyricsPainter extends CustomPainter {
     required this.centered,
     required this.animateFocus,
     required this.timeline,
+    required this.focusY,
     required this.entry,
     required this.selected,
     required Listenable repaint,
@@ -1351,7 +1411,7 @@ class _LyricsPainter extends CustomPainter {
   final double scale;
   final bool centered, animateFocus;
   final _LyricTimeline timeline;
-  final double entry;
+  final double focusY, entry;
   final int selected;
 
   @override

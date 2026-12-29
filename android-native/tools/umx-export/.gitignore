@@ -1,0 +1,4 @@
+.venv/
+torch_home/
+*.onnx
+*.wav

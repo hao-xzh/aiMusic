@@ -1,27 +1,40 @@
 package app.pipo.nativeapp.ui
 
+import android.app.Activity
+import android.os.Build
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.Window
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateTo
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.splineBasedDecay
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -40,6 +53,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -64,6 +78,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -71,6 +86,11 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextMeasurer
@@ -89,10 +109,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.pipo.nativeapp.R
 import app.pipo.nativeapp.data.LyricTiming
 import app.pipo.nativeapp.data.PipoLyricAlignment
@@ -104,19 +129,24 @@ import app.pipo.nativeapp.data.effectiveDurationMs
 import app.pipo.nativeapp.data.effectiveEndMs
 import app.pipo.nativeapp.data.timingPartsForProgress
 import app.pipo.nativeapp.playback.LyricPlaybackPositionProvider
+import java.util.WeakHashMap
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * 原生 AMLL 风歌词渲染器。
  *
  * 关键取舍：
  * - 不再用 LazyColumn 滚动歌词；所有行以绝对位移排布。自动切句使用快速临界阻尼跟随，
- *   缩短逐行延迟，并在快句重定向时延续速度、避免累计落后。
- * - 播放进度用稳定锚点 + Choreographer 帧外插，逐词动画不追 30Hz raw position。
+ *   各行延迟读取同一条运动轨迹，快句重定向时延续速度和未结束的位移。
+ * - 每个系统显示帧采样媒体时钟，进度条的位置仅在歌词停更时用于恢复。
  * - 单词颜色、上浮、慢词发光都在 draw 阶段读取同一时钟，不触发整列逐帧重组。
  */
 @Composable
@@ -162,37 +192,24 @@ internal fun AppleMusicLyricColumn(
     // 而在第一行仍有空间时提前折行。移动端 Apple profile 始终自然换行。
     naturalSyllableWrap: Boolean = false,
 ) {
+    // 手动翻词或等待二次点击时固定当前文档，回到自动跟随后再接入补齐的译文和时间轴。
+    var browsingDocument by remember(sessionId) { mutableStateOf<List<PipoLyricLine>?>(null) }
+    @Suppress("NAME_SHADOWING")
+    val lines = browsingDocument ?: lines
     val sessionKey = remember(sessionId, lines) { nativeLyricSessionKey(sessionId, lines) }
-    // 生产歌词页通过 provider 惰性读取播放器位置，positionMs 参数通常保持默认 0。
-    // 切歌后歌词异步回来会重建 session；若仍从参数 0 初始化，就会先创建一条 0ms
-    // 的视觉时钟，再在下一次 snapshotFlow 报告时跳到真实位置。直接从 provider
-    // 取得本 session 的起点，避免“歌词加载约一秒后重新接管一次”的启动校准。
-    val initialPositionMs = remember(sessionKey) {
-        (positionProvider?.invoke() ?: positionMs).coerceAtLeast(0L)
+    // 歌词异步补齐后从当前媒体位置起步，避免第一帧从 0ms 跳到正在演唱的行。
+    val initialPositionMs = remember(sessionKey, lines) {
+        val localMs = (positionProvider as? LyricPlaybackPositionProvider)?.localPositionMs ?: -1L
+        if (localMs >= 0L) localMs else (positionProvider?.invoke() ?: positionMs).coerceAtLeast(0L)
     }
-    val rawPositionState = rememberNativeRawPositionState(
-        fallbackPositionMs = positionMs,
-        positionProvider = positionProvider,
-        sessionKey = sessionKey,
-        initialPositionMs = initialPositionMs,
-    )
     // PlayerScreen 在不可见或尚未 ready 时通过现有 CompositionLocal 关掉画面运动；
     // 这只门禁歌词的逐帧视觉时钟，不改变播放器本身的播放状态或位置采样。
-    val motionPlaying = isPlaying && LocalCoverTransitionVisible.current
-    val clockState = rememberNativeLyricClockMs(
-        rawPositionState = rawPositionState,
-        positionProvider = positionProvider,
-        isPlaying = motionPlaying,
-        sessionKey = sessionKey,
-        initialRawPositionMs = initialPositionMs,
-    )
-    // 整列只保留一个 Apple TimeGroup 帧时钟。旧实现会为每个仍在唱/正在退场的行
-    // 各启动一条 withFrameNanos 循环；重叠歌词和慢词一多，同一帧会被重复推进、重复写 State。
-    // 所有逐词绘制共用下方同一套时钟规则，只收敛执行数量，不改变歌词源 timing 或切句参数。
-    val timeGroupClockState = clockState
+    val motionPlaying = isPlaying && LocalCoverTransitionVisible.current && LocalPlayerMotionEnabled.current
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val gestureScope = rememberCoroutineScope()
+    val durationScale = gestureScope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+    val animationsEnabled = durationScale > 0f
     val lyricPlanCache = remember(sessionKey) {
         NativeLyricPlanCache(maxEntries = NATIVE_PREPARED_LINE_CACHE_LIMIT)
     }
@@ -215,8 +232,9 @@ internal fun AppleMusicLyricColumn(
         return
     }
 
-    var containerWidthPx by remember(sessionKey) { mutableStateOf(0) }
-    var containerHeightPx by remember(sessionKey) { mutableStateOf(0) }
+    // onSizeChanged 在容器尺寸不变时不会因换歌词而重发，尺寸随布局而非文档保存。
+    var containerWidthPx by remember { mutableStateOf(0) }
+    var containerHeightPx by remember { mutableStateOf(0) }
     // 主体行高（不含译文，稳定）与译文完整高度（稳定）分开测量，
     // 让「切行滚动」与「译文展开」彻底解耦——译文展开不再经由整行 onSizeChanged
     // 反馈回 rowTop，从根上消除测量回路的一帧延迟造成的列表抽动。
@@ -262,28 +280,29 @@ internal fun AppleMusicLyricColumn(
     }
     val transProgress = transAnim.value.coerceAtLeast(0f)
     val transProgressState = rememberUpdatedState(transProgress)
-    val rowMetrics by remember(sessionKey, slotCount, estimatedRowHeightPx) {
+    // 主唱锚点只依赖主词测量。和声展开时仅刷新绘制坐标，不触发整列重新组合。
+    val mainPrefix by remember(sessionKey, timelineCache, estimatedRowHeightPx) {
+        derivedStateOf {
+            val prefix = FloatArray(nativeSlots.size + 1)
+            nativeSlots.forEachIndexed { index, slot ->
+                val estimate = if (slot is NativeLyricSlot.Line) estimatedRowHeightPx else 1
+                prefix[index + 1] = prefix[index] + (mainRowHeights[index] ?: estimate).coerceAtLeast(1)
+            }
+            prefix
+        }
+    }
+    val calculatedMetrics = remember(mainPrefix, sessionKey) {
         derivedStateOf {
             nativeRowMetrics(
-                slots = nativeSlots,
-                estimatedRowHeightPx = estimatedRowHeightPx,
-                transProgress = transProgressState.value,
-                mainRowHeights = mainRowHeights,
-                companionRowHeights = companionRowHeights,
-                transFullHeights = transFullHeights,
-                transMaxHeights = transMaxHeights,
+                mainPrefix, transProgressState.value, companionRowHeights, transFullHeights, transMaxHeights,
             )
         }
     }
-    // 手动拖动的焦点层只需在 draw/layout 阶段读取一次换算结果；同一帧内各行复用它，
-    // 避免每个可见行都重复从渲染坐标二分查找回基准坐标。
-    val rowMetricsState = rememberUpdatedState(rowMetrics)
-
-    fun rowHeight(index: Int): Int = rowMetrics.rowHeight(index)
-    fun renderTop(index: Int): Float = rowMetrics.renderTop(index)
-    // 基准坐标：剔除副词运行时高度与译文展开，仅由主词高度累加，
-    // scrollPosition 全程工作在此坐标系。
-    fun rowTopBase(index: Int): Float = rowMetrics.rowTopBase(index)
+    // 长寿命手势和回位协程始终读取最新计算器，避免在组合层订阅每一帧的副词高度。
+    val latestMetrics = rememberUpdatedState(calculatedMetrics)
+    val rowMetricsState = remember { derivedStateOf { latestMetrics.value.value } }
+    val rowMetrics by rowMetricsState
+    fun rowTopBase(index: Int): Float = mainPrefix[index.coerceIn(0, mainPrefix.lastIndex)]
     fun rowAnchor(index: Int): Float {
         val safeIndex = index.coerceIn(nativeSlots.indices)
         return rowTopBase(safeIndex)
@@ -299,47 +318,57 @@ internal fun AppleMusicLyricColumn(
         nativeTimelineSnapshot(
             lines = lines,
             cache = timelineCache,
-            // Apple Web updateCurrentIndex: currentPlaybackMillis + 250ms。
-            // 先用于当前行/滚动目标前瞻；当前行词级 TimeGroup 也在绘制层接同一提前量。
             playbackPositionMs = initialPositionMs,
         )
     }
+    val initialScrollSlotIdx = if (positionProvider != null || initialTimelineSnapshot.currentLineIndex < 0) {
+        // 前奏和间奏自占一行。用下一句的歌词行号反查会直接跳过三个点。
+        initialTimelineSnapshot.targetSlotIndex
+    } else {
+        slotForLine(activeLyricIndex)
+    }
+    val initialScrollCenter = rowAnchor(initialScrollSlotIdx)
+    val scrollPosition = remember(sessionKey) {
+        Animatable(initialScrollCenter)
+    }
     val timelineSnapshotState = remember(sessionKey, lines) { mutableStateOf(initialTimelineSnapshot) }
     val previousTimelinePositionMs = remember(sessionKey, lines) { longArrayOf(initialPositionMs) }
-    LaunchedEffect(sessionKey, lines, motionPlaying, clockState, rawPositionState) {
-        fun updateSnapshot(clockMs: Long) {
-            if (clockMs < previousTimelinePositionMs[0]) {
-                // 回退到和声尚未完全展开的位置时，释放虚拟窗口外的旧高度。
-                // 已唱过的和声保留占位，顺播和普通切行不再清理它们。
-                companionRowHeights.keys.filter { slotIndex ->
-                    val slot = nativeSlots.getOrNull(slotIndex) as? NativeLyricSlot.Line
-                    slot != null && lines[slot.lineIndex].companionLines.any {
-                        it.role == PipoLyricRole.Companion && clockMs < nativeBackgroundVocalStartMs(it)
-                    }
-                }.forEach { companionRowHeights.remove(it) }
-            }
-            previousTimelinePositionMs[0] = clockMs
-            val nextSnapshot = nativeTimelineSnapshot(
-                lines = lines,
-                cache = timelineCache,
-                playbackPositionMs = clockMs,
-            )
-            if (timelineSnapshotState.value !== nextSnapshot) {
-                timelineSnapshotState.value = nextSnapshot
-            }
-        }
-        if (!motionPlaying) {
-            // 暂停时歌词时钟不再推进；只在 seek 或媒体位置快照实际变化时重算。
-            snapshotFlow { rawPositionState.value }
-                .distinctUntilChanged()
-                .collect(::updateSnapshot)
-        } else {
-            while (isActive) {
-                updateSnapshot(clockState.value.toLong())
-                withFrameNanos { }
-            }
-        }
+    val follow = remember(sessionKey) { NativeScrollState(initialScrollSlotIdx, initialScrollCenter) }
+    var playbackDiscontinuity by remember(sessionKey) {
+        mutableStateOf((positionProvider as? LyricPlaybackPositionProvider)?.discontinuitySequence)
     }
+    var alignRevision by remember(sessionKey) { mutableLongStateOf(0L) }
+    val cascade = remember(sessionKey) { NativeScrollCascade() }
+    var lyricSeek by remember(sessionKey) { mutableStateOf<NativeLyricSeek?>(null) }
+    var manualScrollCenterPx by remember(sessionKey) { mutableFloatStateOf(Float.NaN) }
+    var manualVisualSlotIdx by remember(sessionKey) { mutableIntStateOf(-1) }
+    var manualHoldUntilMs by remember(sessionKey) { mutableLongStateOf(0L) }
+    var isUserDragging by remember(sessionKey) { mutableStateOf(false) }
+    var manualFlingVelocity by remember(sessionKey) { mutableFloatStateOf(0f) }
+    val isManualFlinging = manualFlingVelocity != 0f
+    var pendingSeekIdx by remember(sessionKey) { mutableIntStateOf(-1) }
+    var pendingSeekUntilMs by remember(sessionKey) { mutableLongStateOf(0L) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, sessionKey) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                // 系统打断手势时未必会送达松手回调。回前台后直接跟随当前句。
+                isUserDragging = false
+                manualFlingVelocity = 0f
+                manualHoldUntilMs = 0L
+                manualScrollCenterPx = Float.NaN
+                manualVisualSlotIdx = -1
+                pendingSeekIdx = -1
+                pendingSeekUntilMs = 0L
+                lyricSeek = null
+                cascade.clear()
+                follow.velocity = 0f
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    NativeLyricHighFrameRateRequest(active = motionPlaying)
     val timelineSnapshot by timelineSnapshotState
     val playbackActiveSlotIdx = timelineSnapshot.targetSlotIndex.coerceIn(nativeSlots.indices)
     val playbackActiveIdx = timelineSnapshot.targetIndex.coerceIn(lines.indices)
@@ -372,47 +401,17 @@ internal fun AppleMusicLyricColumn(
         baseAnchorYPx
     }
 
-    val initialActiveLyricIndex = if (positionProvider != null) {
-        initialTimelineSnapshot.targetIndex
-    } else {
-        activeLyricIndex
-    }
-    val initialScrollSlotIdx = slotForLine(initialActiveLyricIndex)
-    val initialScrollCenter = rowAnchor(initialScrollSlotIdx)
-    val scrollPosition = remember(sessionKey) {
-        Animatable(initialScrollCenter)
-    }
-    val scrollHistory = remember(sessionKey) {
-        NativeScrollMotionHistory(SystemClock.uptimeMillis(), initialScrollCenter)
-    }
-    val scrollVelocity = remember(sessionKey) { FloatArray(1) }
-    val playbackDiscontinuity = (positionProvider as? LyricPlaybackPositionProvider)?.discontinuitySequence
-    var lastScrollDiscontinuity by remember(sessionKey) { mutableStateOf(playbackDiscontinuity) }
-    var scrollFrame by remember(sessionKey) { mutableLongStateOf(0L) }
-    var staggerEnabled by remember(sessionKey) { mutableStateOf(false) }
-    var staggerFirstSlot by remember(sessionKey) { mutableIntStateOf(0) }
-    fun recordScrollFrame() {
-        scrollHistory.record(SystemClock.uptimeMillis(), scrollPosition.value)
-        scrollFrame += 1L
-    }
-    var lastScrollTargetIdx by remember(sessionKey) { mutableStateOf(playbackActiveSlotIdx) }
     var initialLayoutSettled by remember(sessionKey) { mutableStateOf(false) }
-    var lastLayoutAnchorIdx by remember(sessionKey) { mutableStateOf(layoutAnchorSlotIdx) }
-    var lastLayoutAnchorCenter by remember(sessionKey) { mutableFloatStateOf(Float.NaN) }
     val scrollTargetCenter = rowAnchor(playbackActiveSlotIdx)
-    val layoutAnchorCenter = rowAnchor(layoutAnchorSlotIdx)
-    val measuredRowCount = mainRowHeights.size
-    var manualScrollCenterPx by remember(sessionKey) { mutableFloatStateOf(Float.NaN) }
-    var manualVisualSlotIdx by remember(sessionKey) { mutableIntStateOf(-1) }
-    var manualHoldUntilMs by remember(sessionKey) { mutableLongStateOf(0L) }
-    var isUserDragging by remember(sessionKey) { mutableStateOf(false) }
-    // 两段式跳转：第一击“固定”该行（pendingSeekIdx 高亮 + 暂停跟随），第二击同一行才 seek。
-    var pendingSeekIdx by remember(sessionKey) { mutableStateOf(-1) }
-    var pendingSeekUntilMs by remember(sessionKey) { mutableLongStateOf(0L) }
+    val measuredRowCount = if (initialLayoutSettled) 0 else mainRowHeights.size
     // manualScrollActive 用 derivedStateOf 包裹：拖动中 manualScrollCenterPx 每帧变，但 isFinite()
     // 结果稳定，derivedState 只在「是否手动」真正切换时通知下游，避免每帧重组。
     val manualScrollActive by remember(sessionKey) {
         derivedStateOf { manualScrollCenterPx.isFinite() }
+    }
+    val holdDocument = manualScrollActive || isUserDragging || pendingSeekIdx >= 0
+    LaunchedEffect(sessionId, holdDocument) {
+        browsingDocument = if (holdDocument) lines else null
     }
     // 渲染中心（含译文偏移）：scrollPosition 工作在基准坐标、手动拖动用 1:1 渲染坐标。
     // 关键性能约束：只在 layout(offset) / draw(graphicsLayer) / 事件回调里调用本函数，
@@ -420,176 +419,34 @@ internal fun AppleMusicLyricColumn(
     fun renderCenterNow(): Float = manualScrollCenterPx.let { m ->
         if (m.isFinite()) m else scrollPosition.value + transOffsetForBase(scrollPosition.value)
     }
-    val manualBaseScrollCenterState = remember(sessionKey) {
-        derivedStateOf {
-            val renderCenter = manualScrollCenterPx
-            if (renderCenter.isFinite()) {
-                rowMetricsState.value.baseForRenderCenter(renderCenter)
-            } else {
-                Float.NaN
-            }
-        }
+    fun placeManualScrollAt(centerPx: Float) {
+        manualScrollCenterPx = centerPx
+        manualVisualSlotIdx = rowMetricsState.value.nearestRenderIndex(centerPx)
     }
-    fun rowScrollCenterNow(slotIndex: Int): Float {
-        if (!staggerEnabled || manualScrollActive || !motionPlaying) return renderCenterNow()
-        // 一帧一次采样；下方各行只延迟读取同一条轨迹，不创建各自的动画控制器。
-        @Suppress("UNUSED_VARIABLE") val frame = scrollFrame
-        val rank = (slotIndex - staggerFirstSlot).coerceAtLeast(0)
-        var delayMs = 0f
-        var stepMs = NATIVE_AUTO_SCROLL_STAGGER_STEP_MS
-        repeat(rank.coerceAtMost(8)) {
-            delayMs += stepMs
-            stepMs /= 1.05f
-        }
-        val center = scrollHistory.centerAt(
-            scrollHistory.latestTimeMs - delayMs.coerceAtMost(NATIVE_AUTO_SCROLL_STAGGER_MAX_MS.toFloat()).toLong(),
-        )
-        return center + transOffsetForBase(center)
-    }
-    // 首帧定位独立成 effect：容器与首屏行测量完成后，把滚动锚到当前目标并解锁入场。
-    // 关键：把"新行进入渲染窗口被测量(measuredRowCount 变化)"从下面的跟随 effect 的重启 key 里剥离。
-    // 否则每测量一行就重启一次跟随 effect、把切句滚动的 tween 打断重来、永远到不了目标，
-    // 滚动持续落后于当前句，十几行后当前句被推出屏幕 → 看起来"动画消失了"。
-    LaunchedEffect(sessionKey, containerHeightPx, measuredRowCount) {
-        if (initialLayoutSettled) return@LaunchedEffect
-        if (containerHeightPx <= 0 || measuredRowCount <= 0) return@LaunchedEffect
-        scrollPosition.snapTo(scrollTargetCenter)
-        initialLayoutSettled = true
-    }
-    LaunchedEffect(
-        sessionKey,
-        // 仅当"滚动目标"或"布局锚点"的实际位置变化时才重启跟随；新行(在当前句下方)被测量
-        // 不会改变 mainPrefix[当前句] → scrollTargetCenter/layoutAnchorCenter 不变 → 不重启。
-        scrollTargetCenter,
-        layoutAnchorCenter,
-        playbackActiveSlotIdx,
-        layoutAnchorSlotIdx,
-        containerHeightPx,
-        motionPlaying,
-        manualScrollActive,
-        isUserDragging,
-        manualHoldUntilMs,
-        playbackDiscontinuity,
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        if (manualScrollActive || isUserDragging || manualHoldUntilMs > now) {
-            staggerEnabled = false
-            scrollVelocity[0] = 0f
-            lastScrollTargetIdx = playbackActiveSlotIdx
-            lastLayoutAnchorIdx = layoutAnchorSlotIdx
-            lastLayoutAnchorCenter = layoutAnchorCenter
-            return@LaunchedEffect
-        }
-        if (!initialLayoutSettled) {
-            // 首帧定位由上面的 effect 负责；未定位前只记录基准、不做跟随。
-            lastScrollTargetIdx = playbackActiveSlotIdx
-            lastLayoutAnchorIdx = layoutAnchorSlotIdx
-            lastLayoutAnchorCenter = layoutAnchorCenter
-            return@LaunchedEffect
-        }
-        val previousIdx = lastScrollTargetIdx
-        val positionJumped = playbackDiscontinuity != lastScrollDiscontinuity
-        lastScrollDiscontinuity = playbackDiscontinuity
-        if (positionJumped) {
-            staggerEnabled = false
-            scrollVelocity[0] = 0f
-        }
-        val previousLayoutAnchorIdx = lastLayoutAnchorIdx
-        val previousLayoutAnchorCenter = lastLayoutAnchorCenter
-        lastScrollTargetIdx = playbackActiveSlotIdx
-        lastLayoutAnchorIdx = layoutAnchorSlotIdx
-        lastLayoutAnchorCenter = layoutAnchorCenter
-        val sameTargetLayoutShift =
-            previousIdx == playbackActiveSlotIdx &&
-                previousLayoutAnchorIdx == layoutAnchorSlotIdx &&
-                previousLayoutAnchorCenter.isFinite()
-        if (sameTargetLayoutShift) {
-            val layoutDelta = layoutAnchorCenter - previousLayoutAnchorCenter
-            if (kotlin.math.abs(layoutDelta) > 0.5f) {
-                scrollPosition.snapTo(scrollPosition.value + layoutDelta)
-                scrollHistory.shift(layoutDelta)
-            }
-        }
-        val targetIdx = playbackActiveSlotIdx.coerceIn(nativeSlots.indices)
-        val targetRowHeight = rowHeight(targetIdx).toFloat()
-        val targetRowTop = rowTopBase(targetIdx) + anchorYPx - scrollPosition.value
-        // 只有跨越整个渲染窗口的远距离跳转（例如 seek）才瞬移；正常相邻切句即使目标行
-        // 因长句暂时落在 viewport 外，也必须继续动画。旧逻辑只看 viewport，会从某个长句
-        // 开始连续 snap，用户看到的就是“播放到后面切句动画消失”。
-        val targetLineInvisible = containerHeightPx > 0 &&
-            (targetRowTop + targetRowHeight < 0f || targetRowTop > containerHeightPx.toFloat())
-        val animatedSlotRadius = if (containerHeightPx > 0) {
-            containerHeightPx / estimatedRowHeightPx.coerceAtLeast(1) + NATIVE_RENDER_WINDOW_BUFFER_ROWS
-        } else {
-            NATIVE_INITIAL_RENDER_RADIUS_LINES
-        }
-        val crossesUncomposedRange = kotlin.math.abs(targetIdx - previousIdx) > animatedSlotRadius
-        if (targetLineInvisible && crossesUncomposedRange) {
-            staggerEnabled = false
-            scrollPosition.snapTo(scrollTargetCenter)
-            return@LaunchedEffect
-        }
-        if (!motionPlaying) {
-            staggerEnabled = false
-            scrollPosition.stop()
-            return@LaunchedEffect
-        }
-        if (playbackActiveSlotIdx != previousIdx) {
-            val forward = playbackActiveSlotIdx > previousIdx && !positionJumped
-            if (forward && !staggerEnabled) {
-                val center = renderCenterNow()
-                staggerFirstSlot = nativeSlots.indices.firstOrNull {
-                    renderTop(it) + rowHeight(it) + anchorYPx > center
-                } ?: playbackActiveSlotIdx
-                scrollHistory.reset(SystemClock.uptimeMillis(), scrollPosition.value)
-            }
-            staggerEnabled = forward
-        }
-        scrollPosition.animateTo(
-            targetValue = scrollTargetCenter,
-            // 连续短句重定向时保留速度，避免每次重启 ease-in 的减速顿点。
-            animationSpec = spring(
-                dampingRatio = 1f,
-                stiffness = NATIVE_AUTO_SCROLL_STIFFNESS,
-                visibilityThreshold = 0.2f,
-            ),
-            initialVelocity = scrollVelocity[0],
-        ) {
-            scrollVelocity[0] = velocity
-            recordScrollFrame()
-        }
-        scrollVelocity[0] = 0f
-        if (staggerEnabled) {
-            val tailEnd = SystemClock.uptimeMillis() + NATIVE_AUTO_SCROLL_STAGGER_MAX_MS
-            while (isActive && SystemClock.uptimeMillis() < tailEnd) {
-                withFrameNanos { recordScrollFrame() }
-            }
-            staggerEnabled = false
-        }
+    fun rowBaseScrollCenterNow(slotIndex: Int): Float {
+        val center = scrollPosition.value
+        return cascade.centerFor(slotIndex, center)
     }
 
-    LaunchedEffect(manualHoldUntilMs, isUserDragging, scrollTargetCenter, playbackActiveSlotIdx) {
-        val waitMs = manualHoldUntilMs - SystemClock.elapsedRealtime()
-        if (waitMs > 0L || isUserDragging) {
-            delay(waitMs.coerceAtLeast(0L))
-        }
-        if (!isUserDragging && manualHoldUntilMs <= SystemClock.elapsedRealtime() && manualScrollCenterPx.isFinite()) {
-            // manualScrollCenterPx 是渲染坐标，换算回基准坐标后交给滚动动画 复位。
-            val startCenter = baseForRenderCenter(manualScrollCenterPx)
-            manualScrollCenterPx = Float.NaN
-            manualVisualSlotIdx = -1
-            scrollPosition.snapTo(startCenter)
-            scrollPosition.animateTo(
-                targetValue = scrollTargetCenter,
-                animationSpec = nativeScrollFollowAnimationSpec(),
-            )
-        }
+    fun rowRenderCenterNow(slotIndex: Int): Float {
+        val manual = manualScrollCenterPx
+        if (manual.isFinite()) return cascade.centerFor(slotIndex, manual)
+        val base = rowBaseScrollCenterNow(slotIndex)
+        if (slotIndex == playbackActiveSlotIdx) follow.placedCenter = base
+        return base + transOffsetForBase(base)
+    }
+
+    // 在放置阶段读取动画值。行顶只来自排版，切句不再把整列坐标系切换到另一行。
+    fun rowOffset(slotIndex: Int): IntOffset {
+        val metrics = rowMetricsState.value
+        val center = rowRenderCenterNow(slotIndex)
+        return IntOffset(0, (metrics.renderTop(slotIndex) + anchorYPx - center).roundToInt())
     }
 
     val lastSlotIndex = nativeSlots.lastIndex.coerceAtLeast(0)
     // derivedStateOf：拖动中每帧重算就近行，但只在「行号真正变化」时才通知下游（渲染窗口/焦点），
     // 把手动滚动的重组从「每帧」降到「每越过一行」；自动播放时它等于 targetIndex（切句才变）。
-    val visualActiveIdx by remember(sessionKey) {
+    val visualActiveIdx by remember(sessionKey, timelineCache) {
         derivedStateOf {
             val pa = timelineSnapshot.targetSlotIndex.coerceIn(nativeSlots.indices)
             val m = manualScrollCenterPx
@@ -631,6 +488,186 @@ internal fun AppleMusicLyricColumn(
     val preferredWindowStart = (visualActiveIdx - renderBehindRows).coerceAtLeast(0)
     val visibleEndIndex = (preferredWindowStart + renderWindowRows - 1).coerceAtMost(lastSlotIndex)
     val visibleStartIndex = (visibleEndIndex - renderWindowRows + 1).coerceAtLeast(0)
+    // 手势监听器可能跨越多个渲染窗口。保留触点和周围各行当前的实际位置。
+    val holdAtRow = rememberUpdatedState<(Int) -> Unit> { slotIndex ->
+        val center = rowRenderCenterNow(slotIndex)
+        cascade.hold(visibleStartIndex, visibleEndIndex, center, ::rowRenderCenterNow)
+        lyricSeek = null
+        placeManualScrollAt(center)
+    }
+    val playbackRate = (positionProvider as? LyricPlaybackPositionProvider)?.playbackSpeed
+        ?.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val connected = remember(timelineCache, playbackRate) { timelineCache.connectedPhrases(playbackRate) }
+    val inRun = connected[playbackActiveSlotIdx] ||
+        (playbackActiveSlotIdx > 0 && connected[playbackActiveSlotIdx - 1])
+    val tempo = if (inRun) maxOf(1.3f, playbackRate) else timelineCache.motionTempo(playbackActiveSlotIdx, playbackRate)
+    LaunchedEffect(sessionKey, containerHeightPx, measuredRowCount) {
+        if (initialLayoutSettled || containerHeightPx <= 0 || measuredRowCount <= 0) return@LaunchedEffect
+        scrollPosition.snapTo(scrollTargetCenter)
+        initialLayoutSettled = true
+    }
+    // 沿用旧版的单个 Animatable。媒体时钟只选句，滚动由 Compose 帧时钟独立跑到目标。
+    LaunchedEffect(
+        sessionKey, initialLayoutSettled, playbackActiveSlotIdx, scrollTargetCenter,
+        timelineSnapshot.staggerAnchorSlotIndex, playbackDiscontinuity, alignRevision,
+        motionPlaying, animationsEnabled, tempo, manualScrollActive, isUserDragging,
+    ) {
+        if (!initialLayoutSettled) return@LaunchedEffect
+        val previous = follow.slot
+        val previousTop = follow.top
+        val jumped = playbackDiscontinuity != follow.sequence
+        val align = alignRevision != follow.alignedRevision
+        follow.sequence = playbackDiscontinuity
+        follow.alignedRevision = alignRevision
+        follow.slot = playbackActiveSlotIdx
+        follow.top = scrollTargetCenter
+        if (manualScrollActive || isUserDragging) {
+            follow.velocity = 0f
+            return@LaunchedEffect
+        }
+        val distance = playbackActiveSlotIdx - previous
+        if (align || !motionPlaying || !animationsEnabled || kotlin.math.abs(distance) > baseRenderWindowRows) {
+            follow.velocity = 0f
+            cascade.clear()
+            scrollPosition.snapTo(scrollTargetCenter)
+            return@LaunchedEffect
+        }
+        if (distance == 0 && !jumped) {
+            // 同一句上方的测量变化只平移基准，不让当前句先掉下去再滚回来。
+            val delta = scrollTargetCenter - previousTop
+            if (kotlin.math.abs(delta) > 0.5f) scrollPosition.snapTo(scrollPosition.value + delta)
+        }
+        val from = scrollPosition.value
+        if (distance > 0 && !jumped && follow.openingReports < 6) {
+            follow.openingReports++
+            app.pipo.nativeapp.DiagnosticsLogStore.record(
+                area = "lyrics", event = "scroll_follow",
+                fields = mapOf(
+                    "session" to sessionKey, "mediaMs" to previousTimelinePositionMs[0],
+                    "fromSlot" to previous, "toSlot" to playbackActiveSlotIdx,
+                    "previousTargetPx" to previousTop.roundToInt(), "centerPx" to from.roundToInt(),
+                    "layerCenterPx" to follow.placedCenter.roundToInt(), "targetPx" to scrollTargetCenter.roundToInt(),
+                ),
+            )
+        }
+        if (jumped || distance < 0) {
+            follow.velocity = 0f
+            cascade.clear()
+        }
+        // 普通切句从离场行起算。对唱的两行保持同相，后续歌词依次跟进。
+        val lastSinging = timelineSnapshot.staggerAnchorSlotIndex
+        val anchor = if (lastSinging > playbackActiveSlotIdx) lastSinging else playbackActiveSlotIdx - 1
+        val stagger = !jumped && distance >= 0 && scrollTargetCenter > from + 0.5f
+        var lastCenter = from
+        var lastFrameMs = SystemClock.uptimeMillis()
+        scrollPosition.animateTo(
+            targetValue = scrollTargetCenter,
+            animationSpec = spring(
+                dampingRatio = 1f,
+                stiffness = NATIVE_AUTO_SCROLL_STIFFNESS * tempo * tempo,
+                visibilityThreshold = 0.2f,
+            ),
+            initialVelocity = follow.velocity,
+        ) {
+            // 快速改目标时 Animatable 会取消前一次请求，保留取消前最后一帧的速度。
+            follow.velocity = velocity
+            val now = SystemClock.uptimeMillis()
+            cascade.record(lastFrameMs, now, value - lastCenter, anchor, if (stagger) tempo else 0f)
+            lastCenter = value
+            lastFrameMs = now
+        }
+        follow.velocity = 0f
+        cascade.finish()
+    }
+
+    val clockState = rememberNativeLyricClockMs(
+        fallbackPositionMs = positionMs,
+        positionProvider = positionProvider,
+        isPlaying = motionPlaying,
+        sessionKey = sessionKey,
+        initialRawPositionMs = initialPositionMs,
+    ) { clockMs, sequence, realign ->
+        if (clockMs < previousTimelinePositionMs[0]) {
+            // 回听时释放尚未开始的和声占位。顺播不触碰已有测量结果。
+            companionRowHeights.keys.filter { slotIndex ->
+                val slot = nativeSlots.getOrNull(slotIndex) as? NativeLyricSlot.Line
+                slot != null && lines[slot.lineIndex].companionLines.any {
+                    it.role == PipoLyricRole.Companion && clockMs < nativeLineMainStartMs(it)
+                }
+            }.forEach { companionRowHeights.remove(it) }
+        }
+        previousTimelinePositionMs[0] = clockMs
+        if (sequence != playbackDiscontinuity) playbackDiscontinuity = sequence
+        if (realign) alignRevision++
+        val next = nativeTimelineSnapshot(lines, timelineCache, clockMs)
+        if (timelineSnapshotState.value !== next) timelineSnapshotState.value = next
+    }
+    val rawPositionState = remember(clockState) { derivedStateOf { clockState.value.toLong() } }
+
+    LaunchedEffect(sessionKey, manualHoldUntilMs, isUserDragging, isManualFlinging, manualScrollActive, lyricSeek) {
+        if (!manualScrollActive || isUserDragging || isManualFlinging) return@LaunchedEffect
+        val holdDeadline = manualHoldUntilMs
+        val request = lyricSeek
+        val waitMs = holdDeadline - SystemClock.elapsedRealtime()
+        if (waitMs > 0L) delay(waitMs)
+        fun browsingResumed(): Boolean =
+            isUserDragging || manualFlingVelocity != 0f || manualHoldUntilMs != holdDeadline || lyricSeek !== request
+        if (!browsingResumed() && manualScrollCenterPx.isFinite()) {
+            // 选句和回位只由浏览层定位，渲染窗口沿着屏幕位置移动，避免先跳回原播放行。
+            // 一次只追一个落点。定位中又切句时，交接后由自动跟随器从实际落点继续。
+            val startCenter = manualScrollCenterPx
+            val targetSlot = request?.slot ?: timelineSnapshotState.value.targetSlotIndex
+            val startSlot = rowMetricsState.value.nearestRenderIndex(startCenter)
+            // 跨多行时压缩延迟，防止行距被大幅拉开。向下回听时保持原有行距。
+            val speed = if (animationsEnabled) maxOf(2.5f, (targetSlot - startSlot).toFloat()) else 0f
+            var lastCenter = startCenter
+            var lastFrameMs = SystemClock.uptimeMillis()
+            if (cascade.hasHeldRows || kotlin.math.abs(rowMetricsState.value.renderTop(targetSlot) - startCenter) > 0.5f) {
+                AnimationState(initialValue = 0f).animateTo(
+                    targetValue = 1f,
+                    animationSpec = nativeScrollFollowAnimationSpec(),
+                ) {
+                    if (browsingResumed()) {
+                        cancelAnimation()
+                    } else {
+                        val target = rowMetricsState.value.renderTop(targetSlot)
+                        val center = startCenter + (target - startCenter) * value
+                        val now = SystemClock.uptimeMillis()
+                        cascade.releaseHold(value)
+                        cascade.record(lastFrameMs, now, center - lastCenter, startSlot, speed)
+                        placeManualScrollAt(center)
+                        lastCenter = center
+                        lastFrameMs = now
+                    }
+                }
+                if (browsingResumed()) return@LaunchedEffect
+                cascade.finish()
+            }
+            if (request != null && !browsingResumed()) {
+                // 播放端可能晚于手势确认。等到本次落点可见再交接，失败时也不会永久锁住列表。
+                withTimeoutOrNull(NATIVE_SEEK_HANDOFF_TIMEOUT_MS) {
+                    snapshotFlow {
+                        playbackDiscontinuity != request.sequence ||
+                            timelineSnapshotState.value.targetSlotIndex == request.slot ||
+                            kotlin.math.abs(rawPositionState.value - request.targetMs) <= NATIVE_CLOCK_BACKSTEP_MS
+                    }.first { it }
+                }
+            }
+            if (browsingResumed()) return@LaunchedEffect
+            val destination = timelineSnapshotState.value.targetSlotIndex
+            val handoff = if (kotlin.math.abs(destination - targetSlot) > baseRenderWindowRows) {
+                // 定位失败或期间发生了其它远跳，不能在已卸载的区间播放空白动画。
+                rowMetricsState.value.renderTop(destination)
+            } else manualScrollCenterPx
+            scrollPosition.snapTo(baseForRenderCenter(handoff))
+            if (browsingResumed()) return@LaunchedEffect
+            lyricSeek = null
+            manualHoldUntilMs = 0L
+            manualScrollCenterPx = Float.NaN
+            manualVisualSlotIdx = -1
+        }
+    }
+
     val previousLyricSlotIdx = if (hideRowsAboveAnchor && currentLineIdx > 0) {
         slotForLine(currentLineIdx - 1)
     } else {
@@ -643,7 +680,8 @@ internal fun AppleMusicLyricColumn(
             !isUserDragging &&
             slotIndex < layoutAnchorSlotIdx
     }
-    val initialWindowMeasured = if (containerHeightPx > 0 && nativeSlots.isNotEmpty()) {
+    var initialRevealReady by remember(sessionId) { mutableStateOf(false) }
+    val initialWindowMeasured = if (initialRevealReady) true else if (containerHeightPx > 0 && nativeSlots.isNotEmpty()) {
         var ready = true
         for (slotIndex in visibleStartIndex..visibleEndIndex) {
             if (isHiddenAboveAnchorSlot(slotIndex)) continue
@@ -664,19 +702,20 @@ internal fun AppleMusicLyricColumn(
     } else {
         false
     }
-    var initialRevealReady by remember(sessionKey) { mutableStateOf(false) }
     LaunchedEffect(
         sessionKey,
         initialLayoutSettled,
         initialWindowMeasured,
-        playbackActiveSlotIdx,
         showTranslation,
+        animationsEnabled,
     ) {
         if (initialRevealReady) return@LaunchedEffect
         if (!initialLayoutSettled || !initialWindowMeasured) return@LaunchedEffect
         // Let the measure callbacks and the initial scroll snap land before the first visible frame.
-        withFrameNanos { }
-        withFrameNanos { }
+        if (animationsEnabled) {
+            withFrameNanos { }
+            withFrameNanos { }
+        }
         initialRevealReady = true
     }
     val initialRevealAlpha by animateFloatAsState(
@@ -684,10 +723,57 @@ internal fun AppleMusicLyricColumn(
         animationSpec = tween(durationMillis = NATIVE_INITIAL_REVEAL_MS, easing = NATIVE_LINE_SWITCH_EASE),
         label = "nativeLyricInitialReveal",
     )
-    val calibratedEnterProgress = enterProgress * initialRevealAlpha
+    val calibratedEnterProgress = when {
+        animationsEnabled -> enterProgress * initialRevealAlpha
+        initialRevealReady -> 1f
+        else -> 0f
+    }
     val effectsSettled = calibratedEnterProgress >= NATIVE_EFFECTS_ENABLE_ENTER_PROGRESS
     val interactionReady = initialRevealReady &&
         calibratedEnterProgress >= NATIVE_ROW_CLICK_ENTER_PROGRESS
+
+    val manualAnchorState = rememberUpdatedState(anchorYPx)
+    fun moveManualScrollBy(deltaPx: Float): Boolean {
+        val requestedCenter = renderCenterNow() + deltaPx
+        val metrics = rowMetricsState.value
+        val nextCenter = nativeClampScrollCenter(
+            current = requestedCenter,
+            anchorY = manualAnchorState.value,
+            totalHeight = metrics.totalRenderHeight,
+            viewportHeight = containerHeightPx.toFloat(),
+        )
+        placeManualScrollAt(nextCenter)
+        return nextCenter == requestedCenter
+    }
+    val lyricDragState = key(sessionKey) {
+        rememberDraggableState { deltaPx -> moveManualScrollBy(-deltaPx) }
+    }
+    val flingDecay = remember(density) { splineBasedDecay<Float>(density) }
+    val context = LocalView.current.context
+    val minFlingVelocity = remember(context) { ViewConfiguration.get(context).scaledMinimumFlingVelocity }
+    LaunchedEffect(sessionKey, manualFlingVelocity, interactionReady) {
+        val velocity = manualFlingVelocity
+        if (!interactionReady) {
+            if (isUserDragging || velocity != 0f) {
+                manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
+                manualFlingVelocity = 0f
+                isUserDragging = false
+            }
+            return@LaunchedEffect
+        }
+        if (velocity == 0f) return@LaunchedEffect
+        var previousDistance = 0f
+        AnimationState(initialValue = 0f, initialVelocity = velocity).animateDecay(flingDecay) {
+            val delta = value - previousDistance
+            previousDistance = value
+            if (manualFlingVelocity != velocity || !moveManualScrollBy(delta)) cancelAnimation()
+        }
+        if (manualFlingVelocity == velocity) {
+            // 停稳后才开始计时，避免自动跟随在惯性滚动中间接管。
+            manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
+            manualFlingVelocity = 0f
+        }
+    }
 
     val lineWidthAspectState = rememberUpdatedState(lineWidthAspect.coerceIn(0.2f, 1f))
     val sharedLineWidthPx = nativeLineWidthPx(
@@ -697,12 +783,19 @@ internal fun AppleMusicLyricColumn(
         aspect = lineWidthAspectState.value,
         currentLineScale = currentLineScale,
     )
+    fun vocalLineWidthPx(line: PipoLyricLine): Float =
+        if (line.role == PipoLyricRole.Primary && (timelineCache.hasOpposingSingers || line.hasOpposingCompanion())) {
+            sharedLineWidthPx * NATIVE_DUET_LINE_WIDTH_FRACTION
+        } else {
+            sharedLineWidthPx
+        }
 
     suspend fun warmPreparedLyricLine(
         line: PipoLyricLine,
         warmGlyphs: Boolean,
         budget: NativeLyricPrewarmBudget,
     ): Boolean {
+        val widthPx = vocalLineWidthPx(line)
         val lineTextAlign = if (line.alignment == PipoLyricAlignment.End) TextAlign.End else TextAlign.Start
         val lineStyle = nativeLyricTextStyle(
             fontSize = lyricFontSize,
@@ -712,7 +805,7 @@ internal fun AppleMusicLyricColumn(
         )
         var didWork = nativePrewarmLyricLine(
             sourceLine = line,
-            lineWidthPx = sharedLineWidthPx,
+            lineWidthPx = widthPx,
             style = lineStyle,
             textAlign = lineTextAlign,
             textMeasurer = prewarmTextMeasurer,
@@ -723,12 +816,14 @@ internal fun AppleMusicLyricColumn(
             useNaturalSyllableWrap = useNaturalSyllableWrap,
             budget = budget,
         )
-        val hostAlignEnd = line.alignment == PipoLyricAlignment.End
         line.companionLines
             .filter { it.role == PipoLyricRole.Companion }
             .forEach { companion ->
-                val companionAlignEnd = hostAlignEnd || companion.alignment == PipoLyricAlignment.End
-                val companionTextAlign = if (companionAlignEnd) TextAlign.End else TextAlign.Start
+                val companionTextAlign = if (nativeCompanionAlignment(line, companion) == PipoLyricAlignment.End) {
+                    TextAlign.End
+                } else {
+                    TextAlign.Start
+                }
                 val companionFontSize = lyricFontSize * if (useMobileAppleProfile) {
                     NATIVE_MOBILE_BG_FONT_SCALE
                 } else {
@@ -747,7 +842,7 @@ internal fun AppleMusicLyricColumn(
                 )
                 didWork = nativePrewarmLyricLine(
                     sourceLine = companion,
-                    lineWidthPx = sharedLineWidthPx,
+                    lineWidthPx = widthPx,
                     style = companionStyle,
                     textAlign = companionTextAlign,
                     textMeasurer = prewarmTextMeasurer,
@@ -837,7 +932,8 @@ internal fun AppleMusicLyricColumn(
                     // 抢占下一句首个动画帧所需的工作。
                     val glyphForwardEnd = (center + NATIVE_GLYPH_PREWARM_AHEAD_ROWS).coerceAtMost(lastSlotIndex)
                     val stillCurrentAfterGlyphs = warmPreparedSlotRange(
-                        start = center + 1,
+                        // 首次打开或跨窗口跳转时，当前句可能从未预热。缓存命中时直接跳过。
+                        start = center,
                         endInclusive = glyphForwardEnd,
                         step = 1,
                         linesPerFrame = NATIVE_GLYPH_PREWARM_LINES_PER_FRAME,
@@ -960,68 +1056,38 @@ internal fun AppleMusicLyricColumn(
             }
             .then(
                 if (interactionReady) {
-                    Modifier.pointerInput(sessionKey) {
-                        detectDragGestures(
-                            onDragStart = {
-                                isUserDragging = true
-                                pendingSeekIdx = -1
-                                manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
-                                // 拖动工作在渲染坐标（1:1 手感），以当前渲染中心为起点。
-                                val startCenter = renderCenterNow()
-                                manualScrollCenterPx = startCenter
-                                manualVisualSlotIdx = rowMetrics.nearestRenderIndex(startCenter)
-                                gestureScope.launch {
-                                    scrollPosition.stop()
-                                }
-                            },
-                            onDragEnd = {
-                                isUserDragging = false
-                                manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
-                            },
-                            onDragCancel = {
-                                isUserDragging = false
-                                manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                // Keep the hold timer edge-triggered; refreshing it on every move
-                                // forces the lyric column back through composition during a drag.
-                                val currentCenter = if (manualScrollCenterPx.isFinite()) {
-                                    manualScrollCenterPx
-                                } else {
-                                    renderCenterNow()
-                                }
-                                val next = nativeClampScrollCenter(
-                                    current = currentCenter - dragAmount.y,
-                                    anchorY = anchorYPx,
-                                    // manualScrollCenterPx 工作在渲染坐标，用含译文的整行高度合计夹取边界。
-                                    totalHeight = rowMetrics.totalRenderHeight,
-                                    viewportHeight = containerHeightPx.toFloat(),
-                                )
-                                if (!manualScrollCenterPx.isFinite() || kotlin.math.abs(next - manualScrollCenterPx) > 0.5f) {
-                                    manualScrollCenterPx = next
-                                }
-                                val nextVisualSlot = rowMetrics.nearestRenderIndex(next)
-                                if (manualVisualSlotIdx != nextVisualSlot) {
-                                    manualVisualSlotIdx = nextVisualSlot
-                                }
-                            },
-                        )
-                    }
+                    Modifier.draggable(
+                        state = lyricDragState,
+                        orientation = Orientation.Vertical,
+                        startDragImmediately = isManualFlinging,
+                        onDragStarted = {
+                            isUserDragging = true
+                            manualFlingVelocity = 0f
+                            pendingSeekIdx = -1
+                            lyricSeek = null
+                            cascade.clear()
+                            // 用屏幕当前的位置接住拖动，包含正在进行的惯性位移。
+                            placeManualScrollAt(renderCenterNow())
+                        },
+                        onDragStopped = stopped@ { velocity ->
+                            // 切到后台已经取消了这次拖动，迟到的结束事件不能重新进入浏览。
+                            if (!isUserDragging) return@stopped
+                            manualHoldUntilMs = SystemClock.elapsedRealtime() + NATIVE_MANUAL_HOLD_MS
+                            val maxFlingVelocity = containerHeightPx * NATIVE_MANUAL_FLING_MAX_VIEWPORTS_PER_SECOND
+                            manualFlingVelocity = if (velocity.isFinite() && kotlin.math.abs(velocity) >= minFlingVelocity) {
+                                (-velocity * NATIVE_MANUAL_FLING_VELOCITY_SCALE)
+                                    .coerceIn(-maxFlingVelocity, maxFlingVelocity)
+                            } else {
+                                0f
+                            }
+                            isUserDragging = false
+                        },
+                    )
                 } else {
                     Modifier
                 },
             ),
     ) {
-        // 拖动期间整列共享同一个位移。把它放在父层后，行层只保留自身的固定行位和
-        // 焦点缩放，不再让每个可见行都响应同一条手势位移状态。
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    translationY = if (manualScrollActive) -manualScrollCenterPx else 0f
-                },
-        ) {
         // 渲染窗口按「虚拟行」裁剪（基于 visualActiveIdx），不再依赖每帧 rowY：
         // 用最小行高估算半径（高估行数→多渲染几行，保证滚动时不漏、不空白）。
         for (slotIndex in visibleStartIndex..visibleEndIndex) {
@@ -1033,31 +1099,24 @@ internal fun AppleMusicLyricColumn(
                     val line = lines[idx]
                     key("line", slotIndex, line.startMs, line.text) {
                         val distance = kotlin.math.abs(slotIndex - visualActiveIdx)
-                        val rowEnter = nativeRowEnterProgress(calibratedEnterProgress, distance)
-                        // current 决定行样式；滚动独立跟随开始时间，重叠歌词保留逐词时间轴。
-                        val isCurrentLine = idx == currentLineIdx
-                        // current/scroll 使用 Apple 的 +250ms lookahead；“是否还在唱”必须读取
-                        // 真实播放时钟，否则结尾会提前 250ms 熄灭。derivedState 只在布尔边界
-                        // 翻转时触发该行重组，不会让 60fps 时钟重组整列。
-                        val isSingingLine by remember(idx, timelineCache) {
-                            derivedStateOf {
-                                val actualPositionMs = clockState.value.toLong()
-                                timelineCache.startMs[idx] <= actualPositionMs &&
-                                    timelineCache.endMs[idx] >= actualPositionMs
-                            }
-                        }
-                        val isActive = isSingingLine || isCurrentLine
-                        val isManualFocus = manualScrollActive && slotIndex == visualActiveIdx
                         val isManualInteraction = isUserDragging || manualScrollActive
-                        val isDuetLine = timelineCache.isDuetLine(idx)
-                        val isFocused = idx == pendingSeekIdx || if (manualScrollActive) {
-                            slotIndex == visualActiveIdx
-                        } else if (isDuetLine) {
-                            isActive
-                        } else {
-                            idx == currentLineIdx
+                        val rowEnter = nativeRowEnterProgress(
+                            calibratedEnterProgress,
+                            if (isManualInteraction) 0 else distance,
+                        )
+                        val hasOpposingCompanion = remember(line) { line.hasOpposingCompanion() }
+                        val hasIndependentVocalFocus = timelineCache.isDuetLine(idx) || hasOpposingCompanion
+                        // 焦点可以先移动，重叠歌词仍保留自己的真实演唱区间。
+                        val isCurrentLine = idx == currentLineIdx
+                        val isSingingLine = idx in timelineSnapshot.activeIndices
+                        val isActive = isSingingLine || (isCurrentLine && !isManualInteraction && !hasIndependentVocalFocus)
+                        // 浏览中心只决定挂载哪些行。唱行的明暗和缩放由播放状态决定。
+                        val isSelected = (manualScrollActive && idx == pendingSeekIdx) || slotIndex == lyricSeek?.slot
+                        val isFocused = isSelected || when {
+                            isManualInteraction || hasIndependentVocalFocus -> isSingingLine
+                            else -> isCurrentLine
                         }
-                        val hasAppleLineFocus = isActive || isManualFocus || idx == pendingSeekIdx
+                        val hasAppleLineFocus = isActive || isSelected
                         val isPast = !isActive &&
                             timelineCache.isPast(idx, timelineSnapshot.pastCount)
                         // 移动端 Apple token 的 inactive blur 默认就是 0；关闭每个旧行的实时
@@ -1076,9 +1135,13 @@ internal fun AppleMusicLyricColumn(
                         } else {
                             Alignment.TopStart
                         }
-                        val lineWidthPx = sharedLineWidthPx
+                        val lineWidthPx = vocalLineWidthPx(line)
                         val lineWidthDp = with(density) { lineWidthPx.toDp() }
-                        val lineContentWidthPx = lineWidthPx
+                        val rowWidthModifier = if (hasOpposingCompanion) {
+                            Modifier.fillMaxWidth()
+                        } else {
+                            Modifier.width(lineWidthDp)
+                        }
                         val focusAnchor = rowAnchor(slotIndex)
                         // 用相邻行的真实间距归一化，长句/多行歌词也能连续交接焦点。
                         val previousFocusAnchor = rowAnchor((slotIndex - 1).coerceAtLeast(0))
@@ -1093,16 +1156,10 @@ internal fun AppleMusicLyricColumn(
                         // 普通行的大小和颜色仍共用滚动焦点进度。
                         // 只在 layer/draw 阶段读取，保持固定字形与逐行错峰，不逐帧重排。
                         val rowFocusProvider: () -> Float = {
-                            if (pendingSeekIdx >= 0 || (isDuetLine && !isManualInteraction)) {
+                            if (isManualInteraction || isSelected || hasIndependentVocalFocus) {
                                 selectedFocusProgress.value
                             } else {
-                                val center = manualBaseScrollCenterState.value.let { manualCenter ->
-                                    if (manualCenter.isFinite()) {
-                                        manualCenter
-                                    } else {
-                                        scrollPosition.value
-                                    }
-                                }
+                                val center = rowBaseScrollCenterNow(slotIndex)
                                 val span = if (center < focusAnchor) {
                                     focusAnchor - previousFocusAnchor
                                 } else {
@@ -1115,62 +1172,68 @@ internal fun AppleMusicLyricColumn(
                         }
                         val rowVisibleForClick = interactionReady &&
                             rowEnter > NATIVE_ROW_CLICK_MIN_ALPHA
+                        val seekToLine = rememberUpdatedState<() -> Unit> {
+                            val seekTargetMs = LyricTiming.audioStartMs(line).coerceAtLeast(0L)
+                            // 回调不随 pointerInput 的 key 重建，执行时读取最新的行与播放位置。
+                            val snapshot = timelineSnapshotState.value
+                            val now = rawPositionState.value
+                            // 焦点可能已提前移到下一行，此时仍在唱的上一句也不应被误回播。
+                            // 更早的重叠尾音不影响主动回听。
+                            val previewingNext = snapshot.currentLineIndex == idx + 1 &&
+                                idx in snapshot.activeIndices && now < nativeLineMainStartMs(lines[idx + 1])
+                            val shouldSeekPlayer = seekTargetMs > now ||
+                                (idx != snapshot.currentLineIndex && !previewingNext)
+                            pendingSeekIdx = -1
+                            pendingSeekUntilMs = 0L
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            manualHoldUntilMs = 0L
+                            isUserDragging = false
+                            manualFlingVelocity = 0f
+                            holdAtRow.value(slotIndex)
+                            lyricSeek = if (shouldSeekPlayer) {
+                                NativeLyricSeek(slotIndex, seekTargetMs, playbackDiscontinuity)
+                            } else null
+                            if (shouldSeekPlayer) onSeekToMs(seekTargetMs)
+                        }
 
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = horizontalPadding)
-                                .graphicsLayer {
-                                    translationY = renderTop(slotIndex) + anchorYPx - if (manualScrollActive) {
-                                        0f
-                                    } else {
-                                        rowScrollCenterNow(slotIndex)
-                                    }
-                                },
+                                .offset { rowOffset(slotIndex) },
                             contentAlignment = itemAlignment,
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .width(lineWidthDp)
+                                modifier = rowWidthModifier
                                     .then(
                                         if (rowVisibleForClick) {
-                                            Modifier.pointerInput(line.startMs, line.text) {
+                                            Modifier.semantics(mergeDescendants = true) {
+                                                contentDescription = line.text
+                                                onClick(label = "跳到此句") {
+                                                    seekToLine.value()
+                                                    true
+                                                }
+                                            }.pointerInput(line.startMs, line.text) {
                                                 detectTapGestures(
                                                     onTap = {
                                                         val nowMs = SystemClock.elapsedRealtime()
                                                         if (pendingSeekIdx == idx && nowMs <= pendingSeekUntilMs) {
-                                                            val seekTargetMs =
-                                                                LyricTiming.audioStartMs(line).coerceAtLeast(0L)
                                                             // 两段确认窗口内，原本的“未来行”可能已经变成当前行。
                                                             // 此时再跳到行首会让播放器和歌词一起倒退；当前行只恢复
                                                             // 自动跟随，不再向后 seek。未来行跳过前奏、旧行回听不受影响。
-                                                            val shouldSeekPlayer = idx != currentLineIdx ||
-                                                                seekTargetMs > rawPositionState.value
-                                                            pendingSeekIdx = -1
-                                                            pendingSeekUntilMs = 0L
-                                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            manualHoldUntilMs = 0L
-                                                            isUserDragging = false
-                                                            val seekCenter = rowAnchor(slotIndex)
-                                                            val resumeCenter = baseForRenderCenter(renderCenterNow())
-                                                            manualScrollCenterPx = Float.NaN
-                                                            manualVisualSlotIdx = -1
-                                                            gestureScope.launch {
-                                                                scrollPosition.stop()
-                                                                scrollPosition.snapTo(resumeCenter)
-                                                                scrollPosition.animateTo(
-                                                                    targetValue = seekCenter,
-                                                                    animationSpec = nativeScrollFollowAnimationSpec(),
-                                                                )
-                                                            }
-                                                            if (shouldSeekPlayer) {
-                                                                onSeekToMs(seekTargetMs)
-                                                            }
+                                                            seekToLine.value()
                                                         } else {
                                                             pendingSeekIdx = idx
                                                             pendingSeekUntilMs = nowMs + NATIVE_TAP_CONFIRM_WINDOW_MS
                                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            manualHoldUntilMs = maxOf(manualHoldUntilMs, pendingSeekUntilMs)
+                                                            // 保留二次确认窗口。顺播只短暂停住命中区，手动翻词时仍留足选句时间。
+                                                            val holdUntil = if (manualScrollCenterPx.isFinite() && manualHoldUntilMs > nowMs) {
+                                                                pendingSeekUntilMs
+                                                            } else {
+                                                                nowMs + ViewConfiguration.getDoubleTapTimeout()
+                                                            }
+                                                            holdAtRow.value(slotIndex)
+                                                            manualHoldUntilMs = maxOf(manualHoldUntilMs, holdUntil)
                                                             gestureScope.launch {
                                                                 delay(NATIVE_TAP_CONFIRM_WINDOW_MS)
                                                                 if (
@@ -1197,32 +1260,35 @@ internal fun AppleMusicLyricColumn(
                                     isPast = isPast,
                                     timeState = rawPositionState,
                                     clockState = clockState,
-                                    timeGroupClockState = timeGroupClockState,
                                     fg = fg,
                                     fgUnsung = fgUnsung,
                                     transProgress = transProgress,
                                     enterAlpha = rowEnter,
                                     onMainHeight = { h -> if (mainRowHeights[slotIndex] != h) mainRowHeights[slotIndex] = h },
                                     onCompanionHeight = { h ->
-                                        if (companionRowHeights[slotIndex] != h) companionRowHeights[slotIndex] = h
+                                        if ((companionRowHeights[slotIndex] ?: 0) != h) {
+                                            if (h == 0) companionRowHeights.remove(slotIndex)
+                                            else companionRowHeights[slotIndex] = h
+                                        }
                                     },
                                     onTransFullHeight = { h -> if (transFullHeights[slotIndex] != h) transFullHeights[slotIndex] = h },
                                     onTransMaxHeight = { h -> if (transMaxHeights[slotIndex] != h) transMaxHeights[slotIndex] = h },
                                     rowMinHeight = rowMinHeight,
                                     targetBlur = blurTarget,
-                                    isManualFocus = isManualFocus,
                                     isUserInteracting = isManualInteraction,
                                     fontSize = lyricFontSize,
                                     lineHeight = lyricLineHeight,
                                     fontWeight = lyricFontWeight,
                                     verticalPadding = rowVerticalPadding,
-                                    lineWidthPx = lineContentWidthPx,
+                                    lineWidthPx = lineWidthPx,
+                                    hasOpposingCompanion = hasOpposingCompanion,
                                     effectsEnabled = effectsSettled,
                                     currentLineScale = currentLineScale,
                                     rowScaleProvider = rowFocusProvider,
                                     // 切句近邻与重叠人声跟随同一焦点渐变，远处静态行不逐帧重绘。
                                     lineColorFocusProvider = rowFocusProvider.takeIf {
-                                        distance <= NATIVE_LINE_COLOR_RENDER_RADIUS_SLOTS || isActive
+                                        !isManualInteraction &&
+                                            (distance <= NATIVE_LINE_COLOR_RENDER_RADIUS_SLOTS || isActive)
                                     },
                                     useMobileAppleProfile = useMobileAppleProfile,
                                     useNaturalSyllableWrap = useNaturalSyllableWrap,
@@ -1236,7 +1302,10 @@ internal fun AppleMusicLyricColumn(
                 is NativeLyricSlot.Interlude -> {
                     key("interlude", slotIndex, slot.startMs, slot.endMs) {
                         val distance = kotlin.math.abs(slotIndex - visualActiveIdx)
-                        val rowEnter = nativeRowEnterProgress(calibratedEnterProgress, distance)
+                        val rowEnter = nativeRowEnterProgress(
+                            calibratedEnterProgress,
+                            if (isUserDragging || manualScrollActive) 0 else distance,
+                        )
                         val nextLine = lines[slot.nextLineIndex.coerceIn(lines.indices)]
                         val alignEnd = nextLine.alignment == PipoLyricAlignment.End
                         val itemAlignment = if (alignEnd) Alignment.TopEnd else Alignment.TopStart
@@ -1245,13 +1314,7 @@ internal fun AppleMusicLyricColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = horizontalPadding)
-                                .graphicsLayer {
-                                    translationY = renderTop(slotIndex) + anchorYPx - if (manualScrollActive) {
-                                        0f
-                                    } else {
-                                        rowScrollCenterNow(slotIndex)
-                                    }
-                                },
+                                .offset { rowOffset(slotIndex) },
                             contentAlignment = itemAlignment,
                         ) {
                             Box(
@@ -1279,7 +1342,6 @@ internal fun AppleMusicLyricColumn(
                     }
                 }
             }
-        }
         }
     }
 }
@@ -1368,7 +1430,6 @@ private fun NativeAmllLyricRow(
     isPast: Boolean,
     timeState: State<Long>,
     clockState: State<Float>,
-    timeGroupClockState: State<Float>,
     fg: Color,
     fgUnsung: Color,
     transProgress: Float,
@@ -1379,13 +1440,13 @@ private fun NativeAmllLyricRow(
     onTransMaxHeight: (Int) -> Unit,
     rowMinHeight: Dp,
     targetBlur: Float,
-    isManualFocus: Boolean,
     isUserInteracting: Boolean,
     fontSize: TextUnit,
     lineHeight: TextUnit,
     fontWeight: FontWeight,
     verticalPadding: Dp,
     lineWidthPx: Float,
+    hasOpposingCompanion: Boolean,
     effectsEnabled: Boolean,
     currentLineScale: Float,
     rowScaleProvider: () -> Float,
@@ -1397,14 +1458,13 @@ private fun NativeAmllLyricRow(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     // Companion 是按独立时间轴唱亮的和声；罗马音和翻译仍使用各自的展开动画。
-    val timedCompanions = remember(line) { line.companionLines.filter { it.role == PipoLyricRole.Companion } }
+    val backgroundVocals = remember(line) { line.companionLines.filter { it.role == PipoLyricRole.Companion } }
     // 罗马音排在翻译之前：主词 → 罗马音 → 翻译，对齐 AMLL / Apple 的子行顺序。
     val translations = remember(line) {
         line.companionLines
             .filter { it.role == PipoLyricRole.Translation || it.role == PipoLyricRole.Romaji }
             .sortedBy { if (it.role == PipoLyricRole.Romaji) 0 else 1 }
     }
-    val backgroundVocals = remember(line) { timedCompanions }
     // Apple Web: componentDidLoad() 会在当前行上直接 manageAnimations(true)，不会因为
     // 容器刚入场就把这一整行的扫色/慢词锁死。这里仅阻止 true->false 在激活期回落；
     // false->true 仍允许补上，避免开屏或 seek 后当前行完全看不到慢词。
@@ -1421,8 +1481,8 @@ private fun NativeAmllLyricRow(
         animationSpec = tween(durationMillis = NATIVE_BLUR_TRANSITION_MS, easing = LinearEasing),
         label = "nativeLyricRowBlur",
     )
-    val pivotX = if (line.alignment == PipoLyricAlignment.End) 1f else 0f
     val itemAlignment = if (line.alignment == PipoLyricAlignment.End) Alignment.End else Alignment.Start
+    val pivotX = itemAlignment.align(0, 1, LocalLayoutDirection.current).toFloat()
     val textAlign = if (line.alignment == PipoLyricAlignment.End) TextAlign.End else TextAlign.Start
     val effectiveMainFontWeight = nativeAppleLyricFontWeight(line.text, fontWeight)
     val mainTextStyle = nativeLyricTextStyle(fontSize, lineHeight, effectiveMainFontWeight, textAlign)
@@ -1471,29 +1531,30 @@ private fun NativeAmllLyricRow(
             .coerceAtLeast(0)
     }
     val transMaxHeightPx = translationMaxHeightPx * translations.size
-    // 主体与译文以单次 Layout 组合：主体高度（含行距、应用最小行高）稳定且不含译文，
-    // 译文完整高度与 Apple max-height 上限单独上报；高度曲线用
-    // min(full, 50px×progress)，对齐 Apple Web `max-height:[0,"50px"]`。
+    val rowScale = {
+        nativeRowScale(
+            rowScaleProvider().coerceIn(0f, NATIVE_LINE_TRANSFORM_PROGRESS_MAX),
+            currentLineScale,
+        )
+    }
+    val mainSideModifier = if (hasOpposingCompanion) {
+        Modifier.graphicsLayer {
+            scaleX = rowScale()
+            transformOrigin = TransformOrigin(pivotX, 0.5f)
+        }
+    } else {
+        Modifier
+    }
+    // 主词、译文、和声按显示顺序测量；主词的高度独立更新滚动锚点。
     Layout(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
-                val rowScale = nativeRowScale(
-                    rowScaleProvider().coerceIn(0f, NATIVE_LINE_TRANSFORM_PROGRESS_MAX),
-                    currentLineScale,
-                )
-                // 入场淡入 + 行透明度合并到同一层（原先各占一个 graphicsLayer，每行省 2 层）。
+                val scale = rowScale()
                 alpha = enterAlpha
-                scaleX = rowScale
-                scaleY = rowScale
-                // Apple Web's current-line class only transitions color,
-                // scale and block padding. The per-word/letter y keyframes
-                // carry the lyric lift, so avoid an extra whole-line translate
-                // that can fight the scrollTop animation on multi-line rows.
-                // 左/右边缘固定，整行焦点缩放与音节自身的上浮分别作用在父子层。
+                scaleX = if (hasOpposingCompanion) 1f else scale
+                scaleY = scale
                 transformOrigin = TransformOrigin(pivotX, 0.5f)
-                // blur 改在层内读取（Modifier.blur 会在 composition 读状态：切句后的 260ms
-                // 模糊动画期间每帧重组整行；这里读取只更新本层，且少一个独立 blur 层）。
                 clip = false
                 val blurPx = with(density) { rowBlur.value.dp.toPx() }
                 renderEffect = if (blurPx > 0.05f) {
@@ -1503,106 +1564,44 @@ private fun NativeAmllLyricRow(
                 }
             },
         content = {
-            // slot 0：主词基准块 + 运行时副词块。二者在同一测量帧分开上报：
-            // 主词进入 mainPrefix，副词只进入 render extra，绝不改 scrollPosition 的目标。
-            Layout(
-                modifier = Modifier.fillMaxWidth(),
-                content = {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(0.dp),
-                    ) {
-                        Box(modifier = Modifier.align(itemAlignment)) {
-                            NativeAmllLyricText(
-                                line = displayLine,
-                                sourceLine = line,
-                                // 所有时间区间仍 active 的句子都保留各自 TimeGroup；重叠主唱/对唱不会因
-                                // 另一句成为滚动 current 而提前停止扫色、上浮或慢词光晕。
-                                isActive = isActive,
-                                isFocused = isFocused,
-                                isPast = isPast,
-                                timeState = timeState,
-                                clockState = if (line.chars.isNotEmpty() || isActive) timeGroupClockState else null,
-                                fg = fg,
-                                fgUnsung = fgUnsung,
-                                keepFocusGradient = isManualFocus,
-                                lineColorFocusProvider = lineColorFocusProvider,
-                                suspendTimedDraw = isUserInteracting,
-                                fontSize = fontSize,
-                                lineHeight = lineHeight,
-                                fontWeight = effectiveMainFontWeight,
-                                textAlign = textAlign,
-                                effectsEnabled = rowEffectsEnabled,
-                                // +250ms 只用来提前选中下一句并启动滚动；词级 TimeGroup 必须继续读
-                                // 真实音频时间。否则句子已经提前 250ms 切换后，扫色又叠加 250ms，
-                                // 短句的动效会在真正开唱前就播完。
-                                wordTimelineOffsetMs = 0L,
-                                useMobileAppleProfile = useMobileAppleProfile,
-                                preparedPlan = preparedTimedPlan,
-                                preparedKey = mainPreparedKey,
-                                planCache = planCache,
-                            )
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(0.dp),
-                    ) {
-                        backgroundVocals.forEachIndexed { bgIndex, companion ->
-                            key("bg", bgIndex, companion.startMs, companion.text) {
-                                NativeAmllCompanionLine(
-                                    companion = companion,
-                                    hostLineActive = isActive,
-                                    hostLinePast = isPast,
-                                    itemAlignment = itemAlignment,
-                                    timeState = timeState,
-                                    clockState = clockState,
-                                    timeGroupClockState = timeGroupClockState,
-                                    fg = fg,
-                                    fgUnsung = fgUnsung,
-                                    fontSize = fontSize,
-                                    lineHeight = lineHeight,
-                                    lineWidthPx = lineWidthPx,
-                                    topMargin = if (bgIndex == 0) backgroundVocalTopMargin else 0.dp,
-                                    lineColorFocusProvider = lineColorFocusProvider,
-                                    effectsEnabled = rowEffectsEnabled,
-                                    supplementaryProgress = transProgress,
-                                    suspendTimedDraw = isUserInteracting,
-                                    useMobileAppleProfile = useMobileAppleProfile,
-                                    useNaturalSyllableWrap = useNaturalSyllableWrap,
-                                    planCache = planCache,
-                                )
-                            }
-                        }
-                    }
-                },
-            ) { bodyMeasurables, bodyConstraints ->
-                val mainMaxHeight = (bodyConstraints.maxHeight - rowTopPadPx).coerceAtLeast(0)
-                val mainMinHeight = (rowMinHeightPx - rowTopPadPx).coerceIn(0, mainMaxHeight)
-                val mainPlaceable = bodyMeasurables[0].measure(
-                    bodyConstraints.copy(minHeight = mainMinHeight, maxHeight = mainMaxHeight),
+            Box(
+                modifier = mainSideModifier.fillMaxWidth(),
+                contentAlignment = if (itemAlignment == Alignment.End) Alignment.TopEnd else Alignment.TopStart,
+            ) {
+                NativeAmllLyricText(
+                    line = displayLine,
+                    sourceLine = line,
+                    // 所有时间区间仍 active 的句子都保留各自 TimeGroup；重叠主唱/对唱不会因
+                    // 另一句成为滚动 current 而提前停止扫色、上浮或慢词光晕。
+                    isActive = isActive,
+                    isFocused = isFocused,
+                    isPast = isPast,
+                    timeState = timeState,
+                    clockState = if (line.chars.isNotEmpty() || isActive) clockState else null,
+                    fg = fg,
+                    fgUnsung = fgUnsung,
+                    lineColorFocusProvider = lineColorFocusProvider,
+                    isBrowsing = isUserInteracting,
+                    fontSize = fontSize,
+                    lineHeight = lineHeight,
+                    fontWeight = effectiveMainFontWeight,
+                    textAlign = textAlign,
+                    effectsEnabled = rowEffectsEnabled,
+                    // 列表可预滚，逐词扫色只读媒体时间。
+                    wordTimelineOffsetMs = 0L,
+                    useMobileAppleProfile = useMobileAppleProfile,
+                    preparedPlan = preparedTimedPlan,
+                    preparedKey = mainPreparedKey,
+                    planCache = planCache,
                 )
-                val baseMainHeight = rowTopPadPx + mainPlaceable.height
-                val companionMaxHeight = (bodyConstraints.maxHeight - baseMainHeight).coerceAtLeast(0)
-                val companionPlaceable = bodyMeasurables[1].measure(
-                    bodyConstraints.copy(minHeight = 0, maxHeight = companionMaxHeight),
-                )
-                val companionHeight = companionPlaceable.height
-                onMainHeight(baseMainHeight)
-                onCompanionHeight(companionHeight)
-                layout(bodyConstraints.maxWidth, baseMainHeight + companionHeight) {
-                    mainPlaceable.place(0, rowTopPadPx)
-                    companionPlaceable.place(0, baseMainHeight)
-                }
             }
 
-            // slot 1：译文按真实换行高度参与行布局。Apple Web 的 50px 只适合单行副文本；
+            // 主唱译文按真实换行高度展开。Apple Web 的 50px 只适合单行副文本；
             // Android 窄屏上的长译文会换成多行，因此展开上限至少要覆盖完整测量高度，
             // 否则超出的文字仍会绘制到下一句区域，而 rowMetrics 却没有为它预留空间。
             if (translations.isNotEmpty()) {
                 Layout(
-                    modifier = Modifier
+                    modifier = mainSideModifier
                         .fillMaxWidth()
                         .clipToBounds(),
                     content = {
@@ -1624,6 +1623,7 @@ private fun NativeAmllLyricRow(
                                         fgUnsung = fgUnsung,
                                         fontSize = fontSize,
                                         lineHeight = lineHeight,
+                                        isBrowsing = isUserInteracting,
                                         useMobileAppleProfile = useMobileAppleProfile,
                                     )
                                 }
@@ -1657,19 +1657,66 @@ private fun NativeAmllLyricRow(
                     }
                 }
             }
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val lineWidthDp = with(density) { lineWidthPx.toDp() }
+                backgroundVocals.forEachIndexed { bgIndex, companion ->
+                    key("bg", bgIndex, companion.startMs, companion.text) {
+                        val side = nativeCompanionAlignment(line, companion)
+                        val companionAlignment = if (side == PipoLyricAlignment.End) Alignment.End else Alignment.Start
+                        NativeAmllCompanionLine(
+                            companion = companion,
+                            companionAlignment = companionAlignment,
+                            modifier = Modifier.align(companionAlignment).width(lineWidthDp),
+                            timeState = timeState,
+                            clockState = clockState,
+                            fg = fg,
+                            fgUnsung = fgUnsung,
+                            fontSize = fontSize,
+                            lineHeight = lineHeight,
+                            lineWidthPx = lineWidthPx,
+                            topMargin = if (bgIndex == 0) backgroundVocalTopMargin else 0.dp,
+                            lineColorFocusProvider = if (side == line.alignment) lineColorFocusProvider else null,
+                            horizontalScaleProvider = if (hasOpposingCompanion) rowScale else null,
+                            effectsEnabled = rowEffectsEnabled,
+                            supplementaryProgress = transProgress,
+                            isBrowsing = isUserInteracting,
+                            useMobileAppleProfile = useMobileAppleProfile,
+                            useNaturalSyllableWrap = useNaturalSyllableWrap,
+                            planCache = planCache,
+                        )
+                    }
+                }
+            }
         },
     ) { measurables, constraints ->
-        val bodyPlaceable = measurables[0].measure(constraints)
-        val transPlaceable = measurables.getOrNull(1)?.measure(constraints)
-        if (transPlaceable == null) {
+        val mainWidth = lineWidthPx.roundToInt().coerceIn(0, constraints.maxWidth)
+        val mainMaxHeight = (constraints.maxHeight - rowTopPadPx).coerceAtLeast(0)
+        val mainMinHeight = (rowMinHeightPx - rowTopPadPx).coerceIn(0, mainMaxHeight)
+        val mainConstraints = constraints.copy(minWidth = mainWidth, maxWidth = mainWidth)
+        val mainPlaceable = measurables[0].measure(
+            mainConstraints.copy(minHeight = mainMinHeight, maxHeight = mainMaxHeight),
+        )
+        val baseMainHeight = rowTopPadPx + mainPlaceable.height
+        val transPlaceable = if (translations.isNotEmpty()) {
+            measurables[1].measure(mainConstraints.copy(minHeight = 0))
+        } else {
             onTransFullHeight(0)
             onTransMaxHeight(0)
+            null
         }
+        val companionY = baseMainHeight + (transPlaceable?.height ?: 0)
+        val companionPlaceable = measurables.last().measure(
+            constraints.copy(minHeight = 0, maxHeight = mainMaxHeight - mainPlaceable.height),
+        )
+        onMainHeight(baseMainHeight)
+        onCompanionHeight(companionPlaceable.height)
         val width = constraints.maxWidth
-        val totalHeight = bodyPlaceable.height + (transPlaceable?.height ?: 0)
-        layout(width, totalHeight) {
-            bodyPlaceable.place(0, 0)
-            transPlaceable?.place(0, bodyPlaceable.height)
+        val mainX = itemAlignment.align(mainPlaceable.width, width, layoutDirection)
+        layout(width, companionY + companionPlaceable.height) {
+            mainPlaceable.place(mainX, rowTopPadPx)
+            transPlaceable?.place(mainX, baseMainHeight)
+            companionPlaceable.place(0, companionY)
         }
     }
 }
@@ -1677,12 +1724,10 @@ private fun NativeAmllLyricRow(
 @Composable
 private fun NativeAmllCompanionLine(
     companion: PipoLyricLine,
-    hostLineActive: Boolean,
-    hostLinePast: Boolean,
-    itemAlignment: Alignment.Horizontal,
+    companionAlignment: Alignment.Horizontal,
+    modifier: Modifier,
     timeState: State<Long>,
     clockState: State<Float>,
-    timeGroupClockState: State<Float>,
     fg: Color,
     fgUnsung: Color,
     fontSize: TextUnit,
@@ -1690,28 +1735,36 @@ private fun NativeAmllCompanionLine(
     lineWidthPx: Float,
     topMargin: Dp,
     lineColorFocusProvider: (() -> Float)?,
+    horizontalScaleProvider: (() -> Float)?,
     effectsEnabled: Boolean,
     supplementaryProgress: Float,
-    suspendTimedDraw: Boolean,
+    isBrowsing: Boolean,
     useMobileAppleProfile: Boolean,
     useNaturalSyllableWrap: Boolean,
     planCache: NativeLyricPlanCache,
 ) {
     val textMeasurer = rememberTextMeasurer()
-    // 和声按自己的首词时间提前展开，开唱时完成 400ms linear 过渡。
-    // 用播放时钟驱动实际高度：唱完仍保持 1，虚拟行重新挂载也不会重播展开。
-    val expandProgress = remember(companion, clockState) {
-        val vocalStartMs = nativeBackgroundVocalStartMs(companion).toFloat()
+    val vocalStartMs = remember(companion) { nativeLineMainStartMs(companion) }
+    val vocalEndMs = remember(companion) { nativeLineMainEndMs(companion) }
+    val vocalActive by remember(vocalStartMs, vocalEndMs, clockState) {
+        derivedStateOf { clockState.value.toLong() in vocalStartMs..vocalEndMs }
+    }
+    val vocalPast by remember(vocalEndMs, clockState) {
+        derivedStateOf { clockState.value.toLong() > vocalEndMs }
+    }
+    // 副词在自己的首词前展开，唱完保留高度。拖进度或重新挂载时直接用当前时间还原。
+    val expandProgress = remember(vocalStartMs, clockState) {
         derivedStateOf {
-            ((clockState.value - vocalStartMs + NATIVE_BG_EXPAND_MS) / NATIVE_BG_EXPAND_MS)
+            val progress = ((clockState.value - vocalStartMs + NATIVE_BG_EXPAND_MS) / NATIVE_BG_EXPAND_MS)
                 .coerceIn(0f, 1f)
+            NATIVE_LINE_SWITCH_EASE.transform(progress)
         }
     }
     // 提前展开仅影响占位，扫色仍读真实播放时间。
     val wordTimelineOffsetMs = 0L
-    val companionAlignment = if (companion.alignment == PipoLyricAlignment.End) Alignment.End else itemAlignment
     val companionTextAlign = if (companionAlignment == Alignment.End) TextAlign.End else TextAlign.Start
     val boxAlignment = if (companionAlignment == Alignment.End) Alignment.CenterEnd else Alignment.CenterStart
+    val pivotX = companionAlignment.align(0, 1, LocalLayoutDirection.current).toFloat()
     val companionSupplementaries = remember(companion) {
         companion.companionLines
             .filter { it.role == PipoLyricRole.Translation || it.role == PipoLyricRole.Romaji }
@@ -1762,9 +1815,14 @@ private fun NativeAmllCompanionLine(
     }
     val preparedTimedPlan = companionPrepared?.timedPlan
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .clipToBounds()
+            .graphicsLayer {
+                clip = true
+                alpha = expandProgress.value
+                scaleX = horizontalScaleProvider?.invoke() ?: 1f
+                transformOrigin = TransformOrigin(pivotX, 0.5f)
+            }
             .nativeBackgroundVocalReveal(progress = expandProgress)
             .padding(top = topMargin),
         contentAlignment = boxAlignment,
@@ -1777,10 +1835,10 @@ private fun NativeAmllCompanionLine(
                 line = displayCompanion,
                 sourceLine = companion,
                 // 已显示的和声按自身 timing 逐字唱亮，唱完后仍保留文字和占位。
-                isActive = hostLineActive,
-                isPast = hostLinePast,
+                isActive = vocalActive,
+                isPast = vocalPast,
                 timeState = timeState,
-                clockState = if (companion.chars.isNotEmpty()) timeGroupClockState else null,
+                clockState = if (companion.chars.isNotEmpty()) clockState else null,
                 fg = fg,
                 fgUnsung = fgUnsung,
                 lineColorFocusProvider = lineColorFocusProvider,
@@ -1790,7 +1848,7 @@ private fun NativeAmllCompanionLine(
                 textAlign = companionTextAlign,
                 isBackgroundVocal = true,
                 effectsEnabled = effectsEnabled,
-                suspendTimedDraw = suspendTimedDraw,
+                isBrowsing = isBrowsing,
                 wordTimelineOffsetMs = wordTimelineOffsetMs,
                 useMobileAppleProfile = useMobileAppleProfile,
                 preparedPlan = preparedTimedPlan,
@@ -1822,6 +1880,7 @@ private fun NativeAmllCompanionLine(
                                     fgUnsung = fgUnsung,
                                     fontSize = companionFontSize,
                                     lineHeight = companionLineHeight,
+                                    isBrowsing = isBrowsing,
                                     useMobileAppleProfile = useMobileAppleProfile,
                                 )
                             }
@@ -1843,9 +1902,11 @@ private fun Modifier.nativeBackgroundVocalReveal(
     progress: State<Float>,
 ): Modifier = layout { measurable, constraints ->
     val placeable = measurable.measure(constraints)
-    val visibleHeight = (placeable.height * progress.value.coerceIn(0f, 1f)).roundToInt()
+    val fraction = progress.value.coerceIn(0f, 1f)
+    val visibleHeight = (placeable.height * fraction).roundToInt()
+    val risePx = ((1f - fraction) * 4.dp.toPx()).roundToInt()
     layout(placeable.width, visibleHeight) {
-        if (visibleHeight > 0) placeable.placeRelative(0, 0)
+        if (visibleHeight > 0) placeable.placeRelative(0, -risePx)
     }
 }
 
@@ -1862,6 +1923,7 @@ private fun NativeAmllTranslationLine(
     fgUnsung: Color,
     fontSize: TextUnit,
     lineHeight: TextUnit,
+    isBrowsing: Boolean,
     useMobileAppleProfile: Boolean,
 ) {
     val density = LocalDensity.current
@@ -1918,9 +1980,7 @@ private fun NativeAmllTranslationLine(
             // 音译不使用滚动焦点的提前量。无逐词数据时只借主唱本身的演唱区间，
             // 不让伴唱尾音延长高亮，也不按字数推造逐词时间。
             val timingSource = if (translation.chars.isNotEmpty()) translation else hostLine
-            val startMs = remember(timingSource) {
-                timingSource.chars.minOfOrNull { it.startMs } ?: timingSource.startMs
-            }
+            val startMs = remember(timingSource) { nativeLineMainStartMs(timingSource) }
             val endMs = remember(timingSource) { nativeLineMainEndMs(timingSource) }
             val singing by remember(startMs, endMs, clockState) {
                 derivedStateOf { clockState.value >= startMs && clockState.value < endMs }
@@ -1942,6 +2002,7 @@ private fun NativeAmllTranslationLine(
                     fontWeight = sublineFontWeight,
                     textAlign = textAlign,
                     effectsEnabled = false,
+                    isBrowsing = isBrowsing,
                     useMobileAppleProfile = useMobileAppleProfile,
                     softWrap = true,
                 )
@@ -1955,7 +2016,7 @@ private fun NativeAmllTranslationLine(
                     text = translation.text,
                     color = lerp(
                         nativeInactiveLineColor(fg, fgUnsung, useMobileAppleProfile),
-                        nativeCurrentLineColor(fg, false, useMobileAppleProfile),
+                        nativeCurrentLineColor(fg),
                         focus.value,
                     ),
                     style = nativeLyricTextStyle(sublineFontSize, sublineLineHeight, sublineFontWeight, textAlign),
@@ -1982,7 +2043,6 @@ private fun NativeAmllLyricText(
     clockState: State<Float>? = null,
     fg: Color,
     fgUnsung: Color,
-    keepFocusGradient: Boolean = false,
     lineColorFocusProvider: (() -> Float)? = null,
     fontSize: TextUnit,
     lineHeight: TextUnit,
@@ -1990,7 +2050,7 @@ private fun NativeAmllLyricText(
     textAlign: TextAlign,
     isBackgroundVocal: Boolean = false,
     effectsEnabled: Boolean = true,
-    suspendTimedDraw: Boolean = false,
+    isBrowsing: Boolean = false,
     wordTimelineOffsetMs: Long = 0L,
     useMobileAppleProfile: Boolean = false,
     preparedPlan: NativeTimedLyricPlan? = null,
@@ -2007,18 +2067,47 @@ private fun NativeAmllLyricText(
     // 正文/光效显式设置 paint 状态后，相同字形可以安全复用同一份测量和栅格。
     val glowMeasurer = rememberTextMeasurer(cacheSize = 128)
     val rasterCache = remember(planCache) { planCache?.rasters ?: NativeLyricRasterCache() }
+    val hdrLyrics = LocalPlayerHdr.current && fg == Color.White
+    val hdrTrace = LocalPlayerHdrTrace.current
+    val hdrPalette = if (hdrLyrics) LocalPlayerCoverPalette.current else null
     val density = LocalDensity.current
+    val lyricAccentState = LocalLyricAccent.current
     val style = nativeLyricTextStyle(fontSize, lineHeight, fontWeight, textAlign)
     val lineStartMs = remember(sourceLine) { nativeLineMainStartMs(sourceLine) }
-    val lineEndMs = remember(sourceLine) { nativeLineAudioEndMs(sourceLine) }
-    // 重叠人声保留各自词级时间轴；自动行色跟随滚动焦点，手动焦点使用短过渡。
-    val canUseFocusGradient = !isPast || keepFocusGradient || isFocused
-    val lineSungOut by remember(line) {
+    val lineEndMs = remember(sourceLine) { nativeLineMainEndMs(sourceLine) }
+    // 浏览只改变跟随位置。静止的行保留普通排版，等到播放需要时才准备逐词几何。
+    val needsTimedPlan = line.chars.isNotEmpty() && (!isBrowsing || isActive)
+    fun prepareTimedPlan(result: TextLayoutResult) {
+        if (!needsTimedPlan || nativePreparedPlanMatches(timedPlan, result)) return
+        val nextPlan = nativeTimedLyricPlan(
+            layout = result,
+            chars = line.chars,
+            sourceChars = sourceLine.chars,
+            density = density,
+            rasterCache = rasterCache,
+        )
+        timedPlan = nextPlan
+        if (preparedKey != null) planCache?.putPlan(preparedKey, line, nextPlan)
+    }
+    LaunchedEffect(needsTimedPlan, line.chars, sourceLine.chars, density) {
+        // 浏览中的行开始唱时，原排版可能已经完成，无需等下一次测量回调。
+        layout?.let(::prepareTimedPlan)
+    }
+    // 重叠人声保留各自的播放焦点。
+    val lineSungOut by remember(lineEndMs, timeState) {
         derivedStateOf { timeState.value >= lineEndMs }
     }
-    val focusTargetActive = isFocused && canUseFocusGradient
+    val keepVocalColor = line.chars.isNotEmpty() && lineColorFocusProvider != null && !isBrowsing
+    val colorFocused = if (keepVocalColor) {
+        // 滚动可以先走，仍在演唱的主词和伴唱各自保留扫色对比度。
+        isActive && remember(sourceLine, clockState, timeState) {
+            derivedStateOf { (clockState?.value?.toLong() ?: timeState.value) in lineStartMs..lineEndMs }
+        }.value
+    } else {
+        isFocused
+    }
     val focusColorAnim = animateFloatAsState(
-        targetValue = if (focusTargetActive) 1f else 0f,
+        targetValue = if (colorFocused) 1f else 0f,
         animationSpec = tween(
             // Apple line/token color transition 双向都是 0.1s。
             durationMillis = NATIVE_LINE_COLOR_FADE_MS,
@@ -2026,19 +2115,22 @@ private fun NativeAmllLyricText(
         ),
         label = "nativeLyricFocusColor",
     )
-    val hasUnfinishedTimedMotion by remember(timedPlan, clockState, timeState, wordTimelineOffsetMs) {
+    val slowMotionEnabled = effectsEnabled && !isBackgroundVocal
+    val hasUnfinishedTimedMotion by remember(
+        timedPlan, clockState, timeState, wordTimelineOffsetMs, slowMotionEnabled,
+    ) {
         derivedStateOf {
             val plan = timedPlan ?: return@derivedStateOf false
             val position = nativeRenderPositionMs(
                 (clockState?.value ?: timeState.value.toFloat()) + wordTimelineOffsetMs,
             )
-            position >= plan.animationStartMs && position < plan.animationEndMs
+            val endMs = if (slowMotionEnabled) plan.animationEndMs else plan.ordinaryAnimationEndMs
+            position >= plan.animationStartMs && position < endMs
         }
     }
-    // 长音尾程按媒体时刻收尾，暂停时也暂停，不能被固定 350ms 的退场计时截断。
-    // 手动拖动到非当前播放行时，视觉焦点应该保留行色渐变；如果继续走 timed 自绘，
-    // 它会用真实播放时钟计算这个远处句子的 sweep，结果常常是 0 或已结束，焦点渐变被透明文本路径盖掉。
-    val manualStaticFocus = !isActive && (keepFocusGradient || isFocused)
+    // 演唱中的行和未结束的尾音继续按媒体时刻绘制。
+    val usePlaybackFocus = isBrowsing && (isActive || hasUnfinishedTimedMotion)
+    val manualStaticFocus = !isActive && !usePlaybackFocus && isFocused
     // 静态文本色不再离散跳变（旧的 when 分支在 fgUnsung→fg→已唱色之间瞬切，就是
     // “切句时颜色跳一下/闪一下”的来源之一）。past 仍是独立的时间事实；
     // LRC 与 timed 行使用同一行色过渡，切句时旧行亮→暗、新行暗→亮。
@@ -2057,7 +2149,7 @@ private fun NativeAmllLyricText(
         label = "nativeLyricPastColor",
     )
     val timedPlanReady = timedPlan?.segments?.isNotEmpty() == true
-    // 一旦某行进入过 timed Canvas，就在它留在 composition 的期间保持同一绘制路径。
+    // 自动跟随时，进入过 timed Canvas 的行在留在 composition 期间保持同一绘制路径。
     // 旧实现会在 focus 动画归零的那一帧把 Canvas 切回 Text；两条抗锯齿/裁切路径的
     // 栅格结果略有差异，肉眼就是切句后偶发“闪一下”。这里不改变颜色/缩放曲线，
     // 只避免退场末帧替换 renderer；静止旧行也不会继续读取共享帧时钟。
@@ -2067,22 +2159,27 @@ private fun NativeAmllLyricText(
     LaunchedEffect(sourceLine.startMs, sourceLine.text, isActive) {
         if (isActive) timedRendererMounted = true
     }
-    val animatedLineColorProvider = lineColorFocusProvider?.takeUnless { manualStaticFocus }
+    val animatedLineColorProvider = lineColorFocusProvider?.takeUnless { manualStaticFocus || usePlaybackFocus }
+    fun drawColorFocus(): Float {
+        val scrollFocus = animatedLineColorProvider?.invoke() ?: return focusColorAnim.value
+        val focus = if (keepVocalColor) maxOf(scrollFocus, focusColorAnim.value) else scrollFocus
+        return focus.coerceIn(0f, NATIVE_LINE_TRANSFORM_PROGRESS_MAX)
+    }
     val useTimedRenderer = line.chars.isNotEmpty() &&
         timedPlanReady &&
         // 待唱行进入切句邻域后就预先使用同一 timed Canvas。否则
         // current 翻转的那一帧会从整行 drawText 换成 segment/glyph 自绘，
         // 两种抗锯齿栅格的细微差异会被看成颜色闪一下。
-        (timedRendererMounted || isActive || animatedLineColorProvider != null) &&
+        (timedRendererMounted || isActive || animatedLineColorProvider != null || usePlaybackFocus) &&
         !manualStaticFocus &&
-        !suspendTimedDraw
+        (!isBrowsing || usePlaybackFocus)
+    val needsTimedFallback = line.chars.isNotEmpty() && !timedPlanReady && isActive
     // 自动播放的行色 provider 只在 draw 阶段读取滚动焦点，不会逐帧重组 Text。
-    // 手动/点击选中非当前行时则保留
-    // focusColorAnim，避免点击确认态被远处的空间位置压暗。
+    // 点按确认态使用 focusColorAnim，避免被远处的空间位置压暗。
     // provider 存在时从首帧就锁定在 spatial draw 路径，不等 layout 回调后
     // 再从布尔颜色 Text 切换过来。极端的新挂载帧若 layout 尚未可用，
     // 宁可保持透明到同帧测量完成，也不先用错误的亮/暗端点闪一帧。
-    val useAnimatedStaticRenderer = !useTimedRenderer && animatedLineColorProvider != null
+    val useAnimatedStaticRenderer = !useTimedRenderer && (animatedLineColorProvider != null || needsTimedFallback)
     val fallbackFocusProgress = if (useTimedRenderer || useAnimatedStaticRenderer) 0f else focusColorAnim.value
     val fallbackPastProgress = if (useTimedRenderer || useAnimatedStaticRenderer) 0f else pastColorAnim.value
     val inactiveLineColor = nativeInactiveLineColor(
@@ -2094,54 +2191,15 @@ private fun NativeAmllLyricText(
         fg = fg,
         useMobileAppleProfile = useMobileAppleProfile,
     )
-    val currentLineColor = nativeCurrentLineColor(
-        fg = fg,
-        isBackgroundVocal = isBackgroundVocal,
-        useMobileAppleProfile = useMobileAppleProfile,
-    )
-    // 移动端 plain current=.92、inactive=.175；timed 主唱与背景人声共用 1/.35，
-    // 桌面/横屏继续沿用原有颜色端点。
+    val currentLineColor = nativeCurrentLineColor(fg)
+    // 横竖屏共用 plain current=.92、timed sung=1 的点亮端点；
+    // 未唱、非当前行的明暗仍由各自 profile 决定。
     val staticFallbackColor = lerp(
         lerp(inactiveLineColor, pastLineColor, fallbackPastProgress),
         currentLineColor,
         fallbackFocusProgress,
     )
-    val needsTimedFallback = line.chars.isNotEmpty() &&
-        !timedPlanReady &&
-        !manualStaticFocus &&
-        !suspendTimedDraw &&
-        isActive
-    val timedFallbackProgress = if (
-        needsTimedFallback && !useAnimatedStaticRenderer && lineEndMs > lineStartMs
-    ) {
-        val timedFallbackPositionMs = (
-            (clockState?.value ?: timeState.value.toFloat()) + wordTimelineOffsetMs
-            ).toLong()
-        ((timedFallbackPositionMs - lineStartMs).toFloat() / (lineEndMs - lineStartMs).toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    // TextLayout sweep plan 尚未建好时，也使用当前 profile 的同一组 gradient 端点；
-    // 避免 fallback 首帧与下一帧 Canvas 扫色发生亮度跳变。
-    val timedFallbackTarget = lerp(
-        nativeTimedGradientUnsungColor(
-            fg = fg,
-            isBackgroundVocal = isBackgroundVocal,
-            useMobileAppleProfile = useMobileAppleProfile,
-        ),
-        nativeTimedGradientSungColor(
-            fg = fg,
-            isBackgroundVocal = isBackgroundVocal,
-            useMobileAppleProfile = useMobileAppleProfile,
-        ),
-        timedFallbackProgress,
-    )
-    val timedFallbackColor = lerp(inactiveLineColor, timedFallbackTarget, fallbackFocusProgress)
-    val baseColor = when {
-        useTimedRenderer || useAnimatedStaticRenderer -> Color.Transparent
-        needsTimedFallback -> timedFallbackColor
-        else -> staticFallbackColor
-    }
+    val baseColor = if (useTimedRenderer || useAnimatedStaticRenderer) Color.Transparent else staticFallbackColor
 
     Text(
         text = line.text,
@@ -2156,20 +2214,7 @@ private fun NativeAmllLyricText(
         softWrap = softWrap,
         onTextLayout = { result ->
             if (layout !== result) layout = result
-            if (line.chars.isEmpty()) {
-                timedPlan = null
-                if (preparedKey != null) planCache?.putPlan(preparedKey, line, null)
-            } else if (!nativePreparedPlanMatches(timedPlan, result)) {
-                val nextPlan = nativeTimedLyricPlan(
-                    layout = result,
-                    chars = line.chars,
-                    sourceChars = sourceLine.chars,
-                    density = density,
-                    rasterCache = rasterCache,
-                )
-                timedPlan = nextPlan
-                if (preparedKey != null) planCache?.putPlan(preparedKey, line, nextPlan)
-            }
+            prepareTimedPlan(result)
         },
         modifier = when {
             useTimedRenderer -> Modifier.fillMaxWidth().drawWithContent {
@@ -2179,10 +2224,7 @@ private fun NativeAmllLyricText(
                     drawContent()
                 } else {
                     // 行色在 draw 阶段读取；扫色与逐字位移只使用共享媒体时刻。
-                    val focusProgress = animatedLineColorProvider
-                        ?.invoke()
-                        ?.coerceIn(0f, NATIVE_LINE_TRANSFORM_PROGRESS_MAX)
-                        ?: focusColorAnim.value
+                    val focusProgress = drawColorFocus()
                     val pastProgress = pastColorAnim.value
                     if (!isActive &&
                         focusProgress <= NATIVE_SWEEP_PROGRESS_EPS &&
@@ -2209,24 +2251,26 @@ private fun NativeAmllLyricText(
                             positionMs = drawPositionMs,
                             fg = fg,
                             fgUnsung = fgUnsung,
+                            lyricAccent = lyricAccentState.value,
+                            hdr = if (hdrLyrics) plan.rasters.hdrFor(lyricAccent(hdrPalette?.current?.accent)) else null,
+                            hdrMix = if (hdrPalette?.previous != null) hdrPalette.progress() else 1f,
+                            hdrTrace = hdrTrace,
                             isBackgroundVocal = isBackgroundVocal,
                             lineFocusProgress = focusProgress,
                             // 保持同一 Canvas 节点时也复用静态路径的 past tween。
                             linePastProgress = pastProgress,
                             useMobileAppleProfile = useMobileAppleProfile,
-                            effectsEnabled = effectsEnabled,
+                            slowMotionEnabled = slowMotionEnabled,
                         )
                     }
                 }
             }
             useAnimatedStaticRenderer -> Modifier.fillMaxWidth().drawWithContent {
                 val result = layout
-                val focusProvider = animatedLineColorProvider
                 if (result == null) {
                     drawContent()
                 } else {
-                    val focusProgress = focusProvider()
-                        .coerceIn(0f, NATIVE_LINE_TRANSFORM_PROGRESS_MAX)
+                    val focusProgress = drawColorFocus()
                     val restingColor = lerp(
                         inactiveLineColor,
                         pastLineColor,
@@ -2236,23 +2280,20 @@ private fun NativeAmllLyricText(
                     // 普通 LRC 直接以 currentLineColor 为亮色端点。两者都在同一
                     // draw 节点内插值，不会在切句过程替换 Text/Canvas 导致闪一帧。
                     val focusTargetColor = if (line.chars.isNotEmpty() && lineEndMs > lineStartMs) {
-                        val clockMs = clockState?.value ?: timeState.value.toFloat()
-                        val positionMs = clockMs + wordTimelineOffsetMs
-                        val timedProgress = (
-                            (positionMs - lineStartMs.toFloat()) /
-                                (lineEndMs - lineStartMs).toFloat()
-                            ).coerceIn(0f, 1f)
+                        val timedProgress = if (isBrowsing && !isActive) {
+                            if (linePast) 1f else 0f
+                        } else {
+                            val clockMs = clockState?.value ?: timeState.value.toFloat()
+                            val positionMs = clockMs + wordTimelineOffsetMs
+                            ((positionMs - lineStartMs) / (lineEndMs - lineStartMs)).coerceIn(0f, 1f)
+                        }
                         lerp(
                             nativeTimedGradientUnsungColor(
                                 fg = fg,
                                 isBackgroundVocal = isBackgroundVocal,
                                 useMobileAppleProfile = useMobileAppleProfile,
                             ),
-                            nativeTimedGradientSungColor(
-                                fg = fg,
-                                isBackgroundVocal = isBackgroundVocal,
-                                useMobileAppleProfile = useMobileAppleProfile,
-                            ),
+                            fg,
                             timedProgress,
                         )
                     } else {
@@ -2719,6 +2760,18 @@ private data class NativeLyricRaster(val image: ImageBitmap, val padding: Float)
 // 与歌词 session 同寿命，8 MiB 总上限；不会逐帧栅格化，也不保存整首歌的动画帧。
 private class NativeLyricRasterCache {
     val layerPaint = Paint()
+    private var hdrAccent: Color? = null
+    private var hdr: LyricHdr? = null
+
+    fun hdrFor(accent: Color): LyricHdr? {
+        // 只按封面目标色建图。切歌过程逐帧变化的中间色仍由原 Brush 负责。
+        if (hdrAccent != accent) {
+            hdr = LyricHdr.create(accent)
+            hdrAccent = accent
+        }
+        return hdr
+    }
+
     private val entries = object : android.util.LruCache<TextLayoutResult, NativeLyricRaster>(8 * 1024 * 1024) {
         override fun sizeOf(key: TextLayoutResult, value: NativeLyricRaster): Int =
             value.image.width * value.image.height * 4
@@ -2748,6 +2801,10 @@ private fun DrawScope.drawNativeStableText(
     brush: Brush? = null,
     topLeft: Offset,
     alpha: Float = 1f,
+    sweep: NativeSweepStyle? = null,
+    emphasis: Float = 0f,
+    sweepStart: Float = Float.POSITIVE_INFINITY,
+    sweepEnd: Float = Float.POSITIVE_INFINITY,
 ) {
     val raster = rasters.get(layout)
     if (raster == null) {
@@ -2757,10 +2814,13 @@ private fun DrawScope.drawNativeStableText(
     }
     // 浮点位移放在 canvas transform，不能转成 IntOffset；双线性采样固定字形，
     // 避免 1.00→1.05 缩放时 Android 每帧重做 font hinting 造成笔画/字距抖动。
+    val hdrFocus = sweep?.hdrFocus ?: 0f
+    val hdr = if (hdrFocus > 0f) sweep?.hdr else null
+    val isolate = brush != null || hdr != null
     translate(topLeft.x, topLeft.y) {
         val origin = Offset(-raster.padding, -raster.padding)
         val size = IntSize(raster.image.width, raster.image.height)
-        if (brush != null) drawContext.canvas.saveLayer(Rect(origin, Size(size.width.toFloat(), size.height.toFloat())), rasters.layerPaint)
+        if (isolate) drawContext.canvas.saveLayer(Rect(origin, Size(size.width.toFloat(), size.height.toFloat())), rasters.layerPaint)
         try {
             translate(origin.x, origin.y) {
                 drawImage(
@@ -2780,8 +2840,24 @@ private fun DrawScope.drawNativeStableText(
                     blendMode = BlendMode.SrcIn,
                 )
             }
+            // 在 tint / SrcIn 完成后合成 HDR，避免后续着色覆盖高光。
+            val drewHdr = hdr?.draw(
+                drawContext.canvas.nativeCanvas, origin.x, origin.y, size.width.toFloat(), size.height.toFloat(),
+                sweepStart, sweepEnd, hdrFocus, emphasis,
+            ) == true
+            if (brush != null && sweep != null && sweep.focus > 0f && sweep.hdrFocus > 0f) {
+                sweep.trace?.lyrics(
+                    when {
+                        drewHdr -> "sweep_gainmap"
+                        sweep.darkText -> "dark_text"
+                        sweep.hdr == null -> "sdr"
+                        else -> "sweep_fallback"
+                    },
+                    drawContext.canvas.nativeCanvas.isHardwareAccelerated,
+                )
+            }
         } finally {
-            if (brush != null) drawContext.canvas.restore()
+            if (isolate) drawContext.canvas.restore()
         }
     }
 }
@@ -2921,8 +2997,6 @@ private suspend fun nativeWarmTimedPlan(
             return@forEachIndexed
         }
         for (index in segment.startChar until segment.endChar) {
-            if (index !in text.indices || index !in plan.glyphBoxLeft.indices) continue
-            if (nativeAppleStripsSyllableChar(text[index]) || text[index].isWhitespace() || text[index].isISOControl()) continue
             if (plan.glyphBoxLeft[index].isNaN()) continue
             nativeSlowGlyphLayout(
                 plan = plan,
@@ -3013,6 +3087,9 @@ private class NativeTimedLyricPlan(
     val segGlowClipLeft: FloatArray,
     val segGlowClipRight: FloatArray,
     val segSlow: FloatArray,
+    val segLetterUnits: IntArray,
+    val segLetterOrdinalStart: IntArray,
+    val glyphEndOffsets: IntArray,
     val glyphBoxLeft: FloatArray,
     val glyphBoxRight: FloatArray,
     val glyphSharedInkLeft: FloatArray,
@@ -3020,16 +3097,26 @@ private class NativeTimedLyricPlan(
     val glyphLayouts: Array<TextLayoutResult?>,
     val segmentLayouts: Array<TextLayoutResult?>,
     val segmentInkLeft: FloatArray,
+    val sweepFeatherPx: Float,
 ) {
     val glyphInkLeft = FloatArray(glyphLayouts.size)
     val glyphBaseline = FloatArray(glyphLayouts.size)
-    val hanSweeps = nativeContinuousHanSweeps(layout.layoutInput.text.text, segments, segSlow, cssPx)
-    val slowSweepGeometry = nativeSlowSweepGeometry(segments)
+    val sweepBands = nativeRowSweepBands(
+        segments = segments,
+        rowCount = layout.lineCount,
+        featherPx = sweepFeatherPx,
+    )
     val animationStartMs: Long = segments.minOfOrNull { it.maskStartMs } ?: 0L
+    val ordinaryAnimationEndMs: Long = segments.maxOfOrNull { segment ->
+        maxOf(
+            segment.maskEndMs,
+            segment.wordStartMs + nativeOrdinaryMotionDurationMs(segment),
+        )
+    } ?: 0L
     val animationEndMs: Long = segments.indices.maxOfOrNull { index ->
         val segment = segments[index]
         if (segSlow[index] > 0f) {
-            val units = segment.letterUnits.coerceAtLeast(1)
+            val units = segLetterUnits[index]
             val duration = nativeSlowMotionDurationMs(segment).toDouble()
             val lastLetterDelay = duration *
                 (units - 1) / units * NATIVE_SLOW_LETTER_STAGGER_RATIO
@@ -3047,142 +3134,88 @@ private class NativeTimedLyricPlan(
     } ?: 0L
 }
 
-private data class NativeSlowSweepGeometry(val originX: Float, val width: Float)
-
-// 一个慢词只移动一条色带。软换行只改变绘制位置，不重新开始扫色；字母宽窄也
-// 不再改变色带速度。不同 timing part 仍保留各自真实的发音窗口。
-private fun nativeSlowSweepGeometry(segments: List<NativeLyricSegment>): Array<NativeSlowSweepGeometry> {
-    val result = Array(segments.size) { NativeSlowSweepGeometry(0f, 1f) }
-    var start = 0
-    while (start < segments.size) {
-        val first = segments[start]
-        var end = start + 1
-        while (end < segments.size &&
-            segments[end].tokenStartChar == first.tokenStartChar &&
-            segments[end].tokenEndChar == first.tokenEndChar
-        ) end++
-        var width = 0f
-        for (index in start until end) width += (segments[index].right - segments[index].left).coerceAtLeast(1f)
-        var offset = 0f
-        for (index in start until end) {
-            val segment = segments[index]
-            result[index] = NativeSlowSweepGeometry(segment.left - offset, width)
-            offset += (segment.right - segment.left).coerceAtLeast(1f)
-        }
-        start = end
-    }
-    return result
-}
-
-// 紧邻汉字共用一个色带前沿。控制点绑定原始发音时间，单调插值保留字间速度，
-// 避免每个字从自身左侧重新开始，也不引入独立的逐字动画控制器。
-private class NativeContinuousHanSweep(
-    private val times: LongArray,
-    private val edges: FloatArray,
-    val fadeWidth: Float,
+// 整行共享一条扫色带，结构对齐 Apple Music（macOS Music.app 内置的 LyricsX）：每个视觉行
+// 一张渐变遮罩，带宽固定（LyricsSpecs.lineProgressionGradientFeather = 30pt，全屏 38pt 字号
+// 约 0.8em），不再按每个字自身宽度缩放，也不裁在单字内。每个音节开始时，前沿从上一音节
+// 此刻所在的位置出发，在本音节时长内线性推到「音节右缘 + 带宽 × 超前系数」；快唱的短字
+// 因此始终有大半条带罩在身后，字与字之间只变速、不跳位。音节间停顿时前沿停在上一个
+// 目标；最后一个音节在自身时长内把渐变带推过行尾。前沿全部由媒体时刻解析求值，
+// seek 与逐帧播放落在同一条轨迹上。
+private class NativeRowSweepBand(
+    private val starts: LongArray,
+    private val durations: FloatArray,
+    private val fromX: FloatArray,
+    private val toX: FloatArray,
+    private val restX: Float,
 ) {
-    private val slopes = FloatArray(times.size).also { result ->
-        val speeds = FloatArray(times.size - 1) { index ->
-            (edges[index + 1] - edges[index]) / (times[index + 1] - times[index]).toFloat()
+    // 遮罩右缘：右缘往左一条带宽内是 sung→unsung 过渡，再往左全亮。
+    fun frontAt(positionMs: Long): Float {
+        if (starts.isEmpty() || positionMs < starts[0]) return restX
+        var low = 0
+        var high = starts.lastIndex
+        while (low < high) {
+            val middle = (low + high + 1) ushr 1
+            if (starts[middle] <= positionMs) low = middle else high = middle - 1
         }
-        // 连续发音段的两端落到静止，避免色带到达边界后从非零速度瞬间硬停。
-        // 段内仍共享速度；控制点和真实起唱时间保持不变。
-        result[0] = 0f
-        result[result.lastIndex] = 0f
-        for (index in 1 until result.lastIndex) {
-            val before = speeds[index - 1]
-            val after = speeds[index]
-            val beforeDuration = (times[index] - times[index - 1]).toFloat()
-            val afterDuration = (times[index + 1] - times[index]).toFloat()
-            val beforeWeight = 2f * afterDuration + beforeDuration
-            val afterWeight = afterDuration + 2f * beforeDuration
-            result[index] = if (before > 0f && after > 0f) {
-                (beforeWeight + afterWeight) / (beforeWeight / before + afterWeight / after)
-            } else 0f
-        }
+        return valueAt(low, positionMs)
     }
 
-    fun edgeAt(positionMs: Long): Float {
-        if (positionMs <= times.first()) return edges.first()
-        if (positionMs >= times.last()) return edges.last()
-        var left = 0
-        var right = times.lastIndex
-        while (right - left > 1) {
-            val middle = (left + right) / 2
-            if (times[middle] <= positionMs) left = middle else right = middle
-        }
-        val duration = (times[right] - times[left]).toFloat()
-        val t = (positionMs - times[left]).toFloat() / duration
-        val t2 = t * t
-        val t3 = t2 * t
-        return (
-            (2f * t3 - 3f * t2 + 1f) * edges[left] +
-                (t3 - 2f * t2 + t) * duration * slopes[left] +
-                (-2f * t3 + 3f * t2) * edges[right] +
-                (t3 - t2) * duration * slopes[right]
-            ).coerceIn(edges[left], edges[right])
+    fun valueAt(index: Int, positionMs: Long): Float {
+        val t = ((positionMs - starts[index]).toFloat() / durations[index]).coerceIn(0f, 1f)
+        return fromX[index] + (toX[index] - fromX[index]) * t
     }
 }
 
-private fun nativeContinuousHanSweeps(
-    text: String,
+private fun nativeRowSweepBands(
     segments: List<NativeLyricSegment>,
-    slowAmounts: FloatArray,
-    cssPx: Float,
-): Array<NativeContinuousHanSweep?> {
-    val result = arrayOfNulls<NativeContinuousHanSweep>(segments.size)
-    val hanCounts = IntArray(segments.size) { index ->
-        val segment = segments[index]
-        if (slowAmounts[index] > 0f) return@IntArray 0
-        var cursor = segment.startChar
-        var count = 0
-        while (cursor < segment.endChar) {
-            val codePoint = text.codePointAt(cursor)
-            if (Character.UnicodeScript.of(codePoint) != Character.UnicodeScript.HAN) return@IntArray 0
-            cursor += Character.charCount(codePoint)
-            count++
+    rowCount: Int,
+    featherPx: Float,
+): Array<NativeRowSweepBand> = Array(rowCount) { row ->
+    val rowSegments = segments.filter { it.line == row }
+    // 同起点的中英文片段是同一条视觉行上的一个事件；不能让二分搜索只留下最后一段。
+    val events = rowSegments.groupBy { it.maskStartMs }.entries.sortedBy { it.key }
+    val count = events.size
+    val starts = LongArray(count)
+    val durations = FloatArray(count)
+    val fromX = FloatArray(count)
+    val toX = FloatArray(count)
+    val restX = rowSegments.minOfOrNull { it.left } ?: 0f
+    val band = NativeRowSweepBand(starts, durations, fromX, toX, restX)
+    events.forEachIndexed { index, (startMs, simultaneous) ->
+        val rightmost = simultaneous.maxBy { it.right }
+        val endMs = simultaneous.maxOf { it.maskEndMs }
+        val from = if (index == 0) restX else band.valueAt(index - 1, startMs)
+        val targetX = if (index == events.lastIndex) {
+            // 全亮边界在前沿左侧一条带宽，尾音结束时它应恰好到达本视觉行的右缘。
+            rowSegments.maxOf { it.right } + featherPx
+        } else {
+            rightmost.right + featherPx * nativeSweepOvershoot(rightmost)
         }
-        count
+        starts[index] = startMs
+        durations[index] = (endMs - startMs).coerceAtLeast(1L).toFloat()
+        fromX[index] = from
+        // 超前系数随词长变化，相邻目标可能略向左回退；前沿只进不退。
+        toX[index] = maxOf(from, targetX)
     }
-    var start = 0
-    while (start < segments.size) {
-        if (hanCounts[start] == 0) {
-            start++
-            continue
-        }
-        var end = start + 1
-        while (end < segments.size && hanCounts[end] > 0) {
-            val previous = segments[end - 1]
-            val next = segments[end]
-            val gapMs = next.maskStartMs - previous.maskEndMs
-            // 只桥接同一排的紧邻发音；标点、换行、重叠时间和明确停顿各自保留。
-            if (previous.line != next.line || previous.endChar != next.startChar ||
-                next.left <= previous.left || next.left - previous.right > cssPx * 2f ||
-                next.maskStartMs <= previous.maskStartMs || gapMs !in 0L..80L
-            ) break
-            end++
-        }
-        val count = end - start
-        if (count > 1) {
-            var totalWidth = 0f
-            var totalHan = 0
-            for (index in start until end) {
-                totalWidth += segments[index].right - segments[index].left
-                totalHan += hanCounts[index]
-            }
-            val fadeWidth = maxOf(totalWidth / totalHan * 0.25f, cssPx * 4f)
-            val times = LongArray(count + 1) { index ->
-                if (index < count) segments[start + index].maskStartMs else segments[end - 1].maskEndMs
-            }
-            val edges = FloatArray(count + 1) { index ->
-                if (index < count) segments[start + index].left - fadeWidth else segments[end - 1].right
-            }
-            val sweep = NativeContinuousHanSweep(times, edges, fadeWidth)
-            for (index in start until end) result[index] = sweep
-        }
-        start = end
+    band
+}
+
+// 行内非末音节按词长给超前量：短词 0.5 条带，短音节 0.25，其余 0.12。
+private fun nativeSweepOvershoot(segment: NativeLyricSegment): Float = when {
+    segment.wordLength in 1..2 -> NATIVE_SWEEP_OVERSHOOT_SHORT_WORD
+    nativeSweepCharCount(segment.timing.text) < 3 -> NATIVE_SWEEP_OVERSHOOT_SHORT_SYLLABLE
+    else -> NATIVE_SWEEP_OVERSHOOT
+}
+
+private fun nativeSweepCharCount(text: String): Int {
+    var count = 0
+    var cursor = 0
+    while (cursor < text.length) {
+        val codePoint = text.codePointAt(cursor)
+        if (!Character.isWhitespace(codePoint)) count++
+        cursor += Character.charCount(codePoint)
     }
-    return result
+    return count
 }
 
 // 逐帧绘制要用的所有静态几何（段裁切边界、慢词字形盒、行上下沿、宽度参数）在排版
@@ -3210,27 +3243,66 @@ private fun nativeTimedLyricPlan(
         segGlowClipLeft[idx] = segment.left - slowGlowClipPadX
         segGlowClipRight[idx] = segment.right + slowGlowClipPadX
     }
+    val segSlow = FloatArray(segments.size) { idx ->
+        nativeSlowWordAmount(
+            displayToken = segments[idx].timing,
+            sourceToken = segments[idx].sourceTiming,
+        )
+    }
     val text = layout.layoutInput.text.text
+    val glyphEndOffsets = IntArray(text.length)
+    val letterTimeline = IntArray(text.length + 1)
+    if (segSlow.any { it > 0f }) {
+        nativeForEachGrapheme(text) { start, end ->
+            val ch = text[start]
+            val visible = !nativeAppleStripsSyllableChar(ch) && !ch.isWhitespace() && !ch.isISOControl()
+            glyphEndOffsets[start] = end
+            val units = letterTimeline[start] + (if (visible) 1 else 0)
+            for (offset in start + 1..end) letterTimeline[offset] = units
+        }
+    }
+    val segLetterUnits = IntArray(segments.size)
+    val segLetterOrdinalStart = IntArray(segments.size)
     val glyphBoxLeft = FloatArray(text.length) { Float.NaN }
     val glyphBoxRight = FloatArray(text.length) { Float.NaN }
     val glyphSharedInkLeft = FloatArray(text.length) { Float.NaN }
-    segments.forEach { segment ->
+    segments.forEachIndexed { index, segment ->
+        if (segSlow[index] <= 0f) return@forEachIndexed
+        // 不拆开字形簇；遇到发音片段边界切进字形簇时保持普通词载体。
+        if (glyphEndOffsets[segment.startChar] == 0 ||
+            (segment.endChar < text.length && glyphEndOffsets[segment.endChar] == 0)
+        ) {
+            segSlow[index] = 0f
+            return@forEachIndexed
+        }
+        val firstOrdinal = letterTimeline[segment.tokenStartChar]
+        segLetterUnits[index] = (letterTimeline[segment.tokenEndChar] - firstOrdinal).coerceAtLeast(1)
+        segLetterOrdinalStart[index] = letterTimeline[segment.startChar] - firstOrdinal
         for (i in segment.startChar until segment.endChar) {
-            if (i !in text.indices) continue
+            val end = glyphEndOffsets[i]
+            if (end == 0) continue
             val ch = text[i]
-            if (ch.isWhitespace() || ch.isISOControl()) continue
-            val rawBox = layout.getBoundingBox(i)
-            if (rawBox.right <= rawBox.left) continue
+            if (nativeAppleStripsSyllableChar(ch) || ch.isWhitespace() || ch.isISOControl()) continue
+            var rawLeft = Float.POSITIVE_INFINITY
+            var rawRight = Float.NEGATIVE_INFINITY
+            for (offset in i until end) {
+                val rawBox = layout.getBoundingBox(offset)
+                if (rawBox.right <= rawBox.left) continue
+                rawLeft = minOf(rawLeft, rawBox.left)
+                rawRight = maxOf(rawRight, rawBox.right)
+            }
+            if (rawRight <= rawLeft) continue
             val box = nativeSlowGlyphVisualBox(
                 layout = layout,
                 segment = segment,
                 index = i,
-                fallbackLeft = rawBox.left,
-                fallbackRight = rawBox.right,
+                endIndex = end,
+                fallbackLeft = rawLeft,
+                fallbackRight = rawRight,
             ) ?: continue
             glyphBoxLeft[i] = box.left
             glyphBoxRight[i] = box.right
-            glyphSharedInkLeft[i] = rawBox.left
+            glyphSharedInkLeft[i] = rawLeft
         }
     }
     val rowTopArr = FloatArray(layout.lineCount) { layout.getLineTop(it) }
@@ -3244,12 +3316,6 @@ private fun nativeTimedLyricPlan(
     val rowGlowClipBottomArr = FloatArray(layout.lineCount) { line ->
         rowBottomArr[line] + slowGlowClipPad
     }
-    val segSlow = FloatArray(segments.size) { idx ->
-        nativeSlowWordAmount(
-            displayToken = segments[idx].timing,
-            sourceToken = segments[idx].sourceTiming,
-        )
-    }
     return NativeTimedLyricPlan(
         rasters = rasterCache,
         layout = layout,
@@ -3262,6 +3328,9 @@ private fun nativeTimedLyricPlan(
         segGlowClipLeft = segGlowClipLeft,
         segGlowClipRight = segGlowClipRight,
         segSlow = segSlow,
+        segLetterUnits = segLetterUnits,
+        segLetterOrdinalStart = segLetterOrdinalStart,
+        glyphEndOffsets = glyphEndOffsets,
         glyphBoxLeft = glyphBoxLeft,
         glyphBoxRight = glyphBoxRight,
         glyphSharedInkLeft = glyphSharedInkLeft,
@@ -3269,6 +3338,7 @@ private fun nativeTimedLyricPlan(
         glyphLayouts = arrayOfNulls(text.length),
         segmentLayouts = arrayOfNulls(segments.size),
         segmentInkLeft = FloatArray(segments.size) { Float.NaN },
+        sweepFeatherPx = fontPx * NATIVE_SWEEP_FEATHER_EM,
     )
 }
 
@@ -3290,9 +3360,20 @@ private fun nativeTimedGlyphTextStyle(style: TextStyle): TextStyle {
 
 private fun nativeSlowGlowClipPad(density: Density): Float {
     return with(density) {
-        (NATIVE_SLOW_SHADOW_PEAK_WEB_PX * NATIVE_SLOW_SHADOW_CLIP_RADIUS_MULTIPLIER).dp.toPx()
+        (NATIVE_SLOW_SHADOW_RADIUS_DP * NATIVE_SLOW_SHADOW_CLIP_RADIUS_MULTIPLIER).dp.toPx()
     }
 }
+
+private class NativeSweepStyle(
+    val fg: Color,
+    val unsung: Color,
+    val accent: Color,
+    val focus: Float,
+    val hdr: LyricHdr?,
+    val hdrFocus: Float,
+    val darkText: Boolean,
+    val trace: PlayerHdrTrace?,
+)
 
 private fun DrawScope.drawNativeTimedLyric(
     plan: NativeTimedLyricPlan,
@@ -3300,11 +3381,15 @@ private fun DrawScope.drawNativeTimedLyric(
     positionMs: Long,
     fg: Color,
     fgUnsung: Color,
+    lyricAccent: Color,
+    hdr: LyricHdr?,
+    hdrMix: Float,
+    hdrTrace: PlayerHdrTrace?,
     isBackgroundVocal: Boolean,
     lineFocusProgress: Float,
     linePastProgress: Float,
     useMobileAppleProfile: Boolean,
-    effectsEnabled: Boolean,
+    slowMotionEnabled: Boolean,
 ) {
     val layout = plan.layout
     val segments = plan.segments
@@ -3315,11 +3400,11 @@ private fun DrawScope.drawNativeTimedLyric(
         linePastProgress.coerceIn(0f, 1f),
     )
     if (segments.isEmpty()) {
-        val target = nativeCurrentLineColor(fg, isBackgroundVocal, useMobileAppleProfile)
+        val target = nativeCurrentLineColor(fg)
         drawText(layout, color = lerp(restingLineColor, target, lineFocusProgress.coerceIn(0f, 1f)))
         return
     }
-    // 移动端主词与副词共用 1/.35 的扫色端点；副词只在字号和自身出现时机上区分。
+    // 主词与副词在横竖屏都使用完整的已唱字色，未唱端点仍保留各自 profile。
     val focusProgress = lineFocusProgress.coerceIn(0f, 1f)
     // isPast 翻转不能直接替换 endpoint；否则最后一个尚未唱完的 token 会从
     // unsung 色瞬间跳到 past 色。整行只通过 focus/past 两条 100ms 进度连续过渡。
@@ -3331,61 +3416,65 @@ private fun DrawScope.drawNativeTimedLyric(
     val activeUnsung = lerp(restingLineColor, activeUnsungTarget, focusProgress)
     val activeSung = lerp(
         restingLineColor,
-        nativeTimedGradientSungColor(fg, isBackgroundVocal, useMobileAppleProfile),
+        fg,
         focusProgress,
     )
+    val accentTint = if (lyricAccent != Color.Unspecified && lyricAccent.alpha > 0f && focusProgress > 0f) {
+        // 与原黑/白字色混合并保留原来的 alpha 渐变，避免亮底的浅色或暗底的深色盖住笔画。
+        lerp(
+            activeSung.copy(alpha = 1f),
+            lyricAccent.copy(alpha = 1f),
+            0.40f * lyricAccent.alpha * focusProgress,
+        )
+    } else {
+        Color.Unspecified
+    }
     drawNativeSegmentSweepText(
         plan = plan,
         glyphMeasurer = glyphMeasurer,
-        fg = activeSung,
-        activeUnsung = activeUnsung,
+        sweep = NativeSweepStyle(
+            activeSung, activeUnsung, accentTint, focusProgress, hdr,
+            focusProgress * hdrMix.coerceIn(0f, 1f), fg == Color.Black, hdrTrace,
+        ),
         positionMs = positionMs,
-        glowVisibility = focusProgress,
-        effectsEnabled = effectsEnabled,
+        slowMotionEnabled = slowMotionEnabled,
     )
 }
 
 private fun DrawScope.drawNativeSegmentSweepText(
     plan: NativeTimedLyricPlan,
     glyphMeasurer: TextMeasurer,
-    fg: Color,
-    activeUnsung: Color,
+    sweep: NativeSweepStyle,
     positionMs: Long,
-    glowVisibility: Float,
-    effectsEnabled: Boolean,
+    slowMotionEnabled: Boolean,
 ) {
     val segments = plan.segments
     val wordLiftPx = plan.cssPx * NATIVE_WORD_LIFT_DP
-    var sampledSweep: NativeContinuousHanSweep? = null
-    var sweepEdge = 0f
+    var bandRow = -1
+    var bandFront = 0f
 
     // 每个 timing segment 的未唱、扫色、唱完都使用同一字形载体，
     // 不再在整句裁片与独立字形之间切换，避免上浮前后基线/字距跳动。
     segments.forEachIndexed { index, segment ->
-        if (effectsEnabled && plan.segSlow[index] > 0f) {
+        // 同一视觉行的普通词与慢词共用一条色带，每行每帧只求一次前沿。
+        if (segment.line != bandRow) {
+            bandRow = segment.line
+            bandFront = plan.sweepBands[bandRow].frontAt(positionMs)
+        }
+        val solidX = bandFront - plan.sweepFeatherPx
+        val rampEndX = bandFront
+        if (slowMotionEnabled && plan.segSlow[index] > 0f) {
             drawNativeSlowSegmentText(
                 plan = plan,
                 glyphMeasurer = glyphMeasurer,
                 segmentIndex = index,
                 slowAmount = plan.segSlow[index],
                 motionPositionMs = positionMs,
-                fg = fg,
-                activeUnsung = activeUnsung,
-                glowVisibility = glowVisibility,
+                solidX = solidX,
+                rampEndX = rampEndX,
+                sweep = sweep,
             )
         } else {
-            val width = (segment.right - segment.left).coerceAtLeast(1f)
-            val sweep = plan.hanSweeps[index]
-            if (sweep != null && sweep !== sampledSweep) {
-                sampledSweep = sweep
-                sweepEdge = sweep.edgeAt(positionMs)
-            }
-            val solidX = if (sweep != null) sweepEdge else segment.left + width * (
-                nativeSegmentFillProgress(segment, positionMs) * NATIVE_APPLE_SWEEP_TRAVEL_RATIO -
-                    NATIVE_APPLE_SWEEP_LEAD_RATIO
-                )
-            val fadeWidth = sweep?.fadeWidth ?: (width * NATIVE_APPLE_SWEEP_LEAD_RATIO)
-            val rampEndX = solidX + fadeWidth
             val liftProgress = nativeOrdinarySegmentLiftProgress(segment, positionMs)
             drawNativeIsolatedSegmentText(
                 plan = plan,
@@ -3395,9 +3484,7 @@ private fun DrawScope.drawNativeSegmentSweepText(
                 contentRight = segment.right,
                 solidX = solidX,
                 rampEndX = rampEndX,
-                fadeEndX = rampEndX.coerceAtMost(segment.right),
-                fg = fg,
-                activeUnsung = activeUnsung,
+                sweep = sweep,
                 topLeft = Offset(0f, -wordLiftPx * liftProgress),
             )
         }
@@ -3414,9 +3501,7 @@ private fun DrawScope.drawNativeIsolatedSegmentText(
     contentRight: Float,
     solidX: Float,
     rampEndX: Float,
-    fadeEndX: Float,
-    fg: Color,
-    activeUnsung: Color,
+    sweep: NativeSweepStyle,
     topLeft: Offset,
 ) {
     if (contentRight <= contentLeft) return
@@ -3431,30 +3516,16 @@ private fun DrawScope.drawNativeIsolatedSegmentText(
     val y = plan.layout.getLineBaseline(segment.line) -
         segmentLayout.getLineBaseline(0) +
         topLeft.y
-    val segmentTopLeft = Offset(originX, y)
-    when {
-        solidX >= contentRight -> drawNativeStableText(plan.rasters, segmentLayout, color = fg, topLeft = segmentTopLeft)
-        fadeEndX <= contentLeft -> drawNativeStableText(plan.rasters, segmentLayout, color = activeUnsung, topLeft = segmentTopLeft)
-        rampEndX <= solidX + 0.5f -> {
-            val edge = solidX.coerceIn(contentLeft, contentRight)
-            val edgeBrush = nativeSweepTransitionBrush(
-                fg = fg,
-                activeUnsung = activeUnsung,
-                startX = edge - originX,
-                endX = edge - originX + 1f,
-            )
-            drawNativeStableText(plan.rasters, segmentLayout, brush = edgeBrush, topLeft = segmentTopLeft, alpha = 1f)
-        }
-        else -> {
-            val brush = nativeSweepTransitionBrush(
-                fg = fg,
-                activeUnsung = activeUnsung,
-                startX = solidX - originX,
-                endX = rampEndX - originX,
-            )
-            drawNativeStableText(plan.rasters, segmentLayout, brush = brush, topLeft = segmentTopLeft, alpha = 1f)
-        }
-    }
+    drawNativeSweptText(
+        rasters = plan.rasters,
+        layout = segmentLayout,
+        contentLeft = contentLeft,
+        contentRight = contentRight,
+        topLeft = Offset(originX, y),
+        solidX = solidX,
+        rampEndX = rampEndX,
+        sweep = sweep,
+    )
 }
 
 private fun nativeSegmentTextLayout(
@@ -3500,18 +3571,36 @@ private fun nativeLayoutInkLeft(
     return if (left.isFinite()) left else 0f
 }
 
-// 扫色只改变同色文字的透明度，色带宽度由音节/字母自己的 advance 决定。
-private fun nativeSweepTransitionBrush(
+// 封面色只出现在共享扫色带内。两端保持原色，扫过后不留下染色。
+internal fun nativeSweepTransitionBrush(
     fg: Color,
     activeUnsung: Color,
+    accentTint: Color,
     startX: Float,
     endX: Float,
-): Brush = Brush.horizontalGradient(
-    colorStops = arrayOf(0f to fg, 1f to activeUnsung),
-    startX = startX,
-    endX = endX.coerceAtLeast(startX + 1f),
-    tileMode = TileMode.Clamp,
-)
+): Brush {
+    fun tintAt(position: Float, strength: Float): Color {
+        val base = lerp(fg, activeUnsung, position)
+        return lerp(base, accentTint.copy(alpha = base.alpha), strength)
+    }
+    val stops = if (accentTint == Color.Unspecified) {
+        arrayOf(0f to fg, 1f to activeUnsung)
+    } else {
+        arrayOf(
+            0f to fg,
+            0.24f to tintAt(0.24f, 0.42f),
+            0.48f to tintAt(0.48f, 1f),
+            0.76f to tintAt(0.76f, 0.42f),
+            1f to activeUnsung,
+        )
+    }
+    return Brush.horizontalGradient(
+        colorStops = stops,
+        startX = startX,
+        endX = endX.coerceAtLeast(startX + 1f),
+        tileMode = TileMode.Clamp,
+    )
+}
 
 @Composable
 private fun NativeInterludeDots(
@@ -3666,10 +3755,11 @@ private fun DrawScope.drawNativeSlowSegmentText(
     segmentIndex: Int,
     slowAmount: Float,
     motionPositionMs: Long,
-    fg: Color,
-    activeUnsung: Color,
-    glowVisibility: Float,
+    solidX: Float,
+    rampEndX: Float,
+    sweep: NativeSweepStyle,
 ) {
+    val glowVisibility = sweep.focus
     // Apple Web 使用固定 1s 的逐字强调；这里参考 AMLL 的长音包络与 additive float，
     // 让长词持续运动、相邻字母充分重叠。两条运动均由同一个媒体位置解析求值，
     // 直接合成矩阵，不启动独立时钟，也不改变歌词源的发音/扫色时序。
@@ -3691,21 +3781,12 @@ private fun DrawScope.drawNativeSlowSegmentText(
     val empGain = slowAmount.coerceIn(0f, 1f)
     // 这些是 CSS 固定 px keyframe，不应随移动端字号从 22 放到 34 后再同比放大。
     val cssPxToLocal = plan.cssPx
-    val letterStepMs = motionDurationMs /
-        segment.letterUnits.coerceAtLeast(1).toFloat() * NATIVE_SLOW_LETTER_STAGGER_RATIO
+    val letterUnits = plan.segLetterUnits[segmentIndex]
+    val letterStepMs = motionDurationMs / letterUnits.toFloat() * NATIVE_SLOW_LETTER_STAGGER_RATIO
     val baseLift = nativeSegmentLiftProgress(segment, motionPositionMs)
-    // 颜色与普通词共用 20% 过渡带和真实发音进度，形变错峰不改扫色速度。
-    val sweep = plan.slowSweepGeometry[segmentIndex]
-    val fillProgress = nativeSegmentFillProgress(segment, motionPositionMs)
-    val fadeWidth = sweep.width * NATIVE_APPLE_SWEEP_LEAD_RATIO
-    val solidX = sweep.originX + sweep.width * (
-        fillProgress * NATIVE_APPLE_SWEEP_TRAVEL_RATIO - NATIVE_APPLE_SWEEP_LEAD_RATIO
-    )
-    val rampEndX = solidX + fadeWidth
-    var glyphOrdinal = segment.letterOrdinalStart
+    // 颜色读取整行共享色带（solidX/rampEndX），形变错峰不改扫色速度。
+    var glyphOrdinal = plan.segLetterOrdinalStart[segmentIndex]
     for (i in segment.startChar until segment.endChar) {
-        if (i >= plan.glyphBoxLeft.size) break
-        if (nativeAppleStripsSyllableChar(text[i])) continue
         val boxLeft = plan.glyphBoxLeft[i]
         if (boxLeft.isNaN()) continue
         val boxRight = plan.glyphBoxRight[i]
@@ -3736,7 +3817,7 @@ private fun DrawScope.drawNativeSlowSegmentText(
             drawNativeStableText(
                 plan.rasters,
                 glyphLayout,
-                color = activeUnsung,
+                color = sweep.unsung,
                 topLeft = glyphOrigin + Offset(0f, -cssPxToLocal * NATIVE_SLOW_LIFT_SETTLE_WEB_PX * baseLift),
             )
             continue
@@ -3745,7 +3826,8 @@ private fun DrawScope.drawNativeSlowSegmentText(
             drawNativeStableText(
                 plan.rasters,
                 glyphLayout,
-                color = fg,
+                color = sweep.fg,
+                sweep = sweep,
                 topLeft = glyphOrigin + Offset(0f, -cssPxToLocal * empGain * NATIVE_SLOW_LIFT_SETTLE_WEB_PX),
             )
             continue
@@ -3759,14 +3841,16 @@ private fun DrawScope.drawNativeSlowSegmentText(
         val motionEmPx = cssPxToLocal * NATIVE_APPLE_WEB_LINE_FONT_PX
         val letterScaleValue = 1f + (NATIVE_SLOW_SCALE_PEAK - 1f) * emphasis
         val letterTranslateXPx = motionEmPx * NATIVE_SLOW_SPREAD_EM * emphasis *
-            (currentGlyphOrdinal - (segment.letterUnits - 1) * 0.5f)
+            (currentGlyphOrdinal - (letterUnits - 1) * 0.5f)
         val letterTranslateYPx = -cssPxToLocal * NATIVE_SLOW_LIFT_SETTLE_WEB_PX * baseLift -
             motionEmPx * (NATIVE_SLOW_FLOAT_EM * floatLift * empGain + NATIVE_SLOW_SHAPE_LIFT_EM * emphasis)
         // 固定 blur 半径，只连续改变光晕透明度，避免每帧以新半径重建阴影。
-        val shadowBlurPx = cssPxToLocal * NATIVE_SLOW_SHADOW_PEAK_WEB_PX
+        val shadowBlurPx = cssPxToLocal * NATIVE_SLOW_SHADOW_RADIUS_DP
         val shadowOpacity = NATIVE_SLOW_SHADOW_PEAK_ALPHA * emphasis
         val glyphCenter = (boxLeft + boxRight) * 0.5f
-        val fadeEndX = rampEndX.coerceAtMost(boxRight)
+        // 反算到字形变换前的坐标，字形放大/移位时扫色带仍留在原视觉行坐标。
+        fun inverseGlyphX(x: Float): Float = glyphCenter +
+            (x - letterTranslateXPx - glyphCenter) / letterScaleValue
         fun DrawScope.drawGlyph(lineTopLeft: Offset) {
             val glyphTopLeft = Offset(
                 // 与普通 segment 一样，逐字母排版也锚定回原 Paragraph 的 ink left。
@@ -3793,17 +3877,16 @@ private fun DrawScope.drawNativeSlowSegmentText(
                     glowRight = glowClipRight,
                 )
             }
-            drawNativeSlowGlyphSweepText(
+            drawNativeSweptText(
                 rasters = plan.rasters,
-                glyphLayout = glyphLayout,
-                glyphLeft = boxLeft,
-                glyphRight = boxRight,
+                layout = glyphLayout,
+                contentLeft = boxLeft,
+                contentRight = boxRight,
                 topLeft = glyphTopLeft,
-                solidX = solidX,
-                rampEndX = rampEndX,
-                fadeEndX = fadeEndX,
-                fg = fg,
-                activeUnsung = activeUnsung,
+                sweep = sweep,
+                emphasis = emphasis,
+                solidX = inverseGlyphX(solidX),
+                rampEndX = inverseGlyphX(rampEndX),
             )
         }
 
@@ -3820,33 +3903,37 @@ private fun DrawScope.drawNativeSlowSegmentText(
 
 }
 
-// 慢词逐字母：每个字母本就是「独立单字排版」（overflow=Visible、行高 1.70em）按 baseline
-// 对齐绘制，sweep 文本不套垂直裁切，descender 天然完整。这里对所有字母（含 g/j/y/p/q）
-// 一律走同一条横向扫色渐变，不再对下伸字母单列单色分支——保证下伸字母同样有逐字扫光。
-private fun DrawScope.drawNativeSlowGlyphSweepText(
+// 普通词与慢词字形共用同一条横向扫色，按各自排版锚点把行坐标转为字形本地坐标。
+private fun DrawScope.drawNativeSweptText(
     rasters: NativeLyricRasterCache,
-    glyphLayout: TextLayoutResult,
-    glyphLeft: Float,
-    glyphRight: Float,
+    layout: TextLayoutResult,
+    contentLeft: Float,
+    contentRight: Float,
     topLeft: Offset,
     solidX: Float,
     rampEndX: Float,
-    fadeEndX: Float,
-    fg: Color,
-    activeUnsung: Color,
+    sweep: NativeSweepStyle,
+    emphasis: Float = 0f,
 ) {
-    if (glyphRight <= glyphLeft) return
+    if (contentRight <= contentLeft) return
     when {
-        solidX >= glyphRight -> drawNativeStableText(rasters, glyphLayout, color = fg, topLeft = topLeft)
-        fadeEndX <= glyphLeft -> drawNativeStableText(rasters, glyphLayout, color = activeUnsung, topLeft = topLeft)
+        solidX >= contentRight -> drawNativeStableText(
+            rasters, layout, color = sweep.fg, topLeft = topLeft, sweep = sweep, emphasis = emphasis,
+        )
+        rampEndX <= contentLeft -> drawNativeStableText(rasters, layout, color = sweep.unsung, topLeft = topLeft)
         else -> {
             val brush = nativeSweepTransitionBrush(
-                fg = fg,
-                activeUnsung = activeUnsung,
+                fg = sweep.fg,
+                activeUnsung = sweep.unsung,
+                accentTint = sweep.accent,
                 startX = solidX - topLeft.x,
-                endX = rampEndX.coerceAtLeast(solidX + 1f) - topLeft.x,
+                endX = rampEndX - topLeft.x,
             )
-            drawNativeStableText(rasters, glyphLayout, brush = brush, topLeft = topLeft, alpha = 1f)
+            drawNativeStableText(
+                rasters, layout, brush = brush, topLeft = topLeft,
+                sweep = sweep, emphasis = emphasis,
+                sweepStart = solidX - topLeft.x, sweepEnd = rampEndX - topLeft.x,
+            )
         }
     }
 }
@@ -3886,11 +3973,10 @@ private fun nativeSlowGlyphLayout(
     text: String,
     index: Int,
 ): TextLayoutResult? {
-    if (index !in plan.glyphLayouts.indices || index !in text.indices) return null
     plan.glyphLayouts[index]?.let { return it }
     return runCatching {
         glyphMeasurer.measure(
-            text = AnnotatedString(text[index].toString()),
+            text = AnnotatedString(text.substring(index, plan.glyphEndOffsets[index])),
             style = plan.glyphStyle,
             softWrap = false,
             overflow = TextOverflow.Visible,
@@ -3935,13 +4021,16 @@ private fun nativeSlowGlyphVisualBox(
     layout: TextLayoutResult,
     segment: NativeLyricSegment,
     index: Int,
+    endIndex: Int,
     fallbackLeft: Float,
     fallbackRight: Float,
 ): NativeSlowGlyphVisualBox? {
-    val textLength = layout.layoutInput.text.text.length
-    if (textLength <= 0 || index !in 0 until textLength) return null
     val startX = layout.getHorizontalPosition(index, usePrimaryDirection = true)
-    val endX = layout.getHorizontalPosition((index + 1).coerceAtMost(textLength), usePrimaryDirection = true)
+    val endX = if (layout.getLineForOffset(endIndex) == segment.line) {
+        layout.getHorizontalPosition(endIndex, usePrimaryDirection = true)
+    } else {
+        if (startX <= fallbackLeft) fallbackRight else fallbackLeft
+    }
     val advanceLeft = minOf(startX, endX).coerceIn(segment.left, segment.right)
     val advanceRight = maxOf(startX, endX).coerceIn(segment.left, segment.right)
     val fallbackClampedLeft = fallbackLeft.coerceIn(segment.left, segment.right)
@@ -3968,14 +4057,12 @@ private data class NativeLyricSegment(
     val wordEndMs: Long,
     val slowStartMs: Long,
     val slowEndMs: Long,
-    val segmentStartProgress: Float,
-    val segmentEndProgress: Float,
+    // 所属整词的可见字符数（Apple Syllable.wordLength），决定色带超前量。
+    val wordLength: Int,
     val tokenStartChar: Int,
     val tokenEndChar: Int,
     val startChar: Int,
     val endChar: Int,
-    val letterUnits: Int,
-    val letterOrdinalStart: Int,
 )
 
 private data class NativePronunciationSlice(
@@ -4021,6 +4108,7 @@ private fun nativeLyricSegments(
                     sourceTiming = slice.sourceTiming,
                     wordStartMs = sourceTiming.startMs,
                     wordEndMs = sourceTiming.effectiveEndMs(),
+                    wordLength = nativeSweepCharCount(timing.text),
                     start = segStart,
                     end = lineEnd,
                     tokenStart = sliceStart,
@@ -4152,6 +4240,7 @@ private fun nativeAddSegment(
     sourceTiming: PipoLyricChar,
     wordStartMs: Long,
     wordEndMs: Long,
+    wordLength: Int,
     start: Int,
     end: Int,
     tokenStart: Int,
@@ -4164,7 +4253,7 @@ private fun nativeAddSegment(
     var sharedInkLeft = Float.POSITIVE_INFINITY
     for (i in start until end) {
         // Apple 的 gradient 宽度来自整个 `.syllable` inline box，不是 glyph ink bounds。
-        // Android 旧版只合并 getBoundingBox() 墨迹，窄字/标点的 20% 过渡带会缩成硬切。
+        // 只合并 getBoundingBox() 墨迹会让窄字/标点的右缘偏左，色带目标随之提前。
         // 这里使用每个字符的 advance 区间，并把负悬伸墨迹并入安全边界；尾随空白仍
         // 不属于 syllable（Apple 把词间距放在 outer group 的 ::after）。
         if (i in text.indices && (text[i].isWhitespace() || text[i].isISOControl())) continue
@@ -4205,18 +4294,11 @@ private fun nativeAddSegment(
                 wordEndMs = wordEndMs,
                 slowStartMs = slowStartMs,
                 slowEndMs = slowEndMs,
-                segmentStartProgress = 0f,
-                segmentEndProgress = 1f,
+                wordLength = wordLength,
                 tokenStartChar = tokenStart,
                 tokenEndChar = tokenEnd,
                 startChar = start,
                 endChar = end,
-                letterUnits = nativeAppleLetterTimelineUnits(timing.text),
-                letterOrdinalStart = nativeAppleLetterOrdinalBefore(
-                    text = text,
-                    start = tokenStart,
-                    end = start,
-                ),
             ),
         )
     }
@@ -4254,39 +4336,6 @@ private fun nativeSmoothLiftProgress(progress: Float): Float {
     return t * t * (3f - 2f * t)
 }
 
-private fun nativeSegmentFillProgress(
-    segment: NativeLyricSegment,
-    positionMs: Long,
-): Float {
-    return nativeSegmentTimelineProgress(
-        segment = segment,
-        positionMs = positionMs,
-    )
-}
-
-private fun nativeSegmentTimelineProgress(
-    segment: NativeLyricSegment,
-    positionMs: Long,
-    timelineEndMs: Long = segment.maskEndMs,
-): Float {
-    // Apple Web gives every `.syllable` one linear data-delay/data-duration
-    // timeline. Store that window in NativeLyricSegment so draw frames do not
-    // need to walk back through the token object for every segment.
-    val maskStartMs = segment.maskStartMs
-    val maskEndMs = timelineEndMs.coerceAtLeast(maskStartMs + 1L)
-    val tokenProgress = when {
-        positionMs <= maskStartMs -> 0f
-        positionMs >= maskEndMs -> 1f
-        else -> ((positionMs - maskStartMs).toFloat() / (maskEndMs - maskStartMs).toFloat())
-            .coerceIn(0f, 1f)
-    }
-    val start = segment.segmentStartProgress
-    val end = segment.segmentEndProgress
-    if (tokenProgress <= start) return 0f
-    if (tokenProgress >= end) return 1f
-    return ((tokenProgress - start) / (end - start).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
-}
-
 private fun nativeAppleSyllableEndMs(token: PipoLyricChar): Long {
     return (token.startMs + token.durationMs.coerceAtLeast(1L)).coerceAtLeast(token.startMs + 1L)
 }
@@ -4305,28 +4354,25 @@ private fun nativeAppleEmphasisContentUnits(text: String): Int {
     // Apple's word object carries trailing spaces as `hasTrailingWhitespace`; `content.length`
     // does not include that visual gap. YRC keeps spaces attached to the token, so strip only
     // trailing whitespace before applying the >=1s && <=7 emphasis gate.
-    return text.dropLastWhile { it.isWhitespace() || it.isISOControl() }.length.coerceAtLeast(1)
-}
-
-private fun nativeAppleLetterTimelineUnits(text: String): Int {
-    // `data-content` is already whitespace-free in Apple Web; exclude attached YRC
-    // trailing spaces here so slow-letter wave timing is not divided by an invisible unit.
-    return text.count {
-        !nativeAppleStripsSyllableChar(it) && !it.isWhitespace() && !it.isISOControl()
-    }.coerceAtLeast(1)
-}
-
-private fun nativeAppleLetterOrdinalBefore(text: String, start: Int, end: Int): Int {
-    val safeStart = start.coerceIn(0, text.length)
-    val safeEnd = end.coerceIn(safeStart, text.length)
+    val end = text.indexOfLast { !it.isWhitespace() && !it.isISOControl() } + 1
     var count = 0
-    for (index in safeStart until safeEnd) {
-        val ch = text[index]
-        if (!nativeAppleStripsSyllableChar(ch) && !ch.isWhitespace() && !ch.isISOControl()) {
-            count++
-        }
+    nativeForEachGrapheme(text) { start, _ ->
+        if (start >= end || count > NATIVE_SLOW_WORD_MAX_UNITS) return count.coerceAtLeast(1)
+        count++
     }
-    return count
+    return count.coerceAtLeast(1)
+}
+
+private inline fun nativeForEachGrapheme(text: String, block: (start: Int, end: Int) -> Unit) {
+    val iterator = android.icu.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
+    iterator.setText(text)
+    var start = iterator.first()
+    var end = iterator.next()
+    while (end != android.icu.text.BreakIterator.DONE) {
+        block(start, end)
+        start = end
+        end = iterator.next()
+    }
 }
 
 private fun nativeAppleStripsSyllableChar(ch: Char): Boolean {
@@ -4385,28 +4431,8 @@ private fun nativePastLineColor(
 
 private fun nativeCurrentLineColor(
     fg: Color,
-    isBackgroundVocal: Boolean,
-    useMobileAppleProfile: Boolean,
 ): Color {
-    val alpha = when {
-        !useMobileAppleProfile -> NATIVE_GRADIENT_ACTIVE_ALPHA
-        isBackgroundVocal -> NATIVE_MOBILE_CURRENT_ALPHA
-        else -> NATIVE_MOBILE_CURRENT_ALPHA
-    }
-    return fg.copy(alpha = fg.alpha * alpha)
-}
-
-private fun nativeTimedGradientSungColor(
-    fg: Color,
-    isBackgroundVocal: Boolean,
-    useMobileAppleProfile: Boolean,
-): Color {
-    val alpha = when {
-        !useMobileAppleProfile -> NATIVE_GRADIENT_ACTIVE_ALPHA
-        isBackgroundVocal -> NATIVE_MOBILE_SUNG_ALPHA
-        else -> NATIVE_MOBILE_SUNG_ALPHA
-    }
-    return fg.copy(alpha = fg.alpha * alpha)
+    return fg.copy(alpha = fg.alpha * NATIVE_CURRENT_LINE_ALPHA)
 }
 
 private fun nativeTimedGradientUnsungColor(
@@ -4437,15 +4463,31 @@ private fun nativeLineBlur(
     }
 }
 
-private fun nativeHasStaticSubline(line: PipoLyricLine): Boolean {
+internal fun nativeHasStaticSubline(line: PipoLyricLine): Boolean {
     return line.companionLines.any {
         it.role == PipoLyricRole.Translation || it.role == PipoLyricRole.Romaji
+    }
+}
+
+private fun PipoLyricLine.hasOpposingCompanion(): Boolean = companionLines.any {
+    it.role == PipoLyricRole.Companion && nativeCompanionAlignment(this, it) != alignment
+}
+
+private fun nativeCompanionAlignment(
+    line: PipoLyricLine,
+    companion: PipoLyricLine,
+): PipoLyricAlignment {
+    return if (companion.hasExplicitSinger || companion.alignment == PipoLyricAlignment.End) {
+        companion.alignment
+    } else {
+        line.alignment
     }
 }
 
 private data class NativeTimelineSnapshot(
     val targetIndex: Int,
     val targetSlotIndex: Int,
+    val staggerAnchorSlotIndex: Int,
     val currentLineIndex: Int,
     val activeIndices: Set<Int>,
     val pastCount: Int,
@@ -4476,17 +4518,11 @@ private data class NativeLyricSlotPlan(
 )
 
 // 时间轴快照由帧时钟驱动，但只在 current/target 离散结果变化时写回 Compose state。
-// 行起止时间在这里一次预计算
-//（nativeLineAudioEndMs 每次调用都要 chars+companions 拼接/扫描——放在每帧就是
-// 主线程的稳定 GC 与 CPU 热源），快照本身在内容不变时复用同一实例，稳态零分配。
+// 预计算每句主词的起止时间；伴唱由自己的播放状态驱动。
+// 快照在内容不变时复用同一实例，稳态零分配。
 private class NativeTimelineCache(lines: List<PipoLyricLine>) {
-    val startMs = LongArray(lines.size) { nativeTimelineStartMs(lines, it) }
-    val endMs = LongArray(lines.size) { nativeTimelineEndMs(lines, it) }
-    // 主句滚动只看自身词级区间；完整人声区间继续驱动副词/和声的绘制。
-    val mainStartMs = LongArray(lines.size) { index ->
-        lines[index].chars.minOfOrNull { it.startMs } ?: lines[index].startMs
-    }
-    val mainEndMs = LongArray(lines.size) { index -> nativeLineMainEndMs(lines[index]) }
+    private val mainStartMs = LongArray(lines.size) { index -> nativeLineMainStartMs(lines[index]) }
+    private val mainEndMs = LongArray(lines.size) { index -> nativeLineMainEndMs(lines[index]) }
     private val mainSide = IntArray(lines.size) { index ->
         if (lines[index].alignment == PipoLyricAlignment.End) 1 else 0
     }
@@ -4497,21 +4533,64 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
         .sortedWith(compareBy<Int> { mainStartMs[it] }.thenBy { it })
         .toIntArray()
     private val sortedStartOrder = lines.indices
-        .sortedWith(compareBy<Int> { startMs[it] }.thenBy { it })
+        .sortedWith(compareBy<Int> { mainStartMs[it] }.thenBy { it })
         .toIntArray()
-    private val sortedStartMs = LongArray(lines.size) { rank -> startMs[sortedStartOrder[rank]] }
+    private val sortedStartMs = LongArray(lines.size) { rank -> mainStartMs[sortedStartOrder[rank]] }
     private val sortedEndOrder = lines.indices
-        .sortedWith(compareBy<Int> { endMs[it] }.thenBy { it })
+        .sortedWith(compareBy<Int> { mainEndMs[it] }.thenBy { it })
         .toIntArray()
-    private val sortedEndMs = LongArray(lines.size) { rank -> endMs[sortedEndOrder[rank]] }
+    private val sortedEndMs = LongArray(lines.size) { rank -> mainEndMs[sortedEndOrder[rank]] }
     private val endRank = IntArray(lines.size).also { ranks ->
         sortedEndOrder.forEachIndexed { rank, lineIndex -> ranks[lineIndex] = rank }
     }
     private val slotPlan = nativeBuildLyricSlots(lines, mainStartMs, mainEndMs)
     val slots: List<NativeLyricSlot> = slotPlan.slots
-    val slotStartMs = LongArray(slots.size) { idx -> slots[idx].startMs }
+    val slotCueMs = LongArray(slots.size).also { cues ->
+        var previousVocalEndMs: Long? = null
+        slots.forEachIndexed { index, slot ->
+            val cue = when (slot) {
+                is NativeLyricSlot.Interlude -> slot.startMs
+                is NativeLyricSlot.Line -> {
+                    val line = lines[slot.lineIndex]
+                    val leadMs = if (line.chars.isEmpty()) {
+                        NATIVE_LINE_ONLY_FOCUS_LEAD_MS
+                    } else {
+                        previousVocalEndMs?.let { endMs ->
+                            val gap = (slot.startMs - endMs).coerceIn(200L, 750L)
+                            480L + ((gap - 200L) * 270f / 550f).roundToLong()
+                        } ?: 500L
+                    }
+                    if (line.role == PipoLyricRole.Primary) {
+                        previousVocalEndMs = maxOf(previousVocalEndMs ?: 0L, slot.endMs)
+                    }
+                    // 密集短句最多预滚相邻起唱间隔的 55%，避免上一句还没唱就跳到下一句。
+                    // 同刻起唱的双声部共用一个预滚点，实际高亮仍取各自的主唱时间。
+                    val previous = slots.getOrNull(index - 1)
+                    when {
+                        previous !is NativeLyricSlot.Line -> (slot.startMs - leadMs).coerceAtLeast(0L)
+                        slot.startMs == previous.startMs -> cues[index - 1]
+                        else -> {
+                            val interval = (slot.startMs - previous.startMs).coerceAtLeast(0L)
+                            slot.startMs - minOf(leadMs, (interval * 0.55f).roundToLong())
+                        }
+                    }
+                }
+            }
+            // 短句连续切换时保证每句都有焦点时间，同时不把任何切行推迟到实际开唱之后。
+            val earliestCue = if (index == 0) {
+                0L
+            } else {
+                val spacing = (slot.startMs - slots[index - 1].startMs).coerceIn(0L, NATIVE_MIN_FOCUS_INTERVAL_MS)
+                cues[index - 1] + spacing
+            }
+            cues[index] = maxOf(cue, earliestCue)
+        }
+    }
     val lineToSlot: IntArray = slotPlan.lineToSlot
+    val hasOpposingSingers = primaryIndices.any { mainSide[it] == 0 } &&
+        primaryIndices.any { mainSide[it] == 1 }
     private val mainDuetLines = BooleanArray(lines.size)
+    private val duetPreviewAnchor = IntArray(lines.size) { -1 }
     private val latestMainLineBySide = IntArray(2) { -1 }
     private var mainStartedCount = 0
     private var lastMainPositionMs = Long.MIN_VALUE
@@ -4529,10 +4608,17 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
             nextStartBySide[side] = mainStartMs[lineIndex]
         }
         val latestEndBySide = LongArray(2) { Long.MIN_VALUE }
+        val latestEndLineBySide = IntArray(2) { -1 }
         for (lineIndex in sortedMainStartOrder) {
             val side = mainSide[lineIndex]
             mainDuetLines[lineIndex] = latestEndBySide[1 - side] > mainStartMs[lineIndex]
-            latestEndBySide[side] = maxOf(latestEndBySide[side], duetEndMs[lineIndex])
+            if (mainDuetLines[lineIndex]) {
+                duetPreviewAnchor[lineIndex] = minOf(lineIndex, latestEndLineBySide[1 - side])
+            }
+            if (duetEndMs[lineIndex] >= latestEndBySide[side]) {
+                latestEndBySide[side] = duetEndMs[lineIndex]
+                latestEndLineBySide[side] = lineIndex
+            }
         }
         val earliestStartBySide = LongArray(2) { Long.MAX_VALUE }
         for (rank in sortedMainStartOrder.indices.reversed()) {
@@ -4544,9 +4630,45 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
         }
     }
 
+    // 至少三句连续短句才连成一次运动。间奏、同刻起唱和独立对唱仍走原有锚点选择。
+    fun connectedPhrases(playbackRate: Float): BooleanArray {
+        val short = BooleanArray(slots.size)
+        for (index in 0 until slots.lastIndex) {
+            val first = slots[index] as? NativeLyricSlot.Line ?: continue
+            val second = slots[index + 1] as? NativeLyricSlot.Line ?: continue
+            if (mainDuetLines[first.lineIndex] || mainDuetLines[second.lineIndex]) continue
+            val gap = second.startMs - first.startMs
+            short[index] = gap > 0L && gap / playbackRate <= 620f
+        }
+        return BooleanArray(slots.size) { i ->
+            short[i] && ((i > 0 && short[i - 1]) || short[i + 1])
+        }
+    }
+
+    // 临界阻尼的响应时间与刚度平方根成反比。按真实起唱间隔和倍速缩短响应，
+    // 不改变词时间、声部时序或普通速度下长句的缓动。
+    fun motionTempo(slotIndex: Int, playbackRate: Float): Float {
+        val slot = slots[slotIndex] as? NativeLyricSlot.Line ?: return 1f
+        val before = slots.getOrNull(slotIndex - 1) as? NativeLyricSlot.Line
+        val after = slots.getOrNull(slotIndex + 1) as? NativeLyricSlot.Line
+        val previousGap = before?.let { slot.startMs - it.startMs }?.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val nextGap = after?.let { it.startMs - slot.startMs }?.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val gap = minOf(previousGap, nextGap) / playbackRate
+        return maxOf(playbackRate, 480f / gap).coerceIn(1f, 2.25f)
+    }
+
     fun isDuetLine(lineIndex: Int): Boolean = mainDuetLines[lineIndex]
 
-    fun scrollTargetSlotIndex(playbackPositionMs: Long, targetPositionMs: Long): Int {
+    var staggerAnchorSlotIndex: Int = 0
+        private set
+
+    // 列表可以定位到一组演唱行的第一行，错峰从该组最后一行之后开始。
+    private fun selectScrollTarget(targetSlot: Int, lastSingingSlot: Int = targetSlot): Int {
+        staggerAnchorSlotIndex = lastSingingSlot
+        return targetSlot
+    }
+
+    fun scrollTargetSlotIndex(playbackPositionMs: Long): Int {
         if (playbackPositionMs < lastMainPositionMs) {
             // 回听/seek 后重新定位，不能保留前一次播放的停留状态。
             latestMainLineBySide.fill(-1)
@@ -4568,15 +4690,25 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
             it >= 0 && playbackPositionMs < mainEndMs[it]
         } ?: -1
         if (leftLine >= 0 && rightLine >= 0) {
-            return lineToSlot[minOf(leftLine, rightLine)]
+            return selectScrollTarget(
+                targetSlot = lineToSlot[minOf(leftLine, rightLine)],
+                lastSingingSlot = lineToSlot[maxOf(leftLine, rightLine)],
+            )
         }
-        // 对唱进入和退出都跟随仍在唱的主句，避免 +250ms 前瞻先移到另一侧再回弹。
+        // 对唱进入和退出都跟随仍在唱的主句，避免切行前瞻先移到另一侧再回弹。
         // 普通连续句保留提前滚动，不等待上一句区间结束，也不改逐字动画时间。
         val singingLine = maxOf(leftLine, rightLine)
         if (singingLine >= 0 && mainDuetLines[singingLine]) {
-            return lineToSlot[singingLine]
+            return selectScrollTarget(lineToSlot[singingLine])
         }
-        return nativeTargetSlotIndex(this, targetPositionMs)
+        val cueSlotIndex = (nativeUpperBound(slotCueMs, playbackPositionMs, slots.size) - 1).coerceIn(slots.indices)
+        val cueLineIndex = (slots[cueSlotIndex] as? NativeLyricSlot.Line)?.lineIndex
+        if (cueLineIndex != null && playbackPositionMs < mainStartMs[cueLineIndex]) {
+            val previewAnchor = duetPreviewAnchor[cueLineIndex]
+            // 两边同刻开唱时，预滚与实际双声部都锚在前一行。
+            if (previewAnchor >= 0) return selectScrollTarget(lineToSlot[previewAnchor], cueSlotIndex)
+        }
+        return selectScrollTarget(cueSlotIndex)
     }
 
     val activeLines = java.util.TreeSet<Int>()
@@ -4595,7 +4727,7 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
             while (startedCount < sortedStartMs.size && sortedStartMs[startedCount] <= targetPositionMs) {
                 val lineIndex = sortedStartOrder[startedCount]
                 startedCount++
-                if (endMs[lineIndex] >= targetPositionMs) {
+                if (mainEndMs[lineIndex] >= targetPositionMs) {
                     if (activeLines.add(lineIndex)) activeRevision++
                 }
             }
@@ -4611,7 +4743,7 @@ private class NativeTimelineCache(lines: List<PipoLyricLine>) {
             while (pastCount > 0 && sortedEndMs[pastCount - 1] >= targetPositionMs) {
                 pastCount--
                 val lineIndex = sortedEndOrder[pastCount]
-                if (startMs[lineIndex] <= targetPositionMs && endMs[lineIndex] >= targetPositionMs) {
+                if (mainStartMs[lineIndex] <= targetPositionMs && mainEndMs[lineIndex] >= targetPositionMs) {
                     if (activeLines.add(lineIndex)) activeRevision++
                 }
             }
@@ -4629,40 +4761,25 @@ private fun nativeTimelineSnapshot(
     cache: NativeTimelineCache,
     playbackPositionMs: Long,
 ): NativeTimelineSnapshot {
-    if (lines.isEmpty()) return NativeTimelineSnapshot(0, 0, -1, emptySet(), 0, 0L)
-    val targetPositionMs = playbackPositionMs + NATIVE_SCROLL_FOCUS_LEAD_MS
-    val fallbackSlotIndex = nativeTargetSlotIndex(cache, targetPositionMs)
-    val fallbackSlot = cache.slots[fallbackSlotIndex]
-
-    // 行样式仍取 playback+250ms 时全部演唱区间中源顺序最后一行。
-    // 重叠对唱 A[0,10s]、B[5,6s] 的高亮可以 A -> B -> A，滚动目标不随之回退。
-    cache.updateActiveLines(targetPositionMs)
-    val activeCount = cache.activeLines.size
-    val currentLineIndex = if (activeCount > 0) {
-        cache.activeLines.last()
-    } else {
-        when (fallbackSlot) {
-            is NativeLyricSlot.Line -> if (targetPositionMs < fallbackSlot.startMs) {
-                -1
-            } else {
-                fallbackSlot.lineIndex
-            }
-            is NativeLyricSlot.Interlude -> -1
-        }
-    }
-    // 主句滚动与完整人声高亮分开；前一主句结束即放行，不等待其副词或后一句结束。
-    val targetSlotIndex = cache.scrollTargetSlotIndex(playbackPositionMs, targetPositionMs)
-    val target = when (val targetSlot = cache.slots[targetSlotIndex]) {
+    if (lines.isEmpty()) return NativeTimelineSnapshot(0, 0, 0, -1, emptySet(), 0, 0L)
+    // 滚动提前量只决定焦点，主词和伴唱的活跃区间跟真实播放位置。
+    cache.updateActiveLines(playbackPositionMs)
+    val targetSlotIndex = cache.scrollTargetSlotIndex(playbackPositionMs)
+    val targetSlot = cache.slots[targetSlotIndex]
+    val currentLineIndex = if (targetSlot is NativeLyricSlot.Line &&
+        playbackPositionMs >= cache.slotCueMs[targetSlotIndex]
+    ) targetSlot.lineIndex else -1
+    val target = when (targetSlot) {
         is NativeLyricSlot.Line -> targetSlot.lineIndex
         is NativeLyricSlot.Interlude -> targetSlot.nextLineIndex
     }.coerceIn(lines.indices)
-    // end 与 ledTime 相等的最后一帧仍属于 active；只有 end < ledTime 才是 past。
     val pastCount = cache.pastCount
 
     val last = cache.lastSnapshot
     if (last != null &&
         last.targetIndex == target &&
         last.targetSlotIndex == targetSlotIndex &&
+        last.staggerAnchorSlotIndex == cache.staggerAnchorSlotIndex &&
         last.currentLineIndex == currentLineIndex &&
         last.pastCount == pastCount &&
         last.activeRevision == cache.activeRevision
@@ -4673,6 +4790,7 @@ private fun nativeTimelineSnapshot(
     val snapshot = NativeTimelineSnapshot(
         targetIndex = target,
         targetSlotIndex = targetSlotIndex,
+        staggerAnchorSlotIndex = cache.staggerAnchorSlotIndex,
         currentLineIndex = currentLineIndex,
         activeIndices = active,
         pastCount = pastCount,
@@ -4705,10 +4823,14 @@ private fun nativeBuildLyricSlots(
         }
     }
 
-    if (starts[0] > NATIVE_INTERLUDE_MIN_GAP_MS) {
+    fun firstVocal(index: Int) = lines[index].companionLines.fold(starts[index]) { start, child ->
+        if (child.role == PipoLyricRole.Companion) minOf(start, nativeLineMainStartMs(child)) else start
+    }
+    val introEndMs = firstVocal(0)
+    if (introEndMs >= NATIVE_INTRO_MIN_GAP_MS) {
         addInterlude(
             startMs = 0L,
-            endMs = starts[0] - 1L,
+            endMs = introEndMs - 1L,
             anchorLineIndex = -1,
             nextLineIndex = 0,
         )
@@ -4724,9 +4846,12 @@ private fun nativeBuildLyricSlots(
             ),
         )
         sungThroughMs = maxOf(sungThroughMs, ends[idx])
+        for (child in lines[idx].companionLines) {
+            if (child.role == PipoLyricRole.Companion) sungThroughMs = maxOf(sungThroughMs, nativeLineMainEndMs(child))
+        }
         if (idx < lines.lastIndex) {
-            val nextStart = starts[idx + 1]
-            // 某个短句结束不代表间奏，须等所有在前的主句结束；副词不延长间奏等待。
+            val nextStart = firstVocal(idx + 1)
+            // 主唱独立收尾，间奏指示则等所有声部都唱完再出现。
             val gap = nextStart - sungThroughMs
             if (gap > NATIVE_INTERLUDE_MIN_GAP_MS) {
                 addInterlude(
@@ -4741,29 +4866,7 @@ private fun nativeBuildLyricSlots(
     return NativeLyricSlotPlan(slots, lineToSlot)
 }
 
-private fun nativeTargetSlotIndex(
-    cache: NativeTimelineCache,
-    targetPositionMs: Long,
-): Int {
-    val slots = cache.slots
-    if (slots.isEmpty()) return 0
-    val targetIndex = nativeUpperBound(cache.slotStartMs, targetPositionMs, slots.size) - 1
-    return targetIndex.coerceIn(slots.indices)
-}
-
-private fun nativeTimelineStartMs(lines: List<PipoLyricLine>, index: Int): Long {
-    return nativeLineAudioStartMs(lines[index]).coerceAtLeast(0L)
-}
-
-private fun nativeTimelineEndMs(lines: List<PipoLyricLine>, index: Int): Long {
-    return nativeLineAudioEndMs(lines[index])
-}
-
 private fun nativeLineMainStartMs(line: PipoLyricLine): Long {
-    return minOf(line.startMs, line.chars.firstOrNull()?.startMs ?: line.startMs)
-}
-
-private fun nativeBackgroundVocalStartMs(line: PipoLyricLine): Long {
     return line.chars.minOfOrNull { it.startMs } ?: line.startMs
 }
 
@@ -4772,276 +4875,395 @@ private fun nativeLineMainEndMs(line: PipoLyricLine): Long {
         ?: (line.startMs + line.durationMs)
 }
 
-private fun nativeLineAudioStartMs(line: PipoLyricLine): Long {
-    val ownStart = nativeLineMainStartMs(line)
-    val companionStart = line.companionLines
-        .filter { it.role == PipoLyricRole.Companion }
-        .minOfOrNull { nativeLineMainStartMs(it) }
-    return minOf(ownStart, companionStart ?: ownStart)
+private fun interface LyricFrameListener {
+    fun tick(mediaMs: Long, sequence: Long?, realign: Boolean)
 }
 
-private fun nativeLineAudioEndMs(line: PipoLyricLine): Long {
-    val timedCompanions = line.companionLines.filter { it.role == PipoLyricRole.Companion }
-    val timedChars = line.chars + timedCompanions.flatMap { it.chars }
-    val charEnd = timedChars.maxOfOrNull { it.startMs + it.durationMs.coerceAtLeast(1L) }
-    val lineEnd = maxOf(
-        line.startMs + line.durationMs,
-        timedCompanions.maxOfOrNull { it.startMs + it.durationMs } ?: line.startMs,
-    )
-    return charEnd ?: lineEnd
-}
-
-@Composable
-private fun rememberNativeRawPositionState(
-    fallbackPositionMs: Long,
-    positionProvider: (() -> Long)?,
-    sessionKey: String,
-    initialPositionMs: Long,
-): State<Long> {
-    val providerState = rememberUpdatedState(positionProvider)
-    val fallbackState = rememberUpdatedState(fallbackPositionMs.coerceAtLeast(0L))
-    val out = remember(sessionKey) { mutableLongStateOf(initialPositionMs.coerceAtLeast(0L)) }
-    LaunchedEffect(sessionKey, positionProvider) {
-        snapshotFlow {
-            providerState.value?.invoke()?.coerceAtLeast(0L) ?: fallbackState.value
-        }
-            .distinctUntilChanged()
-            .collect { nextPositionMs ->
-                out.longValue = nextPositionMs
-            }
-    }
-    return out
-}
+private const val NATIVE_CLOCK_BACKSTEP_MS = 80f
+private const val NATIVE_CLOCK_BACKSTEP_CONFIRM_NS = 140_000_000L
+private const val NATIVE_CLOCK_CATCH_UP_MS = 1_200f
+private const val NATIVE_CLOCK_STALL_NS = 160_000_000L
+private const val NATIVE_CLOCK_LONG_GAP_NS = 500_000_000L
 
 @Composable
 private fun rememberNativeLyricClockMs(
-    rawPositionState: State<Long>,
+    fallbackPositionMs: Long,
     positionProvider: (() -> Long)?,
     isPlaying: Boolean,
     sessionKey: String,
     initialRawPositionMs: Long,
+    onPosition: LyricFrameListener,
 ): State<Float> {
+    val currentUpdate = rememberUpdatedState(onPosition)
+    val fallback = rememberUpdatedState(fallbackPositionMs)
     val out = remember(sessionKey) {
         mutableFloatStateOf(initialRawPositionMs.coerceAtLeast(0L).toFloat())
     }
-    val anchor = remember(sessionKey) { NativeLyricClockAnchor() }
     val currentProvider = rememberUpdatedState(positionProvider)
-    LaunchedEffect(rawPositionState, isPlaying, sessionKey) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val view = LocalView.current
+    LaunchedEffect(lifecycle, view, isPlaying, sessionKey) {
         fun readPositionMs(): Float =
-            (currentProvider.value?.invoke() ?: rawPositionState.value).coerceAtLeast(0L).toFloat()
+            (currentProvider.value?.invoke() ?: fallback.value).coerceAtLeast(0L).toFloat()
         fun source() = currentProvider.value as? LyricPlaybackPositionProvider
-        fun speed(): Float = source()?.playbackSpeed?.takeIf { it.isFinite() && it > 0f } ?: 1f
+        var nextDriftReportNanos = 0L
+        var nextBackstepReportNanos = 0L
 
-        fun alignToSource() {
-            val mediaMs = readPositionMs()
-            val discontinuity = source()?.discontinuitySequence
-            out.floatValue = if (!anchor.initialized || discontinuity != anchor.discontinuity ||
-                source() == null || !isPlaying
-            ) {
-                mediaMs
-            } else {
-                // 恢复播放不重播已画出的文字；暂停和显式跳转则对齐实际停点。
-                maxOf(out.floatValue, mediaMs)
-            }
-            anchor.initialized = true
-            anchor.discontinuity = discontinuity
-        }
-
-        alignToSource()
-        if (!isPlaying) {
-            snapshotFlow { rawPositionState.value to source()?.discontinuitySequence }.collect {
-                alignToSource()
-            }
-        } else {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // 每次回到前台都从当下媒体位置接管。后台经过的时间不参与插值或弹簧积分。
+            var lastSequence = source()?.discontinuitySequence
+            val initialLocalMs = if (isPlaying) source()?.localPositionMs ?: -1L else -1L
+            var lastMediaMs = if (initialLocalMs >= 0L) initialLocalMs.toFloat() else readPositionMs()
+            var lastLocalMs = initialLocalMs
+            var localSampleNanos = 0L
             var lastFrameNanos = 0L
-            while (isActive) {
-                withFrameNanos { frameNanos ->
-                    val mediaMs = readPositionMs()
-                    val playbackSource = source()
-                    val discontinuity = playbackSource?.discontinuitySequence
-                    val dtMs = (frameNanos - lastFrameNanos) / 1_000_000f
-                    val rate = speed()
-                    val predicted = out.floatValue + dtMs * rate
-                    val error = mediaMs - predicted
-                    val correctedPositionMs = when {
-                        discontinuity != anchor.discontinuity -> mediaMs
-                        // 实时 provider 已按真实倍率推进，不再叠加第二条预测时钟。
-                        // 数据源短暂回调位置时保持已画出的进度，等媒体追上后立即同速，
-                        // 避免只降速 5% 导致百毫秒的领先持续数秒。
-                        playbackSource != null -> maxOf(out.floatValue, mediaMs)
-                        kotlin.math.abs(error) > 350f -> mediaMs
-                        lastFrameNanos == 0L || dtMs > 250f -> maxOf(out.floatValue, mediaMs)
-                        error > 40f -> mediaMs
+            var lastProgressNanos = System.nanoTime()
+            var backstepStartNanos = 0L
+            var backstepMs = 0f
+            out.floatValue = lastMediaMs
+            currentUpdate.value.tick(lastMediaMs.toLong(), lastSequence, realign = true)
+            if (!isPlaying) {
+                snapshotFlow { readPositionMs() to source()?.discontinuitySequence }.collect { (mediaMs, sequence) ->
+                    out.floatValue = mediaMs
+                    currentUpdate.value.tick(mediaMs.toLong(), sequence, realign = false)
+                }
+                return@repeatOnLifecycle
+            }
+
+            fun publishFrame(frameNanos: Long, recoveryPositionMs: Long? = null) {
+                if (frameNanos <= lastFrameNanos) return
+                val recovery = recoveryPositionMs != null
+                val playbackSource = source()
+                val sequence = playbackSource?.discontinuitySequence
+                val discontinuity = sequence != lastSequence
+                val previous = out.floatValue
+                val firstFrame = lastFrameNanos == 0L
+                val elapsed = if (firstFrame) 0L else frameNanos - lastFrameNanos
+                val longGap = elapsed >= NATIVE_CLOCK_LONG_GAP_NS
+                val dtMs = elapsed / 1_000_000f
+                val rate = playbackSource?.playbackSpeed?.takeIf { it.isFinite() && it > 0f } ?: 1f
+                // 部分音频输出在两次位置更新之间持续返回相同数值。只在本机播放器仍在播时
+                // 从最后一次真实读数按帧推进，超过一个校正周期未更新就交回控制器。
+                val localMs = playbackSource?.localPositionMs ?: -1L
+                if (firstFrame || longGap || discontinuity || localMs != lastLocalMs) {
+                    localSampleNanos = frameNanos
+                    lastLocalMs = localMs
+                }
+                val sampleAgeMs = (frameNanos - localSampleNanos) / 1_000_000f
+                val useLocal = localMs >= 0L && sampleAgeMs <= NATIVE_CLOCK_CATCH_UP_MS
+                val mediaMs = when {
+                    useLocal -> localMs + sampleAgeMs * rate
+                    recoveryPositionMs != null && !discontinuity && recoveryPositionMs > previous ->
+                        recoveryPositionMs.toFloat()
+                    else -> readPositionMs()
+                }
+                val predicted = previous + dtMs * rate
+                val error = mediaMs - predicted
+                // 同曲顺播偶尔会读到旧位置。短暂保留已唱进度，持续回退则限时跟回媒体，
+                // 避免单帧旧值重置扫色和滚动，也避免一直等音频追上。主动跳转不经过等待。
+                val backstep = playbackSource != null && !discontinuity && !longGap &&
+                    previous - mediaMs > NATIVE_CLOCK_BACKSTEP_MS
+                if (backstep && backstepStartNanos == 0L) {
+                    backstepStartNanos = frameNanos
+                    backstepMs = previous - mediaMs
+                }
+                val heldNanos = if (backstepStartNanos == 0L) 0L else frameNanos - backstepStartNanos
+                // 播放器有时按约一秒的周期校正。时间还在向前追赶时，不跨过已唱的字倒放。
+                // 只有差值确实在缩小才延长保护，超出一个校正周期或停滞时仍会重新对齐。
+                val heldMs = heldNanos / 1_000_000f
+                val catchingUp = backstep && backstepMs <= NATIVE_CLOCK_CATCH_UP_MS &&
+                    heldMs < NATIVE_CLOCK_CATCH_UP_MS &&
+                    backstepMs - (previous - mediaMs) >= heldMs * rate * 0.5f
+                val holding = backstep && (heldNanos < NATIVE_CLOCK_BACKSTEP_CONFIRM_NS || catchingUp)
+                val resolved = backstepStartNanos != 0L && !holding
+                val realign = longGap || (backstep && !holding) ||
+                    (recovery && mediaMs - previous >= 500f)
+                val corrected = when {
+                    holding -> previous
+                    realign || discontinuity || firstFrame -> mediaMs
+                    recovery -> maxOf(previous, mediaMs)
+                    playbackSource != null -> when {
+                        dtMs > 64f || kotlin.math.abs(error) > 48f || mediaMs <= lastMediaMs ->
+                            maxOf(previous, mediaMs)
                         else -> {
-                            // 静态预览等没有实时 provider 的入口仍对位置快照插值。
-                            val correction = error * (dtMs / 160f).coerceAtMost(1f)
-                            maxOf(out.floatValue, predicted + correction)
+                            val filtered = predicted + error * (dtMs / 42f).coerceIn(0.18f, 1f)
+                            val limit = minOf(dtMs * rate, 10f)
+                            maxOf(previous, filtered.coerceIn(mediaMs - limit, mediaMs + limit))
                         }
                     }
-                    if (lastFrameNanos != 0L && kotlin.math.abs(error) > 80f &&
-                        frameNanos >= anchor.nextDriftReportNanos
-                    ) {
-                        anchor.nextDriftReportNanos = frameNanos + 5_000_000_000L
-                        app.pipo.nativeapp.DiagnosticsLogStore.record(
-                            area = "lyrics",
-                            event = "clock_correction",
-                            fields = mapOf(
-                                "session" to sessionKey, "mediaMs" to mediaMs.toLong(),
-                                "visualMs" to out.floatValue.toLong(), "errorMs" to error.toLong(),
-                                "clockSource" to if (playbackSource != null) "player" else "snapshot",
-                                "correctedVisualMs" to correctedPositionMs.toLong(),
-                                "residualErrorMs" to (mediaMs - correctedPositionMs).toLong(),
-                                "playbackSpeed" to rate, "frameMs" to dtMs,
-                                "discontinuity" to (discontinuity != anchor.discontinuity),
-                            ),
-                        )
-                    }
-                    out.floatValue = correctedPositionMs
-                    lastFrameNanos = frameNanos
-                    anchor.discontinuity = discontinuity
+                    kotlin.math.abs(error) > 350f || error > 40f -> mediaMs
+                    dtMs > 250f -> maxOf(previous, mediaMs)
+                    else -> maxOf(previous, predicted + error * (dtMs / 160f).coerceAtMost(1f))
                 }
+                // 开头的普通校时不占用首句回退的诊断额度。只在确认窗口结束时记录一次。
+                val reportBackstep = resolved && frameNanos >= nextBackstepReportNanos
+                val reportDrift = !holding && (recovery || realign || kotlin.math.abs(error) > 80f) &&
+                    frameNanos >= nextDriftReportNanos
+                if (firstFrame && playbackSource != null) {
+                    app.pipo.nativeapp.DiagnosticsLogStore.record(
+                        area = "lyrics", event = "clock_started",
+                        fields = mapOf(
+                            "session" to sessionKey, "localPlayer" to useLocal,
+                            "mediaMs" to mediaMs.toLong(),
+                        ),
+                    )
+                }
+                if (reportBackstep || reportDrift) {
+                    if (reportBackstep) nextBackstepReportNanos = frameNanos + 1_000_000_000L
+                    if (reportDrift) nextDriftReportNanos = frameNanos + 5_000_000_000L
+                    app.pipo.nativeapp.DiagnosticsLogStore.record(
+                        area = "lyrics",
+                        event = "clock_correction",
+                        fields = mapOf(
+                            "session" to sessionKey, "mediaMs" to mediaMs.toLong(),
+                            "visualMs" to previous.toLong(), "errorMs" to error.toLong(),
+                            "clockSource" to when {
+                                useLocal -> "service"
+                                recovery -> "progress_recovery"
+                                playbackSource != null -> "player"
+                                else -> "snapshot"
+                            },
+                            "sampleAgeMs" to if (useLocal) sampleAgeMs.toLong() else 0L,
+                            "correctedVisualMs" to corrected.toLong(),
+                            "residualErrorMs" to (mediaMs - corrected).toLong(),
+                            "playbackSpeed" to rate, "frameMs" to dtMs,
+                            "discontinuity" to discontinuity, "realign" to realign,
+                            "backstepMs" to if (resolved) backstepMs.toLong() else 0L,
+                            "heldMs" to heldMs.toLong(),
+                            "backstepResult" to when {
+                                !resolved -> "none"
+                                discontinuity || longGap -> "reset"
+                                backstep -> "confirmed"
+                                else -> "filtered"
+                            },
+                        ),
+                    )
+                }
+                if (resolved) backstepStartNanos = 0L
+                out.floatValue = corrected
+                currentUpdate.value.tick(corrected.toLong(), sequence, realign)
+                lastMediaMs = mediaMs
+                lastFrameNanos = frameNanos
+                if (corrected != previous) lastProgressNanos = System.nanoTime()
+                lastSequence = sequence
+            }
+
+            // 进度条已经发布的可观察位置只负责救援。正常帧不重复采样、不另起轮询。
+            // 两条入口都在主线程串行经过 publishFrame，不会给弹簧重复积分。
+            if (source() != null) launch {
+                snapshotFlow { source()?.publishedPositionMs }.collect { position ->
+                    val now = System.nanoTime()
+                    if (position != null && now - lastProgressNanos >= NATIVE_CLOCK_STALL_NS &&
+                        kotlin.math.abs(position - out.floatValue) > 40f
+                    ) {
+                        publishFrame(now, recoveryPositionMs = position)
+                        view.postInvalidateOnAnimation()
+                    }
+                }
+            }
+            // 直接向 Android 请求下一帧，不依赖 Compose 重绘或触摸事件来唤醒时钟。
+            while (isActive) {
+                publishFrame(awaitFrame())
             }
         }
     }
     return out
 }
 
-private class NativeLyricClockAnchor {
-    var initialized = false
-    var discontinuity: Long? = null
-    var nextDriftReportNanos = 0L
+// Apple LyricsX 给每个歌词动画挂 CAFrameRateRange(80, 120, 120) 的高刷请求。这里在歌词
+// 逐帧运动期间向窗口投同样的票：同分辨率下刷新率最高的 display mode，Android 15+ 再把
+// 宿主 View 标为 HIGH 帧率类别；暂停或离开歌词即撤票，交还系统的自适应刷新策略。
+@Composable
+private fun NativeLyricHighFrameRateRequest(active: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, active) {
+        val window = (view.context as? Activity)?.window
+        if (!active || window == null) return@DisposableEffect onDispose { }
+        NativeLyricFrameRateVotes.acquire(window, view)
+        onDispose { NativeLyricFrameRateVotes.release(window, view) }
+    }
 }
 
-// 手动回位/歌词 seek 使用官网 350ms easeInOutQuad；自动切句使用可连续重定向的共享 spring。
+// 横竖屏切换时两个歌词列可能短暂同时在场；按窗口计数，最后一个离开时才恢复原值。
+private object NativeLyricFrameRateVotes {
+    private class Vote(val previousModeId: Int, val previousViewFrameRate: Float) {
+        var holders = 1
+    }
+
+    private val votes = WeakHashMap<Window, Vote>()
+
+    fun acquire(window: Window, view: View) {
+        votes[window]?.let { vote ->
+            vote.holders++
+            return
+        }
+        val attrs = window.attributes
+        votes[window] = Vote(
+            previousModeId = attrs.preferredDisplayModeId,
+            previousViewFrameRate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                view.requestedFrameRate
+            } else {
+                Float.NaN
+            },
+        )
+        val highModeId = nativeHighestRefreshModeId(view)
+        if (highModeId != null && attrs.preferredDisplayModeId != highModeId) {
+            attrs.preferredDisplayModeId = highModeId
+            window.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            view.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+        }
+    }
+
+    fun release(window: Window, view: View) {
+        val vote = votes[window] ?: return
+        if (--vote.holders > 0) return
+        votes.remove(window)
+        val attrs = window.attributes
+        if (attrs.preferredDisplayModeId != vote.previousModeId) {
+            attrs.preferredDisplayModeId = vote.previousModeId
+            window.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            view.requestedFrameRate = vote.previousViewFrameRate
+        }
+    }
+}
+
+private fun nativeHighestRefreshModeId(view: View): Int? {
+    val display = view.display ?: return null
+    val current = display.mode
+    return display.supportedModes
+        .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        .maxByOrNull { it.refreshRate }
+        ?.modeId
+}
+
+// 手动回位和双击定位共用 350ms easeInOutQuad，自动切句保留弹簧速度。
 private fun nativeScrollFollowAnimationSpec(): AnimationSpec<Float> = tween(
     durationMillis = NATIVE_SCROLL_FOLLOW_MS,
     easing = NATIVE_SCROLL_EASE_IN_OUT_QUAD,
 )
 
-private class NativeScrollMotionHistory(
-    initialTimeMs: Long,
-    initialCenter: Float,
-) {
-    private val times = LongArray(180)
-    private val centers = FloatArray(180)
-    private var head = 0
+private class NativeLyricSeek(val slot: Int, val targetMs: Long, val sequence: Long?)
+
+private class NativeScrollState(var slot: Int, var top: Float) {
+    var velocity = 0f
+    var sequence: Long? = null
+    var alignedRevision = -1L
+    var placedCenter = top
+    var openingReports = 0
+}
+
+// 每帧只记一次主轨迹的增量。快句改变锚点时，已经出发的位移仍按原来的延迟到达，
+// 不会因为整条历史被重新编号而让下方几行突然前跳。行高修正也不会写入轨迹。
+private class NativeScrollCascade {
+    private val starts = LongArray(96)
+    private val ends = LongArray(starts.size)
+    private val deltas = FloatArray(starts.size)
+    private val anchors = IntArray(starts.size)
+    private val speeds = FloatArray(starts.size)
+    private var next = 0
     private var count = 0
+    private var tailEndMs = 0L
+    private var frameMs by mutableLongStateOf(0L)
+    private var heldFirst = 0
+    private var heldOffsets by mutableStateOf<FloatArray?>(null)
+    private var heldWeight by mutableFloatStateOf(0f)
+    val hasHeldRows: Boolean get() = heldOffsets != null
 
-    val latestTimeMs: Long
-        get() = times[sampleIndex(count - 1)]
-
-    private fun sampleIndex(offset: Int): Int = (head + offset) % times.size
-
-    init {
-        reset(initialTimeMs, initialCenter)
+    fun clear() {
+        count = 0
+        tailEndMs = 0L
+        frameMs = 0L
+        heldOffsets = null
     }
 
-    fun reset(timeMs: Long, center: Float) {
-        head = 0
-        count = 1
-        times[0] = timeMs
-        centers[0] = center
+    fun hold(first: Int, last: Int, center: Float, centerOf: (Int) -> Float) {
+        if (!hasHeldRows && frameMs >= tailEndMs) return
+        // 仅在运动被点按打断时采样窗口，不能直接抹掉各行尚未走完的距离。
+        val offsets = FloatArray(last - first + 1) { centerOf(first + it) - center }
+        clear()
+        heldFirst = first
+        heldOffsets = offsets
+        heldWeight = 1f
     }
 
-    fun shift(delta: Float) {
-        for (i in 0 until count) centers[sampleIndex(i)] += delta
+    fun releaseHold(progress: Float) {
+        if (hasHeldRows) heldWeight = 1f - progress
     }
 
-    fun record(timeMs: Long, center: Float) {
-        val lastIndex = sampleIndex(count - 1)
-        if (timeMs <= times[lastIndex]) {
-            centers[lastIndex] = center
-            return
+    fun record(start: Long, end: Long, delta: Float, anchor: Int, speed: Float) {
+        if (delta > 0f && speed > 0f) {
+            starts[next] = minOf(start, end - 1L)
+            ends[next] = end
+            deltas[next] = delta
+            anchors[next] = anchor
+            speeds[next] = speed
+            next = (next + 1) % starts.size
+            count = minOf(count + 1, starts.size)
+            tailEndMs = maxOf(tailEndMs, end + (NATIVE_STAGGER_MAX_MS / speed).roundToLong())
         }
-        if (count == times.size) {
-            head = (head + 1) % times.size
-            count--
-        }
-        val nextIndex = sampleIndex(count)
-        times[nextIndex] = timeMs
-        centers[nextIndex] = center
-        count++
-        val cutoffMs = timeMs - 2_000L
-        while (count > 2 && times[sampleIndex(1)] <= cutoffMs) {
-            head = (head + 1) % times.size
-            count--
-        }
+        if (count > 0) frameMs = end
     }
 
-    fun centerAt(timeMs: Long): Float {
-        if (timeMs <= times[head]) return centers[head]
-        if (timeMs >= latestTimeMs) return centers[sampleIndex(count - 1)]
-        var low = 1
-        var high = count - 1
-        while (low < high) {
-            val mid = (low + high) ushr 1
-            if (times[sampleIndex(mid)] < timeMs) low = mid + 1 else high = mid
+    fun centerFor(slot: Int, center: Float): Float {
+        val now = frameMs
+        val held = heldOffsets?.let { offsets ->
+            val i = slot - heldFirst
+            if (i in offsets.indices) offsets[i] * heldWeight else 0f
+        } ?: 0f
+        if (now >= tailEndMs) return center + held
+        var remaining = 0f
+        var index = next
+        repeat(count) {
+            index = if (index == 0) starts.lastIndex else index - 1
+            val age = now - ends[index]
+            if (age >= NATIVE_STAGGER_MAX_MS) return center + held - remaining
+            val rank = slot - anchors[index]
+            if (rank > 0) {
+                val delayMs = NATIVE_STAGGER_DELAYS_MS[minOf(rank, NATIVE_STAGGER_DELAYS_MS.lastIndex)] / speeds[index]
+                val fraction = ((delayMs - age) / (ends[index] - starts[index])).coerceIn(0f, 1f)
+                remaining += deltas[index] * fraction
+            }
         }
-        val previous = sampleIndex(low - 1)
-        val next = sampleIndex(low)
-        val durationMs = (times[next] - times[previous]).coerceAtLeast(1L)
-        val fraction = ((timeMs - times[previous]).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-        return centers[previous] + (centers[next] - centers[previous]) * fraction
+        return center + held - remaining
+    }
+
+    suspend fun finish() {
+        // 主轨迹停下后，继续驱动尚未到位的行。重定向取消协程时保留未播放的历史。
+        while (frameMs < tailEndMs) {
+            withFrameNanos { frameMs = SystemClock.uptimeMillis() }
+        }
+        clear()
     }
 }
 
-
 private class NativeRowMetrics(
-    private val mainHeights: IntArray,
-    private val transHeights: IntArray,
     private val mainPrefix: FloatArray,
-    private val transPrefix: FloatArray,
     private val renderPrefix: FloatArray,
 ) {
-    private val lineCount: Int = mainHeights.size
+    private val lineCount = mainPrefix.lastIndex
+    val totalRenderHeight: Float get() = renderPrefix[lineCount]
 
-    val totalRenderHeight: Float
-        get() = renderPrefix[lineCount]
+    fun renderTop(index: Int): Float = renderPrefix[index.coerceIn(0, lineCount)]
 
-    fun rowHeight(index: Int): Int {
-        if (lineCount <= 0) return 0
-        val safeIndex = index.coerceIn(0, lineCount - 1)
-        return mainHeights[safeIndex] + transHeights[safeIndex]
-    }
-
-    fun renderTop(index: Int): Float {
-        return renderPrefix[index.coerceIn(0, lineCount)]
-    }
-
-    fun rowTopBase(index: Int): Float {
-        return mainPrefix[index.coerceIn(0, lineCount)]
+    private fun mapPosition(position: Float, from: FloatArray, to: FloatArray): Float {
+        if (position <= 0f || lineCount == 0) return 0f
+        if (position >= from.last()) return to.last()
+        val row = (nativeUpperBound(from, position, from.size) - 1).coerceIn(0, lineCount - 1)
+        val fraction = (position - from[row]) / (from[row + 1] - from[row]).coerceAtLeast(1f)
+        return to[row] + (to[row + 1] - to[row]) * fraction
     }
 
     fun transOffsetForBase(basePos: Float): Float {
-        if (lineCount <= 0 || basePos <= 0f) return 0f
-        val totalMainHeight = mainPrefix[lineCount]
-        if (basePos >= totalMainHeight) return transPrefix[lineCount]
-        val row = (nativeUpperBound(mainPrefix, basePos, lineCount + 1) - 1)
-            .coerceIn(0, lineCount - 1)
-        val rowStart = mainPrefix[row]
-        val rowHeight = mainHeights[row].toFloat()
-        val partial = if (basePos > rowStart && rowHeight > 0f) {
-            transHeights[row].toFloat() * ((basePos - rowStart) / rowHeight)
-        } else {
-            0f
-        }
-        return transPrefix[row] + partial
+        if (basePos <= 0f || renderPrefix === mainPrefix) return 0f
+        val bounded = basePos.coerceAtMost(mainPrefix.last())
+        return mapPosition(bounded, mainPrefix, renderPrefix) - bounded
     }
 
-    fun baseForRenderCenter(renderPos: Float): Float {
-        if (lineCount <= 0 || renderPos <= 0f) return 0f
-        if (renderPos >= renderPrefix[lineCount]) return mainPrefix[lineCount]
-        val row = (nativeUpperBound(renderPrefix, renderPos, lineCount + 1) - 1)
-            .coerceIn(0, lineCount - 1)
-        val rowRenderStart = renderPrefix[row]
-        val rowRenderHeight = (mainHeights[row] + transHeights[row]).toFloat()
-        val partial = if (renderPos > rowRenderStart && rowRenderHeight > 0f) {
-            mainHeights[row].toFloat() * ((renderPos - rowRenderStart) / rowRenderHeight)
-        } else {
-            0f
-        }
-        return mainPrefix[row] + partial
-    }
+    fun baseForRenderCenter(renderPos: Float): Float = mapPosition(renderPos, renderPrefix, mainPrefix)
 
     fun nearestRenderIndex(renderPos: Float): Int {
         if (lineCount <= 1) return 0
@@ -5058,52 +5280,34 @@ private class NativeRowMetrics(
 }
 
 private fun nativeRowMetrics(
-    slots: List<NativeLyricSlot>,
-    estimatedRowHeightPx: Int,
+    mainPrefix: FloatArray,
     transProgress: Float,
-    mainRowHeights: Map<Int, Int>,
     companionRowHeights: Map<Int, Int>,
     transFullHeights: Map<Int, Int>,
     transMaxHeights: Map<Int, Int>,
 ): NativeRowMetrics {
-    val safeLineCount = slots.size.coerceAtLeast(0)
-    val mainHeights = IntArray(safeLineCount)
-    val transHeights = IntArray(safeLineCount)
-    val mainPrefix = FloatArray(safeLineCount + 1)
-    val transPrefix = FloatArray(safeLineCount + 1)
-    val renderPrefix = FloatArray(safeLineCount + 1)
-    val safeEstimated = estimatedRowHeightPx.coerceAtLeast(1)
-    val safeTransProgress = transProgress.coerceAtLeast(0f)
-    for (idx in 0 until safeLineCount) {
-        val defaultHeight = when (slots[idx]) {
-            is NativeLyricSlot.Line -> safeEstimated
-            is NativeLyricSlot.Interlude -> 1
-        }
-        val mainHeight = (mainRowHeights[idx] ?: defaultHeight).coerceAtLeast(1)
-        val fullTransHeight = (transFullHeights[idx] ?: 0).coerceAtLeast(0)
-        val maxTransHeight = (transMaxHeights[idx] ?: fullTransHeight).coerceAtLeast(0)
-        val companionHeight = (companionRowHeights[idx] ?: 0).coerceAtLeast(0)
-        val translationHeight = nativeAppleSublineCollapsedHeight(
-            fullHeightPx = fullTransHeight,
-            maxHeightPx = maxTransHeight,
-            progress = safeTransProgress,
-        )
-        // 副词与译文都是“渲染附加高度”：参与 renderPrefix/手动滚动边界，
-        // 但不进入 mainPrefix，所以出现时不会改 rowAnchor/scrollPosition target。
-        val transHeight = companionHeight + translationHeight
-        mainHeights[idx] = mainHeight
-        transHeights[idx] = transHeight
-        mainPrefix[idx + 1] = mainPrefix[idx] + mainHeight
-        transPrefix[idx + 1] = transPrefix[idx] + transHeight
-        renderPrefix[idx + 1] = renderPrefix[idx] + mainHeight + transHeight
+    if (companionRowHeights.isEmpty() && (transProgress <= 0f || transFullHeights.isEmpty())) {
+        return NativeRowMetrics(mainPrefix, mainPrefix)
     }
-    return NativeRowMetrics(
-        mainHeights = mainHeights,
-        transHeights = transHeights,
-        mainPrefix = mainPrefix,
-        transPrefix = transPrefix,
-        renderPrefix = renderPrefix,
-    )
+    // 仅遍历有测量结果的附加行。每次展开只生成一份渲染前缀，基础锚点和行高不变。
+    val rendered = FloatArray(mainPrefix.size)
+    for ((idx, height) in companionRowHeights) {
+        if (idx in 0 until mainPrefix.lastIndex) rendered[idx + 1] += height.toFloat()
+    }
+    if (transProgress > 0f) {
+        for ((idx, full) in transFullHeights) {
+            if (full <= 0 || idx !in 0 until mainPrefix.lastIndex) continue
+            rendered[idx + 1] += nativeAppleSublineCollapsedHeight(
+                full, transMaxHeights[idx] ?: full, transProgress,
+            ).toFloat()
+        }
+    }
+    var extra = 0f
+    for (index in 1..mainPrefix.lastIndex) {
+        extra += rendered[index]
+        rendered[index] = mainPrefix[index] + extra
+    }
+    return NativeRowMetrics(mainPrefix, rendered)
 }
 
 private fun nativeAppleSublineCollapsedHeight(
@@ -5316,11 +5520,16 @@ private const val NATIVE_GLYPH_PREWARM_LINES_PER_FRAME = 1
 // 覆盖固定渲染窗口与前后预热区即可，避免把整首歌的 Paragraph/glyph layout 常驻内存。
 private const val NATIVE_PREPARED_LINE_CACHE_LIMIT = 96
 private const val NATIVE_SWEEP_PROGRESS_EPS = 0.001f
-// Apple Web syllable gradient: --gradient-progress 从 -20% 走到 100%，未唱 stop 后移 20%。
-private const val NATIVE_APPLE_SWEEP_LEAD_RATIO = 0.20f
-private const val NATIVE_APPLE_SWEEP_TRAVEL_RATIO = 1.20f
+// Apple Music（macOS LyricsX）整行色带：LyricsSpecs.lineProgressionGradientFeather = 30pt，
+// 全屏中号歌词 38pt ≈ 0.8em。
+private const val NATIVE_SWEEP_FEATHER_EM = 0.8f
+private const val NATIVE_SWEEP_OVERSHOOT_SHORT_WORD = 0.5f
+private const val NATIVE_SWEEP_OVERSHOOT_SHORT_SYLLABLE = 0.25f
+private const val NATIVE_SWEEP_OVERSHOOT = 0.12f
 // Apple Web constants: 75px is topOffset; currentIndex lookahead is currentPlaybackMillis + 250ms.
-private const val NATIVE_SCROLL_FOCUS_LEAD_MS = 250L
+private const val NATIVE_LINE_ONLY_FOCUS_LEAD_MS = 250L
+private const val NATIVE_MIN_FOCUS_INTERVAL_MS = 180L
+private const val NATIVE_DUET_LINE_WIDTH_FRACTION = 0.85f
 private const val NATIVE_SLOW_GLYPH_MIN_ADVANCE_PX = 0.5f
 // Apple Web current .syllable/.letter adds 0.75px horizontal padding/inset on a 22px line.
 // 共享 paragraph 的静态批绘仍需少量横向抗锯齿余量；运动词使用独立 layout，不再靠它保护。
@@ -5346,7 +5555,7 @@ private const val NATIVE_SLOW_SPREAD_EM = 0.015f
 private const val NATIVE_SLOW_SHAPE_LIFT_EM = 0.0125f
 private const val NATIVE_SLOW_SCALE_PEAK = 1.05f
 private const val NATIVE_SLOW_LIFT_SETTLE_WEB_PX = 2.0f
-private const val NATIVE_SLOW_SHADOW_PEAK_WEB_PX = 10f
+private const val NATIVE_SLOW_SHADOW_RADIUS_DP = 5f
 private const val NATIVE_SLOW_SHADOW_PEAK_ALPHA = 0.40f
 private const val NATIVE_SLOW_SHADOW_CLIP_RADIUS_MULTIPLIER = 3f
 // Low alpha carrier used only to make Skia emit the Apple-style text-shadow glyph mask.
@@ -5363,10 +5572,8 @@ private val NATIVE_ORDINARY_LIFT_EASE = CubicBezierEasing(0f, 0f, 0.58f, 1f)
 // reserves the opposite 40% as padding so v1/v2 lines land on the same side as
 // Apple's left/right duet columns.
 private const val NATIVE_SOLID_LINE_ALPHA = 0.40f
-private const val NATIVE_GRADIENT_ACTIVE_ALPHA = 0.85f
 private const val NATIVE_GRADIENT_INACTIVE_ALPHA = 0.50f
-private const val NATIVE_MOBILE_CURRENT_ALPHA = 0.92f
-private const val NATIVE_MOBILE_SUNG_ALPHA = 1f
+private const val NATIVE_CURRENT_LINE_ALPHA = 0.92f
 private const val NATIVE_MOBILE_UNSUNG_ALPHA = 0.35f
 private const val NATIVE_MOBILE_INACTIVE_ALPHA = 0.175f
 // 保持现有主词与和声的间距，展开按和声自己的首词时间提前进行。
@@ -5400,7 +5607,12 @@ private const val NATIVE_INACTIVE_GAUSSIAN_BLUR_DP = 2f
 private const val NATIVE_BLUR_TRANSITION_MS = 250
 // Web 的 4.5s 对触屏偏迟；Android 拖动结束 3s 后恢复，既留出选句时间也不让歌词停太久。
 private const val NATIVE_MANUAL_HOLD_MS = 3_000L
+private const val NATIVE_MANUAL_FLING_VELOCITY_SCALE = 0.60f
+private const val NATIVE_MANUAL_FLING_MAX_VIEWPORTS_PER_SECOND = 2.5f
 private const val NATIVE_TAP_CONFIRM_WINDOW_MS = 2_800L
+private const val NATIVE_SEEK_HANDOFF_TIMEOUT_MS = 500L
+// 开头隐藏署名后，按首个实际人声的时间显示等待点。曲中的短停顿不额外插行。
+private const val NATIVE_INTRO_MIN_GAP_MS = 4_000L
 private const val NATIVE_INTERLUDE_MIN_GAP_MS = 9_000L
 private const val NATIVE_INTERLUDE_DOT_COUNT = 3f
 private const val NATIVE_INTERLUDE_DOT_SIZE_EM = 8.5f / 22f
@@ -5423,8 +5635,14 @@ private const val NATIVE_SCROLL_FOLLOW_MS = 350
 // 自动切句单独调速：临界阻尼保持无回弹，连续短句仍沿用当前速度。
 // 保留可见的逐行错时：整列及时跟上切句，下方行仍有依次跟随的过渡。
 private const val NATIVE_AUTO_SCROLL_STIFFNESS = 320f
-private const val NATIVE_AUTO_SCROLL_STAGGER_STEP_MS = 40f
-private const val NATIVE_AUTO_SCROLL_STAGGER_MAX_MS = 240L
+private const val NATIVE_STAGGER_MAX_MS = 240L
+private val NATIVE_STAGGER_DELAYS_MS = FloatArray(9).also { delays ->
+    var step = 40f
+    for (rank in 1..delays.lastIndex) {
+        delays[rank] = (delays[rank - 1] + step).coerceAtMost(NATIVE_STAGGER_MAX_MS.toFloat())
+        step /= 1.05f
+    }
+}
 private const val NATIVE_OVERFLOW_PENALTY_MULTIPLIER = 1_000.0
 private const val NATIVE_CJK_BREAK_PENALTY_RATIO = 0.15
 private const val NATIVE_NORMAL_BREAK_PENALTY_RATIO = 0.50

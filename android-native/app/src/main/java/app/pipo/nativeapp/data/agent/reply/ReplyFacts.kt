@@ -42,6 +42,10 @@ data class ReplyFacts(
     val conversation: PetMemory.ConversationContext = PetMemory.ConversationContext(),
     val currentTrackBeforeAction: NativeTrack? = null,
     val earlierReplies: List<String> = emptyList(),
+    /** 此刻环境线索（时段/上下班/周末节日/天气），只供回复接话。 */
+    val moment: String = "",
+    /** 本次相关曲目的本地语义资料（年代/风格/情绪等），只当聊歌线索。 */
+    val trackNotes: List<String> = emptyList(),
 )
 
 object ReplyFactsBuilder {

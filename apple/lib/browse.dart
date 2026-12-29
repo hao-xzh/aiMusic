@@ -14,6 +14,7 @@ import 'desktop_artwork.dart';
 import 'desktop_hint.dart';
 import 'desktop_disc.dart';
 import 'desktop_disc_catalog.dart';
+import 'windows_cover.dart';
 
 part 'browse/home.dart';
 part 'browse/desktop_home.dart';
@@ -31,11 +32,19 @@ part 'browse/track_actions.dart';
 part 'browse/disc_actions.dart';
 
 const _pageEase = Cubic(.2, .76, .22, 1);
-const _browseSheet = Color(0xff191f26);
+bool get _recordMenus =>
+    sharedDesktopStyle && defaultTargetPlatform != TargetPlatform.macOS;
+Color get _browseSheet => _recordMenus ? discPanel : const Color(0xff191f26);
+Color get _sheetMuted => _recordMenus ? DesktopPalette.muted : muted;
+TextStyle _sheetHeading(double size) =>
+    _recordMenus ? DesktopPalette.heading(size) : _heading(size);
 const _rowAccent = Color(0xffa4e8ff);
 
+typedef LibraryFooter = Widget Function(Animation<double>, Animation<double>);
+
 class BrowsePage extends StatelessWidget {
-  const BrowsePage(this.app, {super.key, this.page});
+  const BrowsePage(this.app, {super.key, this.page, this.libraryFooter});
+  final LibraryFooter? libraryFooter;
   final Pipo app;
   final PageId? page;
 
@@ -43,7 +52,11 @@ class BrowsePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final child = switch (page ?? app.page) {
       PageId.home => _HomePage(app, key: const ValueKey(PageId.home)),
-      PageId.library => _LibraryPage(app, key: const ValueKey(PageId.library)),
+      PageId.library => _LibraryPage(
+        app,
+        footer: libraryFooter,
+        key: const ValueKey(PageId.library),
+      ),
       PageId.search => _SearchPage(app, key: const ValueKey(PageId.search)),
       PageId.taste => _TastePage(app, key: const ValueKey(PageId.taste)),
       _ => const SizedBox.shrink(),
@@ -274,6 +287,12 @@ class _VinylPlaceholder extends CustomPainter {
   bool shouldRepaint(covariant _VinylPlaceholder oldDelegate) => false;
 }
 
+Widget phoneSettingsButton(Pipo app) => _toolbarButton(
+  Icons.settings_outlined,
+  '设置',
+  () => app.go(PageId.settings),
+);
+
 Widget _toolbarButton(
   IconData icon,
   String label,
@@ -314,27 +333,36 @@ Widget _playButton(
 );
 
 class _Notice extends StatelessWidget {
-  const _Notice(this.text, {this.action, this.onAction});
+  const _Notice(this.text, {this.action, this.onAction, this.inline = false});
   final String text;
   final String? action;
   final VoidCallback? onAction;
+  final bool inline;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 12),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(text, style: const TextStyle(color: muted, fontSize: 14)),
-        if (action != null)
-          TextButton(
+  Widget build(BuildContext context) {
+    final message = Text(
+      text,
+      style: TextStyle(color: _sheetMuted, fontSize: 14),
+    );
+    final button = action == null
+        ? null
+        : TextButton(
             onPressed: onAction,
-            style: TextButton.styleFrom(foregroundColor: ink),
+            style: TextButton.styleFrom(
+              foregroundColor: _recordMenus ? DesktopPalette.gold : ink,
+            ),
             child: Text(action!),
-          ),
-      ],
-    ),
-  );
+          );
+    if (inline) return Row(children: [Flexible(child: message), ?button]);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [message, ?button],
+      ),
+    );
+  }
 }
 
 class _EmptyArtwork extends StatelessWidget {
@@ -344,18 +372,20 @@ class _EmptyArtwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-    child: defaultTargetPlatform == TargetPlatform.macOS
+    child: isDesktop || phoneLayout(context)
         ? SizedBox(
             width: size * 1.48,
             height: size,
             child: const DesktopArtwork(DesktopScene.empty),
           )
-        : Image.asset(
-            'assets/pipo_empty_$kind.webp',
+        : DesktopArtwork(
+            switch (kind) {
+              'search' => DesktopScene.results,
+              'taste' => DesktopScene.taste,
+              _ => DesktopScene.empty,
+            },
             width: size,
             height: size,
-            fit: BoxFit.contain,
-            excludeFromSemantics: true,
           ),
   );
 }
@@ -471,11 +501,27 @@ Future<void> _play(
   bool inline = false,
 }) async {
   if (tracks.isEmpty) return;
+  final page = app.page;
+  final navigation = app.navigationRevision;
+  var selection = app.playbackSelectionRevision;
+  bool current() =>
+      app.page == page &&
+      app.navigationRevision == navigation &&
+      app.playbackSelectionRevision == selection;
   try {
-    await app.play(tracks, start: start);
-    if (!inline && app.current?.key == tracks[start].key) app.go(PageId.player);
+    final playback = app.play(tracks, start: start);
+    selection = app.playbackSelectionRevision;
+    await playback;
+    if (inline || !current() || app.current?.key != tracks[start].key) return;
+    if (!app.externalPlayback &&
+        app.playbackError != null &&
+        !app.playing &&
+        !app.loading) {
+      return;
+    }
+    app.go(PageId.player);
   } catch (_) {
-    app.report('无法播放，请稍后重试');
+    if (current()) app.report('无法播放，请稍后重试');
   }
 }
 
@@ -485,31 +531,51 @@ Future<T?> _browseModal<T>(BuildContext context, WidgetBuilder builder) =>
       useSafeArea: true,
       isScrollControlled: true,
       showDragHandle: true,
-      backgroundColor: _browseSheet,
+      backgroundColor: _recordMenus ? null : _browseSheet,
       constraints: const BoxConstraints(maxWidth: 620),
-      builder: builder,
+      builder: !_recordMenus
+          ? builder
+          : (context) => Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: builder(context),
+            ),
     );
 
-Widget _sheetContents(BuildContext context, List<Widget> children) =>
-    ConstrainedBox(
-      constraints: const BoxConstraints(maxHeight: 660),
-      child: SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(
-            24,
-            6,
-            24,
-            18 + MediaQuery.viewInsetsOf(context).bottom,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: children,
-          ),
+Widget _sheetContents(BuildContext context, List<Widget> children) {
+  final contents = ConstrainedBox(
+    constraints: const BoxConstraints(maxHeight: 660),
+    child: SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          24,
+          6,
+          24,
+          _recordMenus ? 18 : 18 + MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: children,
         ),
       ),
-    );
+    ),
+  );
+  if (!_recordMenus) return contents;
+  return Theme(
+    data: DesktopPalette.popupTheme(Theme.of(context)),
+    child: ListTileTheme.merge(
+      textColor: discInk,
+      iconColor: DesktopPalette.muted,
+      selectedColor: DesktopPalette.gold,
+      selectedTileColor: DesktopPalette.gold.withValues(alpha: .10),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      child: contents,
+    ),
+  );
+}
 
 class _FadedCover extends StatelessWidget {
   const _FadedCover(
@@ -568,9 +634,13 @@ class _CoverImage extends StatelessWidget {
 }
 
 class _ArtworkTint extends StatefulWidget {
-  const _ArtworkTint(this.url, this.fallback, {required this.builder});
+  const _ArtworkTint(this.url, this.fallback, {
+    required this.builder,
+    this.retainWhileLoading = false,
+  });
   final String url;
   final Color fallback;
+  final bool retainWhileLoading;
   final Widget Function(Color) builder;
 
   @override
@@ -601,10 +671,21 @@ class _ArtworkTintState extends State<_ArtworkTint> {
 
   void _listen() {
     final url = widget.url;
-    _sample = _cached[url];
-    final local = url.startsWith('/') || Uri.tryParse(url)?.scheme == 'file';
-    if (_sample != null || (!local && !url.startsWith('http'))) return;
+    final cached = _cached[url];
+    final local = isLocalPath(url) || Uri.tryParse(url)?.scheme == 'file';
+    if (cached != null ||
+        (!local && !url.startsWith('http') && !url.startsWith('//'))) {
+      _sample = cached;
+      return;
+    }
+    // Avoid flashing the fallback between a scroll and its first decoded frame.
+    if (!widget.retainWhileLoading) _sample = null;
     final generation = _generation;
+    void fallback() {
+      if (mounted && generation == _generation && _sample != null) {
+        setState(() => _sample = null);
+      }
+    }
     _stream = ResizeImage(
       coverProvider(url),
       width: 32,
@@ -612,10 +693,15 @@ class _ArtworkTintState extends State<_ArtworkTint> {
     ).resolve(createLocalImageConfiguration(context));
     _listener = ImageStreamListener((info, _) async {
       try {
+        if (!mounted || generation != _generation) return;
         final bytes = await info.image.toByteData(
           format: ui.ImageByteFormat.rawRgba,
         );
-        if (!mounted || generation != _generation || bytes == null) return;
+        if (!mounted || generation != _generation) return;
+        if (bytes == null) {
+          fallback();
+          return;
+        }
         final width = info.image.width;
         final height = info.image.height;
         var red = 0, green = 0, blue = 0, count = 0;
@@ -632,7 +718,10 @@ class _ArtworkTintState extends State<_ArtworkTint> {
             count++;
           }
         }
-        if (count == 0) return;
+        if (count == 0) {
+          fallback();
+          return;
+        }
         final result = Color.fromARGB(
           255,
           red ~/ count,
@@ -643,11 +732,11 @@ class _ArtworkTintState extends State<_ArtworkTint> {
         _cached[url] = result;
         if (_sample != result) setState(() => _sample = result);
       } on Exception {
-        // A failed GPU readback leaves the existing tint or fallback intact.
+        fallback();
       } finally {
         info.dispose();
       }
-    }, onError: (_, _) {});
+    }, onError: (_, _) => fallback());
     _stream!.addListener(_listener!);
   }
 

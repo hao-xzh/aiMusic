@@ -20,10 +20,14 @@ import 'player.dart';
 import 'room.dart';
 
 part 'navigation.dart';
+part 'phone_navigation.dart';
 part 'desktop_bar.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isAndroid && sharedDesktopStyle) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   final app = AppState();
   await app.initialize();
   runApp(PipoApp(app));
@@ -59,8 +63,13 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     app.setForeground(state == AppLifecycleState.resumed);
+    final active = state == AppLifecycleState.resumed;
+    if (mounted && _active != active && phoneLayout(context)) {
+      setState(() => _active = active);
+    }
   }
 
+  bool _active = true;
   late final _hero = MaterialApp.createMaterialHeroController();
   final _retained = <PageId, _PipoRoutePage>{};
 
@@ -102,16 +111,37 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     ),
     theme: ThemeData(
       brightness: Brightness.dark,
+      dialogTheme: (Platform.isWindows || phoneLayout(context))
+          ? DesktopPalette.dialog
+          : null,
+      tooltipTheme: phoneLayout(context)
+          ? const TooltipThemeData(
+              decoration: BoxDecoration(
+                color: DesktopPalette.panel,
+                borderRadius: BorderRadius.all(Radius.circular(12)),
+                border: Border.fromBorderSide(
+                  BorderSide(color: DesktopPalette.line),
+                ),
+              ),
+              textStyle: TextStyle(color: DesktopPalette.paper, fontSize: 13),
+            )
+          : null,
+      popupMenuTheme: (Platform.isWindows || phoneLayout(context))
+          ? DesktopPalette.menu
+          : null,
+      bottomSheetTheme: (Platform.isWindows || phoneLayout(context))
+          ? DesktopPalette.sheet
+          : null,
       scaffoldBackgroundColor: appBackground,
       canvasColor: appBackground,
       colorScheme: ColorScheme.dark(
-        primary: Platform.isMacOS ? DesktopPalette.gold : mint,
-        onPrimary: Platform.isMacOS
+        primary: sharedDesktopStyle ? DesktopPalette.gold : mint,
+        onPrimary: sharedDesktopStyle
             ? DesktopPalette.background
             : const Color(0xff062014),
-        secondary: Platform.isMacOS ? DesktopPalette.orange : mint,
+        secondary: sharedDesktopStyle ? DesktopPalette.orange : mint,
         surface: appBackground,
-        onSurface: Platform.isMacOS ? DesktopPalette.paper : ink,
+        onSurface: sharedDesktopStyle ? DesktopPalette.paper : ink,
       ),
       appBarTheme: AppBarTheme(
         backgroundColor: appBackground,
@@ -130,11 +160,16 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
         const SingleActivator(LogicalKeyboardKey.escape): () {
           _navigator.currentState?.maybePop();
         },
-        const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _search,
-        const SingleActivator(LogicalKeyboardKey.arrowRight, meta: true):
-            app.next,
-        const SingleActivator(LogicalKeyboardKey.arrowLeft, meta: true):
-            app.previous,
+        for (final shortcut in <LogicalKeyboardKey, VoidCallback>{
+          LogicalKeyboardKey.keyF: _search,
+          LogicalKeyboardKey.arrowRight: app.next,
+          LogicalKeyboardKey.arrowLeft: app.previous,
+        }.entries)
+          SingleActivator(
+            shortcut.key,
+            meta: !Platform.isWindows,
+            control: Platform.isWindows,
+          ): shortcut.value,
       },
       child: Focus(
         autofocus: true,
@@ -169,9 +204,24 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _withQueueTransition(Widget navigator) => Platform.isMacOS
-      ? DesktopQueueTransition(app: app, child: navigator)
-      : navigator;
+  Widget _withQueueTransition(Widget navigator) {
+    if (isDesktop) {
+      return DesktopQueueTransition(app: app, child: navigator);
+    }
+    // Android system Back must reach the inner navigator first, including
+    // the PopScopes for lyric focus and an open playlist on the root tab.
+    if (Platform.isAndroid) {
+      navigator = NavigatorPopHandler<void>(
+        onPopWithResult: (_) => _navigator.currentState?.maybePop(),
+        child: navigator,
+      );
+    }
+    if (!phoneLayout(context)) return navigator;
+    return TickerMode(
+      enabled: _active,
+      child: DesktopQueueTransition(app: app, child: navigator),
+    );
+  }
 }
 
 /// A single non-interactive layer above both navigators and their dialogs.
@@ -234,11 +284,12 @@ class _TopToastState extends State<_TopToast>
   Widget build(BuildContext context) {
     final text = _message;
     if (text == null) return const SizedBox.shrink();
+    final themed = Platform.isWindows || phoneLayout(context);
     return IgnorePointer(
       child: SafeArea(
         bottom: false,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(16, Platform.isMacOS ? 5 : 14, 16, 12),
+          padding: EdgeInsets.fromLTRB(16, isDesktop ? 5 : 14, 16, 12),
           child: Align(
             alignment: Alignment.topCenter,
             child: FadeTransition(
@@ -249,9 +300,11 @@ class _TopToastState extends State<_TopToast>
                   constraints: const BoxConstraints(maxWidth: 380),
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: const Color(0xd11a1d2b),
+                      color: themed
+                          ? DesktopPalette.panel.withValues(alpha: .94)
+                          : const Color(0xd11a1d2b),
                       borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: const Color(0x33ffffff)),
+                      border: Border.all(color: DesktopPalette.line),
                       boxShadow: const [
                         BoxShadow(color: Color(0x24000000), blurRadius: 10),
                       ],
@@ -265,12 +318,12 @@ class _TopToastState extends State<_TopToast>
                         text,
                         textAlign: TextAlign.center,
                         textWidthBasis: TextWidthBasis.longestLine,
-                        style: const TextStyle(
+                        style: TextStyle(
                           inherit: false,
                           fontSize: 14,
                           height: 1.4,
                           fontWeight: FontWeight.w500,
-                          color: Colors.white,
+                          color: themed ? DesktopPalette.paper : Colors.white,
                           decoration: TextDecoration.none,
                         ),
                       ),
@@ -292,7 +345,7 @@ bool _hasNavigation(PageId page) => switch (page) {
   PageId.search ||
   PageId.taste ||
   PageId.settings => true,
-  PageId.chat => Platform.isMacOS,
+  PageId.chat => isDesktop,
   _ => false,
 };
 
@@ -308,7 +361,8 @@ class _PipoRoutePage extends Page<void> {
   Route<void> createRoute(BuildContext context) {
     final entering = app.stack.length == 1;
     final player = id == PageId.player;
-    final previous = Platform.isMacOS && player && app.stack.length > 1
+    final phone = phoneLayout(context);
+    final previous = (isDesktop || phone) && player && app.stack.length > 1
         ? app.stack[app.stack.length - 2]
         : null;
     final entryHero =
@@ -322,25 +376,36 @@ class _PipoRoutePage extends Page<void> {
           _ => null,
         };
     final queue = id == PageId.queue;
-    final desktopTab = Platform.isMacOS && _hasNavigation(id);
+    // The Windows player keeps its transport visible below the queue.
+    final playerQueue =
+        queue &&
+        (Platform.isMacOS || phone) &&
+        app.stack.length > 1 &&
+        app.stack[app.stack.length - 2] == PageId.player;
+    final lifted = phone && queue ? QueuePage.takeLiftedKey(context) : null;
+    final desktopTab = isDesktop && _hasNavigation(id);
+    final sharedTab = desktopTab || (phone && _phoneTab(id));
+    final sharedMotion = isDesktop || phone;
     final room = id == PageId.together;
-    final chatOverlay = id == PageId.chat && !desktopTab;
+    final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
     double? closingFrom;
     return _PipoRoute(
       settings: this,
-      opaque: !(chatOverlay || room || queue),
+      opaque: !(chatOverlay || room || (queue && !playerQueue)),
       barrierDismissible: room,
       barrierLabel: room ? '关闭' : null,
       barrierColor: room ? Colors.black54 : null,
       transitionDuration: Duration(
-        milliseconds: disabled
+        milliseconds: disabled || lifted != null
             ? 0
             : player
-            ? (Platform.isMacOS ? 700 : 460)
-            : queue && Platform.isMacOS
+            ? (sharedMotion ? 700 : 460)
+            : playerQueue
+            ? 740
+            : queue && sharedMotion
             ? 420
-            : desktopTab || entering
+            : sharedTab || entering
             ? 400
             : id == PageId.aiSettings
             ? 280
@@ -352,10 +417,12 @@ class _PipoRoutePage extends Page<void> {
         milliseconds: disabled
             ? 0
             : player
-            ? (Platform.isMacOS ? 550 : 360)
-            : queue && Platform.isMacOS
+            ? (sharedMotion ? 550 : 360)
+            : playerQueue
+            ? 560
+            : queue && sharedMotion
             ? 325
-            : desktopTab || id == PageId.welcome
+            : sharedTab || id == PageId.welcome
             ? 400
             : 280,
       ),
@@ -365,7 +432,7 @@ class _PipoRoutePage extends Page<void> {
             listenable: TickerMode.valuesOf(context).enabled
                 ? app
                 : app.routeChanges,
-            builder: (context, _) => _Scene(app, id, entryHero),
+            builder: (context, _) => _Scene(app, id, entryHero, lifted: lifted),
           );
         }
         // Hero measures from the route subtree. Keep the rail inside that
@@ -410,9 +477,25 @@ class _PipoRoutePage extends Page<void> {
                 ? (animation.status == AnimationStatus.reverse
                       ? closeCurve
                       : flipCurve)
+                : phone && _phoneTab(id)
+                ? filmEase
                 : _pageCurve,
           ),
         );
+        if (phone && (player || queue)) {
+          final route = ModalRoute.of(context)! as _PipoRoute;
+          return _PhoneSheet(
+            route: route,
+            animation: animation,
+            queue: queue,
+            child: child,
+          );
+        }
+        if (phone &&
+            _phoneTab(id) &&
+            !ModalRoute.of(context)!.popGestureInProgress) {
+          return FadeTransition(opacity: progress, child: child);
+        }
         if (chatOverlay || room) {
           return FadeTransition(opacity: progress, child: child);
         }
@@ -422,9 +505,9 @@ class _PipoRoutePage extends Page<void> {
             excluding: !animation.isCompleted,
             child: child,
           );
-          // The queue expands above the existing controls, within its route.
-          if (queue && Platform.isMacOS) return content;
-          if (player && Platform.isMacOS) {
+          // The dock panel and the full catalogue each own their reveal.
+          if (queue && isDesktop) return content;
+          if (player && isDesktop) {
             final value = animation.value;
             if (animation.status.isForwardOrCompleted) {
               closingFrom = null;
@@ -557,7 +640,8 @@ class _DesktopTabSceneState extends State<_DesktopTabScene> {
 }
 
 class _Scene extends StatelessWidget {
-  const _Scene(this.app, this.page, this.hero, {this.tabBody});
+  const _Scene(this.app, this.page, this.hero, {this.tabBody, this.lifted});
+  final GlobalKey? lifted;
   final AppState app;
   final PageId page;
   final String? hero;
@@ -565,18 +649,34 @@ class _Scene extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (page == PageId.together) return RoomDialog(app.room);
-    if (page == PageId.chat && !Platform.isMacOS) return AssistantPage(app);
+    final phone = phoneLayout(context);
+    if (page == PageId.chat && !isDesktop && !phone) {
+      return AssistantPage(app);
+    }
     if (page == PageId.queue) {
-      return QueuePage(
+      final queue = QueuePage(
         app,
+        key: lifted,
         heroTag: hero,
         roomPlayback: app.room.active,
         overPlayer:
             app.stack.length > 1 &&
             app.stack[app.stack.length - 2] == PageId.player,
       );
+      return phone
+          ? AnnotatedRegion<SystemUiOverlayStyle>(
+              value: _phoneOverlayStyle,
+              child: queue,
+            )
+          : queue;
     }
-    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final respectKeyboard =
+        !phone ||
+        (page != PageId.library &&
+            page != PageId.player &&
+            page != PageId.home);
+    final keyboard =
+        respectKeyboard && MediaQuery.viewInsetsOf(context).bottom > 0;
     final size = MediaQuery.sizeOf(context);
     final wide = size.width >= 760;
     final tabs = _hasNavigation(page);
@@ -596,16 +696,23 @@ class _Scene extends StatelessWidget {
           PageId.login ||
           PageId.settings ||
           PageId.aiSettings => EntryPage(app, page: page),
-          PageId.chat => AssistantPage(app),
+          PageId.chat => AssistantPage(app, phone: phone),
           PageId.player => PlayerPage(
             app,
             heroTag: hero,
             initialLyrics: app.playerStartsWithLyrics,
             onListeningVisible: app.setPlayerVisible,
           ),
-          _ => BrowsePage(app, page: page),
+          _ => BrowsePage(
+            app,
+            page: page,
+            libraryFooter: phone && page == PageId.library && !keyboard
+                ? (motion, edge) =>
+                      _PhoneFooter(app, page, motion: motion, edge: edge)
+                : null,
+          ),
         };
-    if (Platform.isMacOS && page != PageId.home && page != PageId.player) {
+    if (isDesktop && page != PageId.home && page != PageId.player) {
       content = Padding(
         padding: EdgeInsets.only(
           top: desktopTitleInset,
@@ -614,7 +721,7 @@ class _Scene extends StatelessWidget {
         child: content,
       );
     }
-    if (tabs && Platform.isMacOS) {
+    if (tabs && isDesktop) {
       final library = page == PageId.library;
       final home = page == PageId.home;
       if (!library && !home) {
@@ -652,6 +759,31 @@ class _Scene extends StatelessWidget {
           ],
         ),
       );
+    } else if (phone && (tabs || page == PageId.chat)) {
+      final footer = _PhoneFooter(app, page);
+      if (page == PageId.home) {
+        content = Stack(
+          fit: StackFit.expand,
+          children: [
+            content,
+            const IgnorePointer(
+              child: RepaintBoundary(child: CustomPaint(painter: FilmGrain())),
+            ),
+            if (!keyboard)
+              Align(alignment: Alignment.bottomCenter, child: footer),
+          ],
+        );
+      } else if (page != PageId.library) {
+        content = ColoredBox(
+          color: DesktopPalette.background,
+          child: Column(
+            children: [
+              Expanded(child: content),
+              if (!keyboard) footer,
+            ],
+          ),
+        );
+      }
     } else if (tabs) {
       final bottom = Column(
         mainAxisSize: MainAxisSize.min,
@@ -683,19 +815,19 @@ class _Scene extends StatelessWidget {
         ],
       );
     }
-    if (!Platform.isMacOS &&
-        !keyboard &&
-        app.stack.length > 1 &&
-        page == app.page &&
-        page != PageId.player) {
-      content = _BackEdge(child: content);
+    // Keep the page mounted when the keyboard or a player covers it.
+    // Read keyboard visibility above Scaffold, which consumes the inset.
+    if (!isDesktop && page != PageId.player && app.stack.indexOf(page) > 0) {
+      content = _BackEdge(enabled: !keyboard, child: content);
     }
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: page == PageId.welcome
+      value: phone
+          ? _phoneOverlayStyle
+          : page == PageId.welcome
           ? SystemUiOverlayStyle.dark
           : SystemUiOverlayStyle.light,
       child: Scaffold(
-        resizeToAvoidBottomInset: true,
+        resizeToAvoidBottomInset: respectKeyboard,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -739,9 +871,8 @@ class _PipoRoute extends PageRouteBuilder<void> {
 
   @override
   Widget buildModalBarrier() {
-    // The expanded queue supplies its own outside-tap region. The original
-    // transport below it must keep receiving pointer and accessibility input.
-    if (Platform.isMacOS && settings.name == PageId.queue.name) {
+    // Only the dock panel leaves the underlying transport interactive.
+    if (sharedDesktopStyle && !opaque && settings.name == PageId.queue.name) {
       return const SizedBox.shrink();
     }
     return super.buildModalBarrier();
@@ -755,7 +886,7 @@ class _PipoRoute extends PageRouteBuilder<void> {
   }
 
   void drag(double fraction) {
-    if (_tracking && transitionDuration != Duration.zero) {
+    if (_tracking && reverseTransitionDuration != Duration.zero) {
       controller!.value = (1 - fraction).clamp(.001, 1.0);
     }
   }
@@ -768,9 +899,16 @@ class _PipoRoute extends PageRouteBuilder<void> {
     if (back && isCurrent) nav.pop();
     final closing = !isCurrent;
     final progress = closing ? animation.value : 1 - animation.value;
-    final duration = transitionDuration == Duration.zero
+    final motion =
+        sharedDesktopStyle &&
+        (settings.name == PageId.player.name ||
+            settings.name == PageId.queue.name);
+    final settle = motion
+        ? (closing ? reverseTransitionDuration.inMilliseconds : 325)
+        : (closing ? 280 : 240);
+    final duration = reverseTransitionDuration == Duration.zero
         ? Duration.zero
-        : Duration(milliseconds: ((closing ? 280 : 240) * progress).round());
+        : Duration(milliseconds: (settle * progress).round());
     final finish = closing
         ? animation.animateBack(0, duration: duration, curve: _pageCurve)
         : animation.animateTo(1, duration: duration, curve: _pageCurve);
@@ -793,7 +931,8 @@ class _EdgeDrag extends HorizontalDragGestureRecognizer {
 }
 
 class _BackEdge extends StatefulWidget {
-  const _BackEdge({required this.child});
+  const _BackEdge({required this.enabled, required this.child});
+  final bool enabled;
   final Widget child;
   @override
   State<_BackEdge> createState() => _BackEdgeState();
@@ -808,30 +947,31 @@ class _BackEdgeState extends State<_BackEdge> {
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       gestures: {
-        _EdgeDrag: GestureRecognizerFactoryWithHandlers<_EdgeDrag>(
-          _EdgeDrag.new,
-          (recognizer) {
-            recognizer
-              ..dragStartBehavior = DragStartBehavior.down
-              ..onStart = (_) {
-                distance = 0;
-                route.startDrag();
-              }
-              ..onUpdate = (details) {
-                distance = (distance + details.delta.dx).clamp(0.0, width);
-                route.drag(distance / width);
-              }
-              ..onEnd = (details) {
-                final speed = details.primaryVelocity ?? 0;
-                route.release(
-                  speed >= -850 &&
-                      (distance >= width * .33 ||
-                          distance >= 24 && speed > 850),
-                );
-              }
-              ..onCancel = () => route.release(false);
-          },
-        ),
+        if (widget.enabled && route.isCurrent)
+          _EdgeDrag: GestureRecognizerFactoryWithHandlers<_EdgeDrag>(
+            _EdgeDrag.new,
+            (recognizer) {
+              recognizer
+                ..dragStartBehavior = DragStartBehavior.down
+                ..onStart = (_) {
+                  distance = 0;
+                  route.startDrag();
+                }
+                ..onUpdate = (details) {
+                  distance = (distance + details.delta.dx).clamp(0.0, width);
+                  route.drag(distance / width);
+                }
+                ..onEnd = (details) {
+                  final speed = details.primaryVelocity ?? 0;
+                  route.release(
+                    speed >= -850 &&
+                        (distance >= width * .33 ||
+                            distance >= 24 && speed > 850),
+                  );
+                }
+                ..onCancel = () => route.release(false);
+            },
+          ),
       },
       child: widget.child,
     );

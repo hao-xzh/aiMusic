@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -348,6 +348,67 @@ pub(super) fn probe_sample_rate(path: &Path) -> Result<u32> {
 /// 解出从 `start_s` 开始、长 `dur_s` 的立体声交错采样；起点按包时间戳精确定位，
 /// 起点之前（含负时间）补零。先回退 1s 预滚，丢掉 seek 后不稳定的首帧。
 pub(super) fn decode_segment(path: &Path, start_s: f64, dur_s: f64, gapless: bool, control: &AnalysisControl) -> Result<Vec<f32>> {
+    let mut samples = Vec::new();
+    let frames = decode_window_packets(path, start_s, dur_s, gapless, false, control, |need, start, packet, channels| {
+        if samples.is_empty() {
+            samples.resize(need * 2, 0.0);
+        }
+        for (dst, frame) in samples[start * 2..].chunks_exact_mut(2).zip(stereo_frames(packet, channels)) {
+            dst.copy_from_slice(&frame);
+        }
+        Ok(())
+    })?;
+    // Renderers expect a full padded window, including requests entirely past EOF.
+    samples.resize(frames * 2, 0.0);
+    Ok(samples)
+}
+
+/// Studio shortens only the final window. Gaps before later audio retain their timestamps.
+pub(super) fn decode_pcm_window(
+    path: &Path,
+    start_s: f64,
+    dur_s: f64,
+    gapless: bool,
+    control: &AnalysisControl,
+    output: &mut File,
+) -> Result<usize> {
+    let mut writer = BufWriter::with_capacity(64 * 1024, output);
+    let mut position = 0;
+    let mut bytes = Vec::new();
+    let frames = decode_window_packets(path, start_s, dur_s, gapless, true, control, |_, start, packet, channels| {
+        // Preserve the renderer's timestamp gaps and last-packet-wins overlaps.
+        if start != position {
+            writer.seek(SeekFrom::Start(start as u64 * 8))?;
+        }
+        bytes.clear();
+        for [left, right] in stereo_frames(packet, channels) {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        writer.write_all(&bytes)?;
+        position = start + packet.len() / channels;
+        Ok(())
+    })?;
+    writer.flush()?;
+    if position < frames {
+        writer.get_mut().set_len(frames as u64 * 8)?;
+    }
+    Ok(frames)
+}
+
+fn stereo_frames(samples: &[f32], channels: usize) -> impl Iterator<Item = [f32; 2]> + '_ {
+    samples.chunks_exact(channels).map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])])
+}
+
+fn decode_window_packets(
+    path: &Path,
+    start_s: f64,
+    dur_s: f64,
+    gapless: bool,
+    actual_frames_only: bool,
+    control: &AnalysisControl,
+    mut write_packet: impl FnMut(usize, usize, &[f32], usize) -> Result<()>,
+) -> Result<usize> {
     let mut format = open(path, gapless)?;
     let track = format
         .tracks()
@@ -375,7 +436,9 @@ pub(super) fn decode_segment(path: &Path, start_s: f64, dur_s: f64, gapless: boo
     }
     let start_frame = (start_s * sr).round() as i64;
     let need = (dur_s * sr).ceil().max(0.0) as usize;
-    let mut out = vec![0f32; need * 2];
+    let end_frame = start_frame + need as i64;
+    let mut decoded_end = 0;
+    let mut undecoded_tail = false;
     loop {
         control.check("render decode packets")?;
         let packet = match format.next_packet() {
@@ -385,7 +448,7 @@ pub(super) fn decode_segment(path: &Path, start_s: f64, dur_s: f64, gapless: boo
             {
                 break;
             }
-            Err(symphonia::core::errors::Error::ResetRequired) => break,
+            Err(symphonia::core::errors::Error::ResetRequired) if !actual_frames_only => break,
             Err(e) => return Err(anyhow!("symphonia next_packet: {e}")),
         };
         if packet.track_id() != track_id {
@@ -398,12 +461,18 @@ pub(super) fn decode_segment(path: &Path, start_s: f64, dur_s: f64, gapless: boo
             }
             None => packet.ts as i64,
         };
-        if packet_frame > start_frame + need as i64 {
+        if !actual_frames_only && packet_frame > end_frame {
             break;
+        }
+        if actual_frames_only && packet_frame >= end_frame && decoded_end == need {
+            return Ok(need);
         }
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                undecoded_tail = true;
+                continue;
+            }
             Err(e) => return Err(anyhow!("symphonia decode: {e}")),
         };
         let spec = *decoded.spec();
@@ -414,22 +483,31 @@ pub(super) fn decode_segment(path: &Path, start_s: f64, dur_s: f64, gapless: boo
         let frames = samples.len() / channels;
         let usable_end = frames.saturating_sub(packet.trim_end as usize);
         let usable_start = (packet.trim_start as usize).min(usable_end);
-        for (i, f) in (usable_start..usable_end).enumerate() {
-            let idx = packet_frame + i as i64 - start_frame;
-            if idx < 0 {
-                continue;
-            }
-            let idx = idx as usize;
-            if idx >= need {
-                break;
-            }
-            let left = samples[f * channels];
-            let right = if channels > 1 { samples[f * channels + 1] } else { left };
-            out[idx * 2] = left;
-            out[idx * 2 + 1] = right;
+        if usable_start == usable_end {
+            continue;
         }
+        if actual_frames_only {
+            undecoded_tail = false;
+            // A valid packet at or beyond the exclusive end proves the gap is internal.
+            if packet_frame >= end_frame {
+                return Ok(need);
+            }
+        }
+        let offset = packet_frame - start_frame;
+        let first = usable_start + offset.min(0).unsigned_abs() as usize;
+        let start = offset.max(0) as usize;
+        if first >= usable_end || start >= need {
+            continue;
+        }
+        let count = (usable_end - first).min(need - start);
+        let packet = &samples[first * channels..(first + count) * channels];
+        write_packet(need, start, packet, channels)?;
+        decoded_end = decoded_end.max(start + count);
     }
-    Ok(out)
+    if actual_frames_only && undecoded_tail {
+        return Err(anyhow!("audio ended with an undecodable packet"));
+    }
+    Ok(if actual_frames_only { decoded_end } else { need })
 }
 
 // ---------- 变速（WSOLA）----------

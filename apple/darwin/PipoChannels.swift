@@ -17,6 +17,7 @@ final class PipoChannels {
     private let music: FlutterMethodChannel
     private var duration = 0
     private var musicStarted = false
+    private var musicWantsPlay = false
     private var generation = 0
     private let lifecycle: FlutterMethodChannel
     private var tasks = [Int: UIBackgroundTaskIdentifier]()
@@ -135,25 +136,40 @@ final class PipoChannels {
         }
         let player = ApplicationMusicPlayer.shared
         switch call.method {
-        case "play":
+        case "prepare":
             generation += 1
             let request = generation
+            musicStarted = false
+            musicWantsPlay = false
             guard let id = args["id"] as? String, !id.isEmpty else {throw ChannelError.invalid}
             guard await MusicAuthorization.request() == .authorized else { throw ChannelError.denied }
+            guard request == generation else { throw ChannelError.cancelled }
             let songs = try await MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(id)).response().items
             guard request == generation else { throw ChannelError.cancelled }
             guard let song = songs.first else { throw ChannelError.invalid }
-            musicStarted = false
             player.queue = [song]
             try await player.prepareToPlay()
             guard request == generation else { throw ChannelError.cancelled }
             duration = Int((song.duration ?? 0)*1000)
             player.playbackTime = time
+            result(nil)
+            return
+        case "pause":
+            musicWantsPlay = false
+            player.pause()
+        case "resume":
+            let request = generation
+            musicWantsPlay = true
+            musicStarted = false
             try await player.play()
+            if !musicWantsPlay { player.pause() }
+            guard request == generation else { throw ChannelError.cancelled }
             musicStarted = true
-        case "pause": player.pause()
-        case "resume": try await player.play()
-        case "stop": generation += 1; musicStarted = false; player.stop()
+        case "stop":
+            generation += 1
+            musicStarted = false
+            musicWantsPlay = false
+            player.stop()
         case "seek": player.playbackTime = time
         case "state": break
         default: result(FlutterMethodNotImplemented); return

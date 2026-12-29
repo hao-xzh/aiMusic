@@ -30,7 +30,10 @@ import 'music_taste_rules.dart';
 
 part 'engine/lyric_alignment.dart';
 part 'engine/media.dart';
+part 'engine/audio_focus.dart';
+part 'engine/desktop_seamless.dart';
 part 'engine/mac_seamless.dart';
+part 'engine/windows_seamless.dart';
 part 'engine/mac_pcm.dart';
 part 'engine/normal_transition.dart';
 part 'engine/mixtape.dart';
@@ -60,7 +63,7 @@ abstract class PlaybackEngine extends Pipo {
     Iterable<String> requestedArtists = const [],
     bool specificallyRequested = false,
   }) =>
-      !Platform.isMacOS ||
+      !isDesktop ||
       specificallyRequested ||
       _recommendations.accepts(track, requestedArtists);
 
@@ -71,6 +74,7 @@ abstract class PlaybackEngine extends Pipo {
   final _entries = <_QueueEntry>[];
   final _entryPositions = <_QueueEntry, int>{};
   final _writtenQueueRevisions = <String, int>{};
+  ({String key, String position})? _lastSavedPosition;
   List<int>? _restoredQueueIndices;
   List<Track>? _queueSnapshot;
   final _listeners = <StreamSubscription<dynamic>>[];
@@ -81,6 +85,10 @@ abstract class PlaybackEngine extends Pipo {
   late final _PlaybackCache _cache;
   late final SharedPreferences _preferences;
   AudioSession? _session;
+  _AndroidMusicFocus? _androidFocus;
+  final _voiceCaptures = <Object, bool>{};
+  Future<void> _sessionUpdate = Future.value();
+  bool _iosInterrupted = false;
   _PipoAudioHandler? _media;
   _QueueEntry? _playingEntry;
   _Segment? _activeSegment;
@@ -89,20 +97,22 @@ abstract class PlaybackEngine extends Pipo {
   Timer? _idleCheck;
   Timer? _endCheck;
   int? _retriedEntry;
-  bool _applePolling = false;
   bool _applePlaying = false;
+  int _applePlayRevision = 0;
   bool _initializingSource = false;
   bool _ready = false;
   bool _disposed = false;
   bool _mixing = false;
   bool _intentToPlay = false;
   bool _finished = false;
+  int? _failedPosition;
   ({int owner, _QueueEntry entry, bool manual, Object token})? _advanceToken;
-  bool _resumeAfterInterruption = false;
+  _QueueEntry? _resumeAfterInterruption;
   bool _started = false;
   bool _staging = false;
   bool? _concurrent;
   bool? _seamless;
+  bool? _dolbyAtmos;
   String? _mode;
   _QueuePlan? _plan;
   _QueuePlan? _pausedRadioPlan;
@@ -110,7 +120,7 @@ abstract class PlaybackEngine extends Pipo {
   String get playbackMode =>
       externalPlayback ? super.playbackMode : _plan?.mode ?? super.playbackMode;
   String? _renderRequest;
-  _MacTransition? _macTransition;
+  _DesktopTransition? _desktopTransition;
   _PcmSession? _pcm;
   _Segment? _streamNext;
   _MacStreamClock? _streamClock;
@@ -121,11 +131,12 @@ abstract class PlaybackEngine extends Pipo {
   int? _committedRevision;
   int _nextToken = 0;
   int _selection = 0;
+  int? _pendingSelection;
   int _seekRevision = 0;
   ({int revision, int target, int lyricPosition})? _pendingMacSeek;
   ({PlaybackEvent anchor, int position})? _unconfirmedLyricSeek;
   Timer? _lyricSeekTimeout;
-  int? _failedMacStageToken;
+  int? _failedStageToken;
   int _queueRevision = DateTime.now().microsecondsSinceEpoch;
   String _playbackAccount = 'local';
   int _duration = 0;
@@ -151,6 +162,8 @@ abstract class PlaybackEngine extends Pipo {
 
   void onManualSkip(Track track, double completion) {}
 
+  void onPlaybackOverride() {}
+
   void onQueueRevision(int revision) {}
 
   @override
@@ -163,13 +176,17 @@ abstract class PlaybackEngine extends Pipo {
       _activeSegment?.bridge == null &&
       _activeSegment?.input.dolby == true;
 
-  void publishExternalPlayback() {
-    _media?.publishQueue();
+  void publishExternalPlayback({bool queueChanged = true}) {
+    if (externalPlayback) _androidFocus?.release();
+    if (queueChanged) _media?.publishQueue();
     _media?.publish();
   }
 
   @override
   List<Track> get queue => _localQueue;
+  @override
+  Object? queueItemIdentity(int index) =>
+      index < 0 ? null : _entries.elementAtOrNull(index)?.token;
   List<Track> get _localQueue =>
       _queueSnapshot ??= List.unmodifiable(_entries.map((e) => e.track));
   @override
@@ -177,20 +194,21 @@ abstract class PlaybackEngine extends Pipo {
   int get _localIndex => _entryPositions[_playingEntry] ?? -1;
   @override
   Track? get current => _playingEntry?.track;
+  bool get localPlayRequested => _intentToPlay && !_finished;
   @override
   bool get playing =>
-      _intentToPlay &&
-      !_finished &&
+      localPlayRequested &&
       (_apple != null
           ? _applePlaying
           : _pcm != null
           ? _pcm!.playing
           : _player.playing &&
-                (!Platform.isMacOS ||
+                (!isDesktop ||
                     _player.processingState != ProcessingState.idle));
   @override
   bool get loading =>
       _initializingSource ||
+      _androidFocus?.starting == true ||
       _idleCheck != null ||
       (_apple == null &&
           _pcm == null &&
@@ -215,7 +233,7 @@ abstract class PlaybackEngine extends Pipo {
   @override
   LyricRecording? get lyricRecording {
     final segment = _activeSegment;
-    if (!Platform.isMacOS ||
+    if (!isDesktop ||
         externalPlayback ||
         _disposed ||
         _initializingSource ||
@@ -263,6 +281,9 @@ abstract class PlaybackEngine extends Pipo {
         !identical(_player.sequenceState.currentSource?.tag, segment)) {
       return null;
     }
+    if (Platform.isMacOS && !_mixing && _streamClock?.segment != segment) {
+      return positionMs;
+    }
     final position = Platform.isMacOS
         ? _streamClock?.position ?? _player.lyricPosition
         : _player.position;
@@ -285,6 +306,9 @@ abstract class PlaybackEngine extends Pipo {
     if (Platform.isMacOS &&
         ja.JustAudioPlatform.instance is! _MacAudioPlatform) {
       ja.JustAudioPlatform.instance = _MacAudioPlatform();
+    } else if (Platform.isWindows &&
+        ja.JustAudioPlatform.instance is! _WindowsAudioPlatform) {
+      ja.JustAudioPlatform.instance = _WindowsAudioPlatform();
     }
     _preferences = await SharedPreferences.getInstance();
     _cache = _PlaybackCache(await getTemporaryDirectory());
@@ -293,11 +317,19 @@ abstract class PlaybackEngine extends Pipo {
     await _cache.selectAccount(_playbackAccount);
     _recommendations.load(_preferences);
     _session = await AudioSession.instance;
+    if (Platform.isAndroid) {
+      await _session!.configure(const AudioSessionConfiguration.music());
+      _androidFocus = _AndroidMusicFocus(this);
+    }
     _media = await AudioService.init(
       builder: () => _PipoAudioHandler(this),
       config: const AudioServiceConfig(
         androidNotificationChannelId: 'app.pipo.playback',
         androidNotificationChannelName: 'Pipo',
+        androidNotificationIcon: 'drawable/pipo_vinyl_notification',
+        notificationColor: DesktopPalette.gold,
+        artDownscaleWidth: 512,
+        artDownscaleHeight: 512,
       ),
     );
     _listeners.addAll([
@@ -308,10 +340,16 @@ abstract class PlaybackEngine extends Pipo {
       _player.errorStream.listen(_onPlayerError),
       if (Platform.isMacOS)
         _player.bufferedPositionStream.listen(_onMacBufferProgress),
-      _session!.becomingNoisyEventStream.listen((_) {
-        if (_intentToPlay) unawaited(_setPlaying(false));
-      }),
-      _session!.interruptionEventStream.listen(_onInterruption),
+      if (!Platform.isAndroid) ...[
+        _session!.becomingNoisyEventStream.listen((_) {
+          _resumeAfterInterruption = null;
+          _advanceToken = null;
+          if (!externalPlayback && localPlayRequested) {
+            unawaited(_setPlaying(false));
+          }
+        }),
+        _session!.interruptionEventStream.listen(_onInterruption),
+      ],
     ]);
     _ready = true;
     addListener(_preferencesChanged);
@@ -358,18 +396,19 @@ abstract class PlaybackEngine extends Pipo {
       ];
       final automatic = snapshot['automatic'];
       final order = snapshot['shuffleOrder'];
-      final autoIndices = Platform.isMacOS && automatic is List
+      final homeGroups = snapshot['homeGroups'];
+      final autoIndices = isDesktop && automatic is List
           ? automatic.whereType<int>().toSet()
           : const <int>{};
       _entries.addAll(
         indices.map((index) {
+          final group = homeGroups is Map ? homeGroups['$index'] : null;
           final entry = _newEntry(
             restored[index],
             automatic: autoIndices.contains(index),
+            homeGroup: group is int ? group : null,
           );
-          if (Platform.isMacOS &&
-              order is List &&
-              order.length == restored.length) {
+          if (isDesktop && order is List && order.length == restored.length) {
             final rank = order[index];
             if (rank is int && rank >= 0) entry.shuffleOrder = rank;
           }
@@ -390,7 +429,7 @@ abstract class PlaybackEngine extends Pipo {
         final at = following < 0 ? indices.length - 1 : following;
         _mixing = saved['mix'] == true;
         _playingEntry = _entries[at];
-        if (Platform.isMacOS && !_mixing && modern) {
+        if (isDesktop && !_mixing && modern) {
           _setQueuePlan(_QueuePlan.restore(snapshot['plan']));
           _pausedRadioPlan = _QueuePlan.restore(snapshot['pausedRadioPlan']);
           _filterUpcoming();
@@ -424,7 +463,7 @@ abstract class PlaybackEngine extends Pipo {
     _finished = false;
     _intentToPlay = false;
     _initializingSource = false;
-    _resumeAfterInterruption = false;
+    _resumeAfterInterruption = null;
     _started = false;
     _lastObservation = null;
     _heardMs = 0;
@@ -449,36 +488,45 @@ abstract class PlaybackEngine extends Pipo {
     final concurrent = pref('allowConcurrentPlayback', false);
     if (_concurrent != concurrent) {
       _concurrent = concurrent;
-      unawaited(
-        _session!.configure(
-          const AudioSessionConfiguration.music().copyWith(
-            avAudioSessionCategoryOptions: concurrent
-                ? AVAudioSessionCategoryOptions.mixWithOthers
-                : AVAudioSessionCategoryOptions.none,
-          ),
-        ),
-      );
+      if (Platform.isAndroid) {
+        unawaited(_androidFocus?.configure());
+      } else if (Platform.isIOS) {
+        unawaited(_restoreMusicSession());
+      } else {
+        unawaited(_session!.configure(_musicConfiguration(concurrent)));
+      }
     }
     final seamless = pref('smartSeamlessPlayback', true);
+    final dolbyAtmos = pref('dolbyAtmos', false);
+    final qualityChanged = _dolbyAtmos != null && _dolbyAtmos != dolbyAtmos;
+    _dolbyAtmos = dolbyAtmos;
     final mode = _plan?.mode ?? super.playbackMode;
-    if (_mode != mode || _seamless != seamless) {
+    if (_mode != mode || _seamless != seamless || qualityChanged) {
       final modeChanged = _mode != mode;
+      final publishMode =
+          modeChanged &&
+          _mode != null &&
+          !externalPlayback &&
+          _plan == null &&
+          _pausedRadioPlan == null;
       if (modeChanged) {
         _continuation = null;
         _radioRetryAfter = null;
-        if (Platform.isMacOS) _advanceToken = null;
+        _advanceToken = null;
       }
       final shuffle = _mode != null && mode == 'ShufflePlay' && _mode != mode;
-      final restore = Platform.isMacOS && modeChanged && _mode == 'ShufflePlay';
+      final restore = isDesktop && modeChanged && _mode == 'ShufflePlay';
       _seamless = seamless;
       _mode = mode;
       if ((shuffle || restore) && _localIndex >= 0 && !_mixing) {
         _orderUpcoming(_localIndex + 1, restore: restore);
         _queueDataChanged();
-        _media?.publishQueue();
-        if (Platform.isMacOS) _persistPlayback();
+        if (!externalPlayback) _media?.publishQueue();
+        _persistPlayback();
       }
-      _invalidateStage();
+      // A paused queue has no upcoming position event to refresh system controls.
+      if (publishMode) _media?.publish();
+      _invalidateStage(qualityChanged: qualityChanged);
       if (modeChanged && mode == 'AiRadio' && _started && _intentToPlay) {
         unawaited(_extendRadio());
       }
@@ -509,13 +557,13 @@ abstract class PlaybackEngine extends Pipo {
       return;
     }
     final tail = _entries.sublist(from);
-    if (Platform.isMacOS) {
+    if (isDesktop) {
       for (final (i, entry) in tail.indexed) {
         entry.shuffleOrder = i;
       }
     }
     tail.shuffle(_random);
-    if (Platform.isMacOS &&
+    if (isDesktop &&
         tail.length > 1 &&
         tail.indexed.every((e) => e.$1 == e.$2.shuffleOrder)) {
       tail.add(tail.removeAt(0));
@@ -523,21 +571,64 @@ abstract class PlaybackEngine extends Pipo {
     _entries.replaceRange(from, _entries.length, tail);
   }
 
-  void _onInterruption(AudioInterruptionEvent event) {
-    if (event.begin) {
-      _resumeAfterInterruption =
-          _intentToPlay && event.type != AudioInterruptionType.unknown;
-      if (_intentToPlay) unawaited(_setPlaying(false));
-    } else if (_resumeAfterInterruption) {
-      _resumeAfterInterruption = false;
-      if (event.type != AudioInterruptionType.unknown) {
-        unawaited(_setPlaying(true));
-      }
+  @override
+  Future<void> voiceCaptureChanged(
+    Object token, {
+    required bool active,
+    required bool live,
+  }) async {
+    if (_disposed || !(Platform.isAndroid || Platform.isIOS)) return;
+    if (active) {
+      if (_voiceCaptures.containsKey(token)) return;
+      _voiceCaptures[token] = live;
+    } else if (_voiceCaptures.remove(token) == null) {
+      return;
+    }
+    if (Platform.isAndroid) {
+      if (live) await _androidFocus?.configure();
+    } else if (active) {
+      // Do not let a settings write overtake the recorder's category change.
+      await _sessionUpdate;
+    } else if (_voiceCaptures.isEmpty) {
+      await _restoreMusicSession(reactivate: true, releaseIdle: live);
     }
   }
 
-  _QueueEntry _newEntry(Track track, {bool automatic = false}) =>
-      _QueueEntry(++_nextToken, track, automatic: automatic);
+  void _onInterruption(AudioInterruptionEvent event) {
+    if (Platform.isIOS) _iosInterrupted = event.begin;
+    if (event.begin) {
+      if (externalPlayback || !localPlayRequested) return;
+      // On iOS the begin event is unknown. Only the end event carries
+      // AVAudioSession's shouldResume decision.
+      _resumeAfterInterruption =
+          Platform.isIOS || event.type != AudioInterruptionType.unknown
+          ? _playingEntry
+          : null;
+      unawaited(_setPlaying(false));
+      return;
+    }
+    final interrupted = _resumeAfterInterruption;
+    _resumeAfterInterruption = null;
+    if (interrupted != null &&
+        interrupted == _playingEntry &&
+        !_finished &&
+        !externalPlayback &&
+        (event.type == AudioInterruptionType.pause ||
+            (!Platform.isIOS && event.type == AudioInterruptionType.duck))) {
+      unawaited(resumeLocal());
+    }
+  }
+
+  _QueueEntry _newEntry(
+    Track track, {
+    bool automatic = false,
+    int? homeGroup,
+  }) => _QueueEntry(
+    ++_nextToken,
+    track,
+    automatic: automatic,
+    homeGroup: homeGroup,
+  );
 
   void _queueDataChanged({int? revision}) {
     _continuation = null;
@@ -560,7 +651,7 @@ abstract class PlaybackEngine extends Pipo {
 
   @override
   Future<void> playHome(List<Track> tracks) {
-    if (!Platform.isMacOS || externalPlayback) return play(tracks);
+    if (!isDesktop || externalPlayback) return play(tracks);
     final plan = _QueuePlan('AiRadio', home: true);
     return _replaceQueue(
       tracks
@@ -582,7 +673,7 @@ abstract class PlaybackEngine extends Pipo {
     Set<String> requestedKeys = const {},
     bool preserveCurrent = false,
   }) async {
-    if (!Platform.isMacOS ||
+    if (!isDesktop ||
         externalPlayback ||
         tracks.isEmpty ||
         tracks.any((track) => !AppleMusic.supportsProvider(track.provider))) {
@@ -597,6 +688,7 @@ abstract class PlaybackEngine extends Pipo {
     if (mode == null) return false;
     final plan = _QueuePlan(mode, goal: goal);
     if (preserveCurrent && _localIndex >= 0) {
+      _advanceToken = null;
       _mixing = false;
       _setQueuePlan(plan);
       _entries.replaceRange(
@@ -622,10 +714,6 @@ abstract class PlaybackEngine extends Pipo {
     );
   }
 
-  @override
-  Future<void> mix(List<Track> tracks) =>
-      _replaceQueue(tracks, start: 0, mix: true);
-
   Future<bool> _replaceQueue(
     List<Track> tracks, {
     required int start,
@@ -645,7 +733,10 @@ abstract class PlaybackEngine extends Pipo {
     if (uncachedPlaybackIssue(song) case final message?) {
       final owner = _generation;
       final revision = _queueRevision;
+      _pendingSelection = selection;
       final hit = await _cache.lookup(song, account: _playbackAccount);
+      if (_pendingSelection != selection) return false;
+      _pendingSelection = null;
       if (!_valid(owner) ||
           revision != _queueRevision ||
           selection != _selection ||
@@ -654,7 +745,7 @@ abstract class PlaybackEngine extends Pipo {
         return false;
       }
       if (hit == null && uncachedPlaybackIssue(song) != null) {
-        report(message);
+        reportPlayback(message);
         return false;
       }
     }
@@ -676,12 +767,15 @@ abstract class PlaybackEngine extends Pipo {
               (track) => _newEntry(
                 confirmed ? track : _withoutMixtape(track),
                 automatic: plan != null && !requestedKeys.contains(track.key),
+                homeGroup: plan?.home == true
+                    ? _recommendations.homeGroup(track)
+                    : null,
               ),
             ),
       );
     final initial = _entries[target];
     if (!mix && _mode == 'ShufflePlay') {
-      if (Platform.isMacOS) {
+      if (isDesktop) {
         _orderUpcoming(target + 1);
       } else {
         _entries
@@ -707,32 +801,17 @@ abstract class PlaybackEngine extends Pipo {
   @override
   Future<void> jump(int index) async {
     if (index < 0 || index >= _entries.length) return;
+    onPlaybackOverride();
     _recordListening();
     await _load(_entries[index], autoplay: true);
   }
 
   @override
   Future<void> toggle() async {
-    if (_intentToPlay && !_finished) {
-      _resumeAfterInterruption = false;
-      await _setPlaying(false);
-    } else if (_playingEntry case final entry?) {
-      if (_initializingSource) {
-        if (Platform.isMacOS) {
-          await _setPlaying(true);
-        } else {
-          _intentToPlay = true;
-          _publish();
-        }
-      } else if (_finished || (_activeSegment == null && _apple == null)) {
-        await _load(
-          entry,
-          autoplay: true,
-          position: _finished ? 0 : positionMs,
-        );
-      } else {
-        await _setPlaying(true);
-      }
+    if (localPlayRequested) {
+      await pauseLocal();
+    } else if (_playingEntry != null) {
+      await resumeLocal();
     } else if (_entries.isNotEmpty) {
       await jump(0);
     }
@@ -741,20 +820,42 @@ abstract class PlaybackEngine extends Pipo {
   @override
   Future<void> next() => _advance(manual: true);
 
-  Future<void> pauseLocal() {
-    if (Platform.isMacOS) _resumeAfterInterruption = false;
-    return _setPlaying(false);
+  Future<void> pauseLocal() async {
+    onPlaybackOverride();
+    _resumeAfterInterruption = null;
+    _androidFocus?.release();
+    if (externalPlayback && _initializingSource) {
+      // The room owns controls now. Retain the selected item and position
+      // for exit, but retire any pending local preparation before it can play.
+      final owner = ++_generation;
+      ++_timelineRevision;
+      _advanceToken = null;
+      _intentToPlay = false;
+      _initializingSource = false;
+      _cancelPlaybackChecks();
+      await _withPlatform(() async {
+        if (_valid(owner)) await _stopPlatform();
+      });
+      if (_valid(owner)) _persistPlayback();
+      return;
+    }
+    await _setPlaying(false);
   }
 
   Future<void> resumeLocal() async {
-    if (_intentToPlay && !_finished) return;
+    _resumeAfterInterruption = null;
+    if (localPlayRequested || externalPlayback) return;
     final entry = _playingEntry;
     if (entry == null) return;
     if (_initializingSource ||
         (!_finished && (_activeSegment != null || _apple != null))) {
       await _setPlaying(true);
     } else {
-      await _load(entry, autoplay: true, position: _finished ? 0 : positionMs);
+      await _load(
+        entry,
+        autoplay: true,
+        position: _finished ? _failedPosition ?? 0 : positionMs,
+      );
     }
   }
 
@@ -776,7 +877,7 @@ abstract class PlaybackEngine extends Pipo {
     if (!_mixing &&
         (_mode == 'PlaylistLoop' ||
             _mode == 'ShufflePlay' ||
-            (Platform.isMacOS && _mode == 'AiRadio' && !manual))) {
+            (isDesktop && _mode == 'AiRadio' && !manual))) {
       return _entries.firstOrNull;
     }
     return null;
@@ -787,15 +888,15 @@ abstract class PlaybackEngine extends Pipo {
     if (externalPlayback || entry == null) return;
     final owner = _generation;
     final pending = _advanceToken;
-    if (Platform.isMacOS) {
-      if (!manual && (!_intentToPlay || _pendingMacSeek != null)) return;
-      if (pending != null &&
-          pending.owner == owner &&
-          pending.entry == entry &&
-          (!manual || pending.manual)) {
-        return;
-      }
-    } else if (pending != null) {
+    if (!manual && (!localPlayRequested || _pendingMacSeek != null)) return;
+    if (manual && _resumeAfterInterruption != null) {
+      _resumeAfterInterruption = null;
+      _androidFocus?.release();
+    }
+    if (pending != null &&
+        pending.owner == owner &&
+        pending.entry == entry &&
+        (!manual || pending.manual)) {
       return;
     }
     final advance = (
@@ -812,18 +913,18 @@ abstract class PlaybackEngine extends Pipo {
         if (!_valid(owner) || externalPlayback || _advanceToken != advance) {
           return;
         }
-        if (Platform.isMacOS &&
-            (_playingEntry != entry || (!manual && !_intentToPlay))) {
+        if (_playingEntry != entry || (!manual && !localPlayRequested)) {
           return;
         }
         next = _nextEntry(manual: manual);
-        if (Platform.isMacOS && _mode == 'AiRadio' && !_mixing) {
+        if (isDesktop && _mode == 'AiRadio' && !_mixing) {
           next ??= _entries.firstOrNull;
         }
       }
       if (next == null) {
         if (!manual) {
           _recordListening(completed: true);
+          _started = false;
           _intentToPlay = false;
           _finished = true;
           _publish();
@@ -835,7 +936,7 @@ abstract class PlaybackEngine extends Pipo {
           _playingEntry != null &&
           // Skip correction may replace an automatic selection, never
           // an explicitly queued song from the user's playlist.
-          (!Platform.isMacOS || (_mode == 'AiRadio' && next.automatic)) &&
+          (!isDesktop || (_mode == 'AiRadio' && next.automatic)) &&
           next != _playingEntry) {
         onManualSkip(
           _playingEntry!.track,
@@ -853,12 +954,14 @@ abstract class PlaybackEngine extends Pipo {
   Future<void> seek(int milliseconds) async {
     final entry = _playingEntry;
     if (entry == null) return;
+    onPlaybackOverride();
+    _pendingSelection = null;
     final mac = Platform.isMacOS;
     final revision = ++_seekRevision;
-    if (mac) {
-      // A seek supersedes even a manual Next still waiting for radio tracks.
-      _advanceToken = null;
-      if (_macTransition != null) _cancelRender();
+    // A seek supersedes even a manual Next still waiting for radio tracks.
+    _advanceToken = null;
+    if (isDesktop) {
+      if (_desktopTransition != null) _cancelRender();
       _cancelPlaybackChecks();
     } else {
       _cancelEndCheck();
@@ -874,7 +977,7 @@ abstract class PlaybackEngine extends Pipo {
       );
       _unconfirmedLyricSeek = null;
     }
-    if (_initializingSource) {
+    if (_initializingSource || _finished) {
       await _load(
         entry,
         autoplay: _intentToPlay,
@@ -883,8 +986,18 @@ abstract class PlaybackEngine extends Pipo {
       );
       return;
     }
+    final owner = _generation;
+    bool currentSeek() =>
+        _valid(owner) &&
+        _playingEntry == entry &&
+        revision == _seekRevision &&
+        !externalPlayback;
     if (_apple != null) {
-      await _applyApple('seek', {'positionMs': target});
+      try {
+        await _applyApple('seek', {'positionMs': target});
+      } on PlatformException {
+        if (currentSeek()) _playbackFailed();
+      }
       return;
     }
     final pcm = _pcm;
@@ -892,18 +1005,13 @@ abstract class PlaybackEngine extends Pipo {
       await _seekPcm(pcm, entry, target, revision);
       return;
     }
-    final owner = _generation;
-    bool currentSeek() =>
-        _valid(owner) &&
-        _playingEntry == entry &&
-        (!mac || (revision == _seekRevision && !externalPlayback));
     var reload = false;
     var applied = false;
     try {
       await _withPlatform(() async {
         if (!currentSeek()) return;
         final native = _player.sequenceState.currentSource?.tag;
-        if (mac && native is _Segment && native.entry != entry) {
+        if (isDesktop && native is _Segment && native.entry != entry) {
           // The native queue crossed the boundary while Dart was staging.
           // Apply the seek to the song whose controls the user dragged.
           reload = true;
@@ -912,10 +1020,12 @@ abstract class PlaybackEngine extends Pipo {
         final at = _segments.indexWhere(
           (segment) => segment.entry == entry && segment.covers(target),
         );
+        final cut = _activeSegment?.windowsCut;
         if (at < 0 ||
             _finished ||
+            (cut != null && target >= cut - 1000) ||
             (mac && !_mixing && _segments[at].bridge != null) ||
-            (mac && _player.processingState == ProcessingState.idle)) {
+            (isDesktop && _player.processingState == ProcessingState.idle)) {
           reload = true;
           return;
         }
@@ -952,7 +1062,6 @@ abstract class PlaybackEngine extends Pipo {
           }
           applied = true;
         } on Exception {
-          if (!mac) rethrow;
           // A displaced native item can also disappear during the seek.
           // The revision check below discards superseded failures.
           reload = true;
@@ -979,13 +1088,18 @@ abstract class PlaybackEngine extends Pipo {
     _onPlayerEvent(afterSeek: mac && applied);
     if (!applied || !currentSeek()) return;
     if (!mac) _setPosition(target);
-    if (mac && !_mixing && _seamless == true) {
-      _macTransition?.nextCheck = 0;
-      if (_macTransition == null && durationMs - target >= 7200) {
+    if (isDesktop && !_mixing && _seamless == true) {
+      _desktopTransition?.nextCheck = 0;
+      if (_desktopTransition == null &&
+          _activeSegment?.windowsCut == null &&
+          durationMs - target >= 7200) {
         _requestStage();
       }
     }
-    _persistPlayback();
+    if (_unconfirmedLyricSeek == null) {
+      _publish();
+      _persistPlayback();
+    }
   }
 
   @override
@@ -1044,19 +1158,17 @@ abstract class PlaybackEngine extends Pipo {
 
   @override
   void clearQueue() {
+    _advanceToken = null;
     final active = _playingEntry;
     final removed = _entries
         .where((e) => e != active)
         .map((e) => e.track)
         .toList();
-    for (final track in removed) {
-      _recommendations.downrank(track);
-    }
-    if (removed.isNotEmpty) _recommendations.save();
+    _recommendations.downrank(removed);
     _entries.retainWhere((e) => e == active);
     if (_plan != null ||
         _pausedRadioPlan != null ||
-        (Platform.isMacOS && _mode == 'AiRadio')) {
+        (isDesktop && _mode == 'AiRadio')) {
       _setQueuePlan(_QueuePlan('OrderOnce'));
     }
     _queueChanged(refill: false);
@@ -1066,36 +1178,10 @@ abstract class PlaybackEngine extends Pipo {
       _recommendations.rank(candidates);
 
   void downrank(Track track, {bool dismissed = false}) {
-    _recommendations.downrank(track, dismissed: dismissed);
-    _recommendations.save();
+    _recommendations.downrank([track], dismissed: dismissed);
   }
 
   void undoDownrank(Track track) => _recommendations.undoDownrank(track);
-
-  @override
-  Future<void> recommend() async {
-    final owner = _generation;
-    final revision = _queueRevision;
-    final taste = tasteRevision;
-    bool currentRequest() =>
-        _valid(owner) &&
-        !externalPlayback &&
-        revision == _queueRevision &&
-        taste == tasteRevision;
-    final tracks = await _recommendations.continuation(
-      [?current, ...history.take(4)],
-      excluded: _localQueue,
-      current: currentRequest,
-    );
-    if (!currentRequest()) return;
-    if (tracks.isEmpty) {
-      report('暂时没有可补充的推荐歌曲。');
-    } else if (_playingEntry == null) {
-      await play(tracks);
-    } else {
-      _appendAutomatic(tracks);
-    }
-  }
 
   @override
   Future<Json> studio(Json args) => _studio.run(args);
@@ -1131,7 +1217,7 @@ abstract class PlaybackEngine extends Pipo {
     _invalidateStage(queueEdit: true);
     _persistPlayback();
     _publish(queueChanged: true);
-    if (Platform.isMacOS && refill && _started && _intentToPlay && !_finished) {
+    if (isDesktop && refill && _started && _intentToPlay && !_finished) {
       unawaited(_extendRadio());
     }
   }
@@ -1140,6 +1226,8 @@ abstract class PlaybackEngine extends Pipo {
     Track track, {
     bool cache = true,
     _Segment? prepared,
+    _QueueEntry? entry,
+    bool Function()? isCurrent,
   }) async {
     if (!AppleMusic.supportsProvider(track.provider)) {
       throw StateError('当前音源暂不可用');
@@ -1168,19 +1256,49 @@ abstract class PlaybackEngine extends Pipo {
       if (Platform.isMacOS &&
           prepared != null &&
           prepared.input.account == account &&
-          prepared.input.dolby == preferDolby &&
+          prepared.input.requestedDolby == preferDolby &&
           prepared.input.cacheFile != null &&
-          prepared.audio is _MacCachingSource &&
-          (prepared.audio as _MacCachingSource)._requested &&
+          prepared.audio is _PlaybackCachingSource &&
+          (prepared.audio as _PlaybackCachingSource)._requested &&
           await File('${prepared.input.cacheFile!.path}.part').exists()) {
         return prepared.input;
       }
     }
-    final media = await resolve(track);
+    void checkCurrent() {
+      if (account != _playbackAccount || isCurrent?.call() == false) {
+        throw StateError('播放请求已失效');
+      }
+    }
+
+    checkCurrent();
+    // Only the same queue occurrence can take over its pending prefetch.
+    // Never retain a resolved URL or share a failed prefetch with a new play.
+    Future<({String url, bool dolby})> resolveInput() async {
+      if (entry == null || track.url.isNotEmpty) return resolve(track);
+      final pending = entry.resolving;
+      if (pending != null &&
+          pending.account == account &&
+          pending.dolby == preferDolby) {
+        try {
+          return await pending.result;
+        } catch (_) {
+          checkCurrent();
+          if (_playingEntry != entry) rethrow;
+        }
+      }
+      final result = resolve(track);
+      entry.resolving = (account: account, dolby: preferDolby, result: result);
+      try {
+        return await result;
+      } finally {
+        if (identical(entry.resolving?.result, result)) entry.resolving = null;
+      }
+    }
+
+    final media = await resolveInput();
+    checkCurrent();
     final stream = media.url;
-    final uri = stream.startsWith('/')
-        ? Uri.file(stream)
-        : Uri.tryParse(stream);
+    final uri = isLocalPath(stream) ? Uri.file(stream) : Uri.tryParse(stream);
     if (uri == null || !{'file', 'https', 'http'}.contains(uri.scheme)) {
       throw StateError('这首歌暂无可播放音源。');
     }
@@ -1190,7 +1308,7 @@ abstract class PlaybackEngine extends Pipo {
     // The service may have returned a lossless file in place of Atmos.
     // Use an existing full file only after resolving the actual variant.
     final reuse =
-        Platform.isMacOS &&
+        isDesktop &&
         cacheTarget != null &&
         media.dolby != preferDolby &&
         await _cache.complete(cacheTarget);
@@ -1200,6 +1318,7 @@ abstract class PlaybackEngine extends Pipo {
       cacheFile: cacheTarget,
       account: account,
       dolby: media.dolby,
+      requestedDolby: preferDolby,
     );
   }
 
@@ -1215,16 +1334,23 @@ abstract class PlaybackEngine extends Pipo {
     bool streamFallback = false,
   }) async {
     _continuation = null;
+    _advanceToken = null;
+    if (autoplay || _playingEntry != entry) {
+      if (_resumeAfterInterruption != null || _androidFocus?.starting == true) {
+        _androidFocus?.release();
+      }
+      _resumeAfterInterruption = null;
+    }
+    _stageTask = null;
     final prepared = _pcm?.next ?? _streamNext;
     _cancelPlaybackChecks();
-    if (Platform.isMacOS) {
+    if (isDesktop) {
       if (_pendingMacSeek?.revision != lyricSeekRevision) {
         _pendingMacSeek = null;
       }
       _unconfirmedLyricSeek = null;
-      _stageTask = null;
-      if (!preserveListen || _failedMacStageToken != entry.token) {
-        _failedMacStageToken = null;
+      if (!preserveListen || _failedStageToken != entry.token) {
+        _failedStageToken = null;
       }
     }
     _retriedEntry = retryFrom == null ? null : entry.token;
@@ -1235,6 +1361,7 @@ abstract class PlaybackEngine extends Pipo {
     _playingEntry = entry;
     _intentToPlay = autoplay;
     _finished = false;
+    _failedPosition = null;
     _initializingSource = true;
     _started = preserveListen && _started;
     _lastObservation = null;
@@ -1242,7 +1369,7 @@ abstract class PlaybackEngine extends Pipo {
     _duration = entry.track.durationMs;
     _entryStartPosition = 0;
     _setPosition(position);
-    report(null);
+    reportPlayback(null);
     _publish(queueChanged: queueChanged);
     _MediaInput? attempted;
     try {
@@ -1254,65 +1381,72 @@ abstract class PlaybackEngine extends Pipo {
       final source = retryFrom == null
           ? await _source(
               entry.track,
+              entry: entry,
+              isCurrent: () => _valid(owner),
               prepared: prepared?.entry == entry ? prepared : null,
             )
           : await _resumeSource(retryFrom);
       attempted = source;
       if (!_valid(owner)) return;
-      final pairRevision = _timelineRevision;
-      final selected = source.isApple
-          ? <_Segment>[]
-          : await _initialParts(
-              entry,
-              source,
-              position: position,
-              requireTake: requireTake,
-            );
-      await _withPlatform(() async {
+      if (source.isApple) {
+        // A paused, restored item only needs a resume position. MusicKit
+        // prepares on demand and never starts audio during catalogue lookup.
+        if (!_intentToPlay || externalPlayback) return;
+        _apple = source;
+        await _appleMusic.invokeMethod<void>('prepare', {
+          'id': entry.track.id,
+          'positionMs': position,
+        });
         if (!_valid(owner)) return;
-        if (source.isApple) {
-          // ApplicationMusicPlayer requires an initial play to select its item.
-          _apple = source;
-          await _applyApple('play', {
-            'id': entry.track.id,
-            'positionMs': position,
-          });
-          if (!_valid(owner)) return;
-          if (!_intentToPlay) await _applyApple('pause');
-          _beginApplePolling(owner);
-        } else {
-          final parts = pairRevision == _timelineRevision
-              ? selected
-              : [_Segment(entry, source)];
-          _segments = parts;
-          final at = parts
-              .indexWhere(
-                (part) => part.entry == entry && part.covers(position),
-              )
-              .clamp(0, parts.length - 1);
-          if (Platform.isMacOS &&
-              !streamFallback &&
-              !_mixing &&
-              _seamless == true &&
-              parts.length == 1 &&
-              !source.dolby &&
-              source.localPath != null &&
-              await _openPcm(parts.first, owner, position)) {
-            return;
+        _initializingSource = false;
+        if (_intentToPlay && !externalPlayback) await _applyApple('resume');
+        if (_valid(owner)) _beginApplePolling(owner);
+        return;
+      }
+      final pairRevision = _timelineRevision;
+      final selected = await _initialParts(
+        entry,
+        source,
+        owner: owner,
+        position: position,
+        requireTake: requireTake,
+      );
+      if (!_valid(owner)) return;
+      final parts = pairRevision == _timelineRevision
+          ? selected
+          : [_Segment(entry, source)];
+      _segments = parts;
+      final at = parts
+          .indexWhere((part) => part.entry == entry && part.covers(position))
+          .clamp(0, parts.length - 1);
+      if (Platform.isMacOS &&
+          !streamFallback &&
+          !_mixing &&
+          _seamless == true &&
+          parts.length == 1 &&
+          !source.dolby &&
+          source.localPath != null) {
+        var opened = false;
+        await _withPlatform(() async {
+          if (_valid(owner)) {
+            opened = await _openPcm(parts.first, owner, position);
           }
-          if (!_valid(owner)) return;
-          await _player.setAudioSources(
-            parts.map((part) => part.audio).toList(),
-            initialIndex: at,
-            initialPosition: Duration(
-              milliseconds: parts[at].itemPosition(position),
-            ),
-          );
-          if (!_valid(owner)) return;
-          _activeSegment = parts[at];
-          if (_intentToPlay) _playAudio(owner);
-        }
-      });
+        });
+        if (opened || !_valid(owner)) return;
+      }
+      // While initializing, queue edits and player events are already gated.
+      // Let a newer generation stop a slow native load instead of queuing
+      // that stop behind the very load it needs to interrupt.
+      await _player.setAudioSources(
+        parts.map((part) => part.audio).toList(),
+        initialIndex: at,
+        initialPosition: Duration(
+          milliseconds: parts[at].itemPosition(position),
+        ),
+      );
+      if (!_valid(owner)) return;
+      _activeSegment = parts[at];
+      if (_intentToPlay && !externalPlayback) _playAudio(owner);
     } catch (error) {
       if (!_valid(owner)) return;
       if (attempted != null &&
@@ -1334,11 +1468,15 @@ abstract class PlaybackEngine extends Pipo {
       }
       _intentToPlay = false;
       _finished = true;
+      _failedPosition = attempted?.isApple == true
+          ? _sessionClock.value
+          : position;
+      _resumeAfterInterruption = null;
       await _withPlatform(() async {
         if (_valid(owner)) await _stopPlatform();
       });
       if (!_valid(owner)) return;
-      report(error is StateError ? error.message : '无法播放这首歌。');
+      reportPlayback(error is StateError ? error.message : '无法播放这首歌。');
     } finally {
       if (lyricSeekRevision != null &&
           _pendingMacSeek?.revision == lyricSeekRevision) {
@@ -1374,9 +1512,21 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   void _playAudio(int owner) {
+    final focus = _androidFocus;
+    if (focus == null) {
+      _startAudio(owner);
+    } else {
+      unawaited(focus.start(owner));
+    }
+  }
+
+  void _startAudio(int owner) {
     unawaited(
       _player.play().catchError((Object error, StackTrace _) {
-        if (_valid(owner) && error is! PlayerInterruptedException) {
+        if (_valid(owner) &&
+            localPlayRequested &&
+            !externalPlayback &&
+            error is! PlayerInterruptedException) {
           _recoverOrStop();
         }
       }),
@@ -1386,16 +1536,19 @@ abstract class PlaybackEngine extends Pipo {
   Future<void> _setPlaying(bool value) async {
     _intentToPlay = value;
     if (!value) {
+      _pendingSelection = null;
       _cancelPlaybackChecks();
-      if (Platform.isMacOS) _advanceToken = null;
+      _advanceToken = null;
     }
     _lastObservation = null;
     final owner = _generation;
     try {
-      if (Platform.isMacOS && _apple == null) {
+      if (_apple == null) {
         if (_initializingSource) _publish();
         await _withPlatform(() async {
-          if (!_valid(owner) || _intentToPlay != value || externalPlayback) {
+          if (!_valid(owner) ||
+              _intentToPlay != value ||
+              (value && externalPlayback)) {
             return;
           }
           if (_pcm case final session?) {
@@ -1409,24 +1562,20 @@ abstract class PlaybackEngine extends Pipo {
         });
         if (_valid(owner)) _onPlayerEvent();
       } else if (!_initializingSource) {
-        if (_apple != null) {
-          await _applyApple(value ? 'resume' : 'pause');
-        } else if (value) {
-          _playAudio(owner);
-        } else {
-          await _player.pause();
-        }
+        await _applyApple(value ? 'resume' : 'pause');
       }
     } catch (_) {
       if (_valid(owner) && _intentToPlay == value) _playbackFailed();
     }
     if (!_valid(owner) || _intentToPlay != value) return;
-    if (Platform.isMacOS && value && _started) unawaited(_extendRadio());
+    if (isDesktop && value && _started) unawaited(_extendRadio());
     _persistPlayback();
     _publish();
   }
 
   Future<void> _stopPlayback() async {
+    _resumeAfterInterruption = null;
+    _advanceToken = null;
     _setQueuePlan(null);
     _cancelPlaybackChecks();
     _pendingMacSeek = null;
@@ -1458,23 +1607,13 @@ abstract class PlaybackEngine extends Pipo {
     if (pcm != null) await pcm.close();
     _macPreload = null;
     _macBufferWait = null;
-    _appleTimer?.cancel();
-    if (_apple != null) {
-      _apple = null;
-      _applePlaying = false;
-      try {
-        await _appleMusic.invokeMethod<void>('stop');
-      } on PlatformException catch (_) {
-        // Continue resetting the file player after a MusicKit item expires.
-      } on MissingPluginException catch (_) {
-        // The previous MusicKit load could fail before creating an item.
-      }
-    }
+    if (_apple != null) await _stopApple();
     await _player.stop();
     _player.resetHandoff();
     final old = _segments;
     _activeSegment = null;
     _segments = [];
+    _cache.retryPendingClear(_cachePins);
     for (final segment in old) {
       if (segment.bridge case final bridge? when bridge.disposable) {
         await bridge.discard();
@@ -1484,6 +1623,8 @@ abstract class PlaybackEngine extends Pipo {
 
   void _onPlayerEvent({bool publish = false, bool afterSeek = false}) {
     if (_disposed ||
+        _finished ||
+        _playingEntry == null ||
         _pcm != null ||
         externalPlayback ||
         _staging ||
@@ -1496,7 +1637,7 @@ abstract class PlaybackEngine extends Pipo {
     // AVQueuePlayer can drop the current item while inserting the next.
     // just_audio keeps its play intent even when there is no source tag.
     // Do not overwrite the last valid position with the idle clock's zero.
-    if (Platform.isMacOS &&
+    if (isDesktop &&
         _player.processingState == ProcessingState.idle &&
         _activeSegment != null &&
         _intentToPlay &&
@@ -1510,17 +1651,19 @@ abstract class PlaybackEngine extends Pipo {
     }
     final segment = _player.sequenceState.currentSource?.tag;
     if (segment is! _Segment || !_segments.contains(segment)) return;
-    if (_unconfirmedLyricSeek != null && _optimisticSeekPosition == null) {
+    final confirmedSeek =
+        _unconfirmedLyricSeek != null && _optimisticSeekPosition == null;
+    if (confirmedSeek) {
       _lyricSeekTimeout?.cancel();
       _lyricSeekTimeout = null;
       _unconfirmedLyricSeek = null;
       ++_lyricClockRevision;
       afterSeek = true;
+      publish = true;
     }
     final leaving = _playingEntry;
     final was = _activeSegment;
-    if (Platform.isMacOS &&
-        !_mixing &&
+    if (!_mixing &&
         leaving != null &&
         was != null &&
         was.entry == leaving &&
@@ -1563,11 +1706,13 @@ abstract class PlaybackEngine extends Pipo {
         _player.beginLyricHandoff();
       }
       _cancelEndCheck();
-      if (_macTransition != null) _cancelRender();
+      if (_desktopTransition != null) _cancelRender();
       _activeSegment = segment;
       if (segment.entry != _playingEntry) {
         _retriedEntry = null;
-        if (Platform.isMacOS) _continuation = null;
+        _continuation = null;
+        _advanceToken = null;
+        _resumeAfterInterruption = null;
         _recordListening(completed: true);
         _playingEntry = segment.entry;
         ++_lyricClockRevision;
@@ -1590,10 +1735,27 @@ abstract class PlaybackEngine extends Pipo {
           _intentToPlay &&
           state == ProcessingState.ready &&
           _optimisticSeekPosition == null) {
-        if (_streamClock?.segment != segment) {
-          _streamClock = _MacStreamClock(segment);
+        if (_streamClock?.segment != segment || afterSeek) {
+          _streamClock = _MacStreamClock(
+            segment,
+            afterSeek
+                ? _player.playbackEvent.updatePosition
+                : Duration(milliseconds: segment.itemPosition(positionMs)),
+          );
         }
-        _streamClock!.refresh();
+        final sample = _streamClock!;
+        sample.refresh(() {
+          if (_disposed ||
+              _streamClock != sample ||
+              _activeSegment != segment ||
+              _pendingMacSeek != null ||
+              !_intentToPlay ||
+              externalPlayback) {
+            return;
+          }
+          ++_lyricClockRevision;
+          _onPlayerEvent(publish: true);
+        });
       } else {
         _streamClock = null;
       }
@@ -1611,13 +1773,13 @@ abstract class PlaybackEngine extends Pipo {
       _duration = measured;
       publish = true;
     }
+    if (confirmedSeek || segment.entry != was?.entry) _persistPlayback();
     if (segment != was) {
-      if (segment.entry != was?.entry) _persistPlayback();
       // Rebuilding AVQueuePlayer precisely as its short fallback clip starts
       // can detach the already prepared next song. Retire both clips together
       // once that song is actually current.
       final keepingTail =
-          Platform.isMacOS &&
+          isDesktop &&
           segment.fallbackTail &&
           segment.entry == was?.entry &&
           _segments.last.entry == _nextEntry();
@@ -1625,16 +1787,19 @@ abstract class PlaybackEngine extends Pipo {
     }
     if (state == ProcessingState.completed && !_finished) {
       unawaited(_advance(manual: false));
-    } else if (Platform.isMacOS) {
-      _watchMacBuffer(segment, state, position);
+    } else if (isDesktop) {
+      if (Platform.isMacOS) _watchMacBuffer(segment, state, position);
       _watchTrackEnd(segment, position);
-      if (_macTransition != null) _driveMacTransition();
+      if (_desktopTransition != null) _driveDesktopTransition();
     }
     if (publish) _publish();
   }
 
   void _onPlayerError(PlayerException error) {
     if (_pcm != null ||
+        externalPlayback ||
+        _finished ||
+        _playingEntry == null ||
         _staging ||
         _initializingSource ||
         _disposed ||
@@ -1731,7 +1896,7 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   bool _mayRecover(_QueueEntry entry, _MediaInput source) =>
-      Platform.isMacOS &&
+      isDesktop &&
       !_disposed &&
       !externalPlayback &&
       !_finished &&
@@ -1758,6 +1923,7 @@ abstract class PlaybackEngine extends Pipo {
         cacheFile: complete ? file : null,
         account: previous.account,
         dolby: previous.dolby,
+        requestedDolby: previous.requestedDolby,
       );
     }
     Timeline.instantSync('Pipo.audio.resume.resolve');
@@ -1765,7 +1931,7 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   void _recoverOrStop() {
-    if (!Platform.isMacOS) {
+    if (!isDesktop) {
       _playbackFailed();
       return;
     }
@@ -1803,58 +1969,100 @@ abstract class PlaybackEngine extends Pipo {
 
   void _playbackFailed() {
     if (_disposed) return;
+    _resumeAfterInterruption = null;
+    _advanceToken = null;
     _cancelPlaybackChecks();
     _intentToPlay = false;
     _finished = true;
-    unawaited(_player.pause());
-    report('播放中断，请重试。');
+    _failedPosition = _sessionClock.value;
+    if (_apple != null) {
+      unawaited(_stopApple());
+    } else {
+      unawaited(_player.pause());
+    }
+    _persistPlayback();
+    reportPlayback('播放中断，请重试。');
     _publish();
+  }
+
+  Future<void> _stopApple() async {
+    _appleTimer?.cancel();
+    _apple = null;
+    _applePlaying = false;
+    try {
+      await _appleMusic.invokeMethod<void>('stop');
+    } on PlatformException catch (_) {
+      // Continue resetting the file player after a MusicKit item expires.
+    } on MissingPluginException catch (_) {
+      // The previous MusicKit load could fail before creating an item.
+    }
   }
 
   Future<void> _applyApple(String method, [Json args = const {}]) async {
     final owner = _generation;
-    final state = await _appleMusic.invokeMapMethod<String, dynamic>(
-      method,
-      args,
-    );
-    if (_valid(owner) && _apple != null && state != null) {
-      _acceptAppleState(state);
+    final entry = _playingEntry;
+    final transport = method == 'resume' || method == 'pause';
+    final playRevision = transport ? ++_applePlayRevision : _applePlayRevision;
+    final seekRevision = _seekRevision;
+    bool current() =>
+        _valid(owner) &&
+        _playingEntry == entry &&
+        playRevision == _applePlayRevision &&
+        (!transport || _intentToPlay == (method == 'resume')) &&
+        _apple != null &&
+        !externalPlayback &&
+        !_finished;
+    final Json? state;
+    try {
+      state = await _appleMusic.invokeMapMethod<String, dynamic>(method, args);
+    } catch (_) {
+      // Seeking supersedes an old position, but it cannot resolve an
+      // outstanding play or pause request on the same item.
+      if (current() && (transport || seekRevision == _seekRevision)) rethrow;
+      return;
     }
+    if (!current() || seekRevision != _seekRevision || state == null) return;
+    _acceptAppleState(state, afterSeek: method == 'seek');
   }
 
   void _beginApplePolling(int owner) {
+    var polling = false;
     _appleTimer = Timer.periodic(const Duration(milliseconds: 240), (_) async {
-      if (_applePolling || !_valid(owner) || _apple == null) return;
-      _applePolling = true;
+      if (polling ||
+          !_valid(owner) ||
+          _apple == null ||
+          externalPlayback ||
+          _finished) {
+        return;
+      }
+      polling = true;
       try {
         await _applyApple('state');
       } catch (_) {
-        if (_valid(owner)) {
-          _appleTimer?.cancel();
-          _playbackFailed();
-        }
+        if (_valid(owner)) _playbackFailed();
       } finally {
-        _applePolling = false;
+        polling = false;
       }
     });
   }
 
-  void _acceptAppleState(Json state) {
+  void _acceptAppleState(Json state, {required bool afterSeek}) {
     final duration = _integer(state['durationMs']);
     final flag = state['playing'] == true;
     final wasPlaying = _applePlaying;
     _applePlaying = flag;
     final oldDuration = _duration;
     if (duration > 0) _duration = duration;
-    if (externalPlayback) return;
+    if (afterSeek) ++_lyricClockRevision;
     _observe(
       _integer(state['positionMs']),
       playingAudio: flag && _intentToPlay,
     );
-    if (state['completed'] == true && !_finished) {
+    if (afterSeek) _persistPlayback();
+    if (afterSeek || oldDuration != _duration || wasPlaying != flag) _publish();
+    if (state['completed'] == true && localPlayRequested) {
       unawaited(_advance(manual: false));
     }
-    if (oldDuration != _duration || wasPlaying != flag) _publish();
   }
 
   void _observe(int position, {required bool playingAudio}) {
@@ -1900,11 +2108,24 @@ abstract class PlaybackEngine extends Pipo {
         -1.15 * (1 - fraction),
       _ => 0.0,
     };
-    if (weight != 0) _recommendations.record(track, weight);
+    if (weight != 0) {
+      _recommendations.record(
+        track,
+        weight,
+        homeGroup: _playingEntry?.homeGroup,
+      );
+    }
   }
 
   void _publish({bool queueChanged = false}) {
     if (_disposed) return;
+    if (_androidFocus != null &&
+        (!localPlayRequested && _resumeAfterInterruption == null ||
+            externalPlayback ||
+            _finished ||
+            _playingEntry == null)) {
+      _androidFocus!.release();
+    }
     if (queueChanged) _media?.publishQueue();
     _media?.publish();
     notifyListeners();
@@ -1920,14 +2141,17 @@ abstract class PlaybackEngine extends Pipo {
     final tracks = _localQueue;
     final plan = _plan;
     final pausedRadioPlan = _pausedRadioPlan;
+    final homeGroups = <String, int>{
+      if (isDesktop && _writtenQueueRevisions[key] != revision)
+        for (final (i, entry) in _entries.indexed) '$i': ?entry.homeGroup,
+    };
     final shuffleOrder =
-        Platform.isMacOS &&
+        isDesktop &&
             _mode == 'ShufflePlay' &&
             _writtenQueueRevisions[key] != revision
         ? [for (final entry in _entries) entry.shuffleOrder]
         : null;
-    final automatic =
-        Platform.isMacOS && _writtenQueueRevisions[key] != revision
+    final automatic = isDesktop && _writtenQueueRevisions[key] != revision
         ? [
             for (final (i, entry) in _entries.indexed)
               if (entry.automatic) i,
@@ -1949,12 +2173,18 @@ abstract class PlaybackEngine extends Pipo {
                 'pausedRadioPlan': pausedRadioPlan.toJson(),
               'shuffleOrder': ?shuffleOrder,
               if (automatic.isNotEmpty) 'automatic': automatic,
+              if (homeGroups.isNotEmpty) 'homeGroups': homeGroups,
               'tracks': tracks.map((track) => track.toJson()).toList(),
             });
             if (!await _preferences.setString('$key.queue', snapshot)) return;
             _writtenQueueRevisions[key] = revision;
           }
-          await _preferences.setString('$key.position', position);
+          final saved = (key: key, position: position);
+          if (_lastSavedPosition == saved) return;
+          _lastSavedPosition = null;
+          if (await _preferences.setString('$key.position', position)) {
+            _lastSavedPosition = saved;
+          }
         })
         .catchError((Object _, StackTrace _) {});
   }
@@ -1963,13 +2193,15 @@ abstract class PlaybackEngine extends Pipo {
   void dispose() {
     _tasteRefill?.cancel();
     _disposed = true;
+    _androidFocus?.dispose();
+    _voiceCaptures.clear();
+    if (Platform.isIOS || Platform.isAndroid) _media?._clearMobileSession();
     _cancelPlaybackChecks();
     _cancelRender();
-    _appleTimer?.cancel();
     for (final listener in _listeners) {
       unawaited(listener.cancel());
     }
-    if (_apple != null) unawaited(_appleMusic.invokeMethod<void>('stop'));
+    if (_apple != null) unawaited(_stopApple());
     unawaited(_pcm?.close());
     _pcm = null;
     unawaited(_player.dispose());

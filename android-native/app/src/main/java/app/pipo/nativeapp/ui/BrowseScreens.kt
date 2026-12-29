@@ -1,30 +1,34 @@
 package app.pipo.nativeapp.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.pipo.nativeapp.BuildConfig
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.data.PipoPlaylist
@@ -33,23 +37,34 @@ import coil.compose.AsyncImage
 internal val BrowseBackground = Color(0xFF070B12)
 internal val BrowseInk = Color(0xFFF3F5F7)
 internal val BrowseMuted = Color(0xFF939DA8)
-private const val HomeDefaultArtworkUrl = "file:///android_asset/artwork/login-music-classics.png"
+private const val HomeDefaultArtworkUrl = "file:///android_asset/artwork/login-music-classics-handdrawn.webp"
 
 @Composable
-internal fun BrowseBrand(onAccount: () -> Unit, onSearch: (() -> Unit)? = null) {
+internal fun BrowseBrand(onAccount: () -> Unit, onSearch: (() -> Unit)? = null, isPlaying: Boolean = false) {
+    val colors = LocalBrowseCoverColors.current
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+        PipoVinylLogo(Modifier.size(32.dp), isPlaying = isPlaying, animateOnAppear = true)
+        Spacer(Modifier.width(10.dp))
         Text("PIPO", fontSize = 18.sp, fontWeight = FontWeight.Medium, letterSpacing = 3.sp,
-            color = BrowseInk, modifier = Modifier.weight(1f))
-        if (onSearch != null) IconButton(onClick = onSearch, modifier = Modifier.semantics { contentDescription = "搜索" }) { SearchIcon(BrowseInk, Modifier.size(24.dp)) }
-        IconButton(onClick = onAccount, modifier = Modifier.semantics { contentDescription = "设置" }) { Icon(Icons.Rounded.Settings, contentDescription = null, tint = BrowseInk, modifier = Modifier.size(26.dp)) }
+            color = colors.toolbarInk, modifier = Modifier.weight(1f),
+            style = LocalTextStyle.current.copy(shadow = colors.toolbarShadow))
+        if (onSearch != null) PipoIconButton(
+            onClick = onSearch,
+            modifier = Modifier.browseToolbarButton(colors).semantics { contentDescription = "搜索" },
+        ) { SearchIcon(colors.toolbarInk, Modifier.size(24.dp)) }
+        PipoIconButton(
+            onClick = onAccount,
+            modifier = Modifier.browseToolbarButton(colors).semantics { contentDescription = "设置" },
+        ) { Icon(Icons.Rounded.Settings, contentDescription = null, tint = colors.toolbarInk, modifier = Modifier.size(26.dp)) }
     }
 }
 
 @Composable
 internal fun BrowseNotice(text: String, action: String? = null, onAction: () -> Unit = {}) {
+    val colors = LocalBrowseCoverColors.current
     Column(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
-        Text(text, color = BrowseMuted, fontSize = 14.sp)
-        if (action != null) TextButton(onClick = onAction) { Text(action, color = BrowseInk) }
+        Text(text, color = colors.muted, fontSize = 14.sp)
+        if (action != null) TextButton(onClick = onAction) { Text(action, color = colors.ink) }
     }
 }
 
@@ -62,18 +77,48 @@ internal fun BrowseArtwork(url: String?, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun BrowseTrackRow(track: NativeTrack, onPlay: () -> Unit, onMore: () -> Unit, current: Boolean = false, showSource: Boolean = false) {
+internal fun BrowseTrackRow(
+    track: NativeTrack,
+    onPlay: () -> Unit,
+    onMore: (() -> Unit)?,
+    current: Boolean = false,
+    showSource: Boolean = false,
+    sourceFirst: Boolean = false,
+    sourceIcon: String? = null,
+) {
+    val colors = LocalBrowseCoverColors.current
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(onClick = onPlay), verticalAlignment = Alignment.CenterVertically) {
         BrowseArtwork(track.artworkUrl, Modifier.size(46.dp))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text(track.title, color = if (current) PipoColors.Accent else BrowseInk, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                listOf(track.artist, track.musicSource?.providerId?.let(app.pipo.nativeapp.data.MusicProviders::label).takeIf { showSource })
-                    .filterNotNull().filter { it.isNotBlank() }.joinToString(" · "),
-                color = BrowseMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
+            Text(track.title, color = if (current) colors.accent else colors.ink, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (sourceIcon != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (track.artist.isNotBlank()) {
+                        Text(track.artist, color = colors.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false))
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    PlaylistSourceIcon(sourceIcon, colors.muted, 13.dp)
+                }
+            } else {
+                val details = remember(track, showSource, sourceFirst) {
+                    val source = if (showSource) track.musicSource?.providerId?.let(MusicProviders::label) else null
+                    when {
+                        source.isNullOrBlank() -> track.artist
+                        track.artist.isBlank() -> source
+                        sourceFirst -> "$source · ${track.artist}"
+                        else -> "${track.artist} · $source"
+                    }
+                }
+                Text(
+                    details,
+                    color = colors.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        IconButton(onClick = onMore) { Icon(Icons.Rounded.MoreHoriz, "${track.title}的歌曲操作", tint = BrowseMuted) }
+        if (onMore != null) {
+            IconButton(onClick = onMore) { Icon(Icons.Rounded.MoreHoriz, "${track.title}的歌曲操作", tint = colors.muted) }
+        }
     }
 }
 
@@ -95,55 +140,75 @@ internal fun HomeBrowseScreen(
     onAccount: () -> Unit, onSearch: () -> Unit, onLibrary: () -> Unit,
     onPlaylist: (PipoPlaylist) -> Unit, onCloud: () -> Unit, onLogin: () -> Unit,
     onPlay: (List<NativeTrack>) -> Unit, onMore: (NativeTrack) -> Unit,
+    isPlaying: Boolean = false,
+    onTilePlay: (List<NativeTrack>, HomeWallTile) -> Unit,
+    onLightSurfaceChanged: (Boolean) -> Unit,
 ) {
-    val cover = model.recommendations.firstOrNull()?.artworkUrl?.takeIf { it.isNotBlank() }
+    val tracks = model.recommendations
+    val configuration = LocalConfiguration.current
+    val portrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    if (portrait) {
+        val wall = LocalHomeWall.current ?: return
+        HomeWallControls(wall, model, isPlaying, signedIn, onAccount, onSearch, onLogin, onPlay, onTilePlay,
+            onMore, onLightSurfaceChanged)
+        return
+    }
+    val cover = tracks.firstOrNull()?.artworkUrl?.takeIf { it.isNotBlank() }
         ?: playlists.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
         ?: HomeDefaultArtworkUrl
-    val edges = useCoverEdgeColors(cover)
-    Box(Modifier.fillMaxSize().background(BrowseBackground)) {
-        PlaylistDetailBackdrop(cover, edges, true, 390.dp, 0f, darkSurface = true, fallbackCoverUrl = HomeDefaultArtworkUrl)
-        Box(Modifier.fillMaxSize().background(BrowseBackground.copy(alpha = 0.22f)))
-        LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), state = session.homeScroll, contentPadding = PaddingValues(start = 22.dp, end = 22.dp, bottom = 20.dp + LocalBrowseBottomInset.current)) {
-            item { BrowseBrand(onAccount, onSearch) }
+    PlaylistDetailBackdrop(cover, true, 390.dp, 0f, fallbackCoverUrl = HomeDefaultArtworkUrl,
+        adaptiveScroll = session.homeScroll, onLightSurfaceChanged = onLightSurfaceChanged) {
+        val colors = LocalBrowseCoverColors.current
+        LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), state = session.homeScroll,
+            contentPadding = PaddingValues(start = 22.dp, end = 22.dp, bottom = 20.dp + LocalBrowseBottomInset.current)) {
             item {
-                Spacer(Modifier.height(140.dp))
-                Text("听点不一样。", color = BrowseInk, fontSize = 36.sp, fontWeight = FontWeight.Bold)
-                Text(when {
-                    model.homeShowingPreviousBatch && model.homeLoading -> "正在更新推荐，当前仍是上一批。"
-                    model.homeShowingPreviousBatch -> "暂时保留上一批推荐，稍后可以再换一批。"
-                    else -> model.homeCaption.ifBlank { when {
-                        model.recommendations.isNotEmpty() -> "这一批，慢慢听。"
-                        model.homeLoading -> "正在寻找与你合拍的音乐"
-                        else -> "下一首喜欢，等你发现。"
-                    } }
-                }, color = BrowseMuted, fontSize = 15.sp,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 22.dp))
-                Column {
-                    Text(if (model.homeShowingPreviousBatch) "上一批推荐" else "此刻，为你", color = BrowseMuted, fontSize = 13.sp)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(model.recommendations.firstOrNull()?.title ?: "听见新的喜欢", color = BrowseInk, fontSize = 22.sp, maxLines = 2, modifier = Modifier.weight(1f))
-                        FilledIconButton(onClick = { onPlay(model.recommendations) }, enabled = model.recommendations.isNotEmpty(), colors = IconButtonDefaults.filledIconButtonColors(containerColor = BrowseInk, contentColor = Color.Black)) {
-                            Icon(Icons.Rounded.PlayArrow, if (model.homeShowingPreviousBatch) "播放上一批推荐" else "播放此刻推荐")
-                        }
+                BrowseBrand(onAccount, onSearch, isPlaying = isPlaying)
+                Spacer(Modifier.height((configuration.screenHeightDp.dp * .17f).coerceIn(84.dp, 148.dp)))
+                val caption = model.homeCaption.ifBlank {
+                    when {
+                        model.homeLoading && tracks.isNotEmpty() -> "正在为你发现新的歌…"
+                        tracks.isNotEmpty() -> "根据你的口味挑选"
+                        model.homeLoading -> "正在探索你会喜欢的歌…"
+                        else -> "暂无推荐"
+                    }
+                }
+                val compact = caption.length > 24 || configuration.screenWidthDp < 360
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(caption, color = colors.titleInk, fontSize = if (compact) 22.sp else 26.sp,
+                        lineHeight = if (compact) 30.sp else 34.sp, fontWeight = FontWeight.Bold,
+                        style = LocalTextStyle.current.copy(shadow = colors.titleShadow, lineBreak = LineBreak.Heading),
+                        modifier = Modifier.weight(1f).padding(end = 14.dp))
+                    FilledIconButton(
+                        onClick = { onPlay(tracks) },
+                        enabled = tracks.isNotEmpty(),
+                        modifier = Modifier.size(58.dp),
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = colors.ink,
+                            contentColor = colors.onInk,
+                            disabledContainerColor = colors.disabledContainer,
+                            disabledContentColor = colors.disabledInk,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, "播放本批推荐", Modifier.size(36.dp))
                     }
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp).heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("为你推荐", color = BrowseInk, fontSize = 22.sp, fontWeight = FontWeight.SemiBold,
+                    Text("为你推荐", color = colors.muted, fontSize = 14.sp, fontWeight = FontWeight.Medium,
                         modifier = Modifier.weight(1f))
                     if (model.homeLoading || model.homeAppending) {
                         Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(14.dp), color = BrowseMuted, strokeWidth = 1.5.dp)
+                            CircularProgressIndicator(Modifier.size(14.dp), color = colors.muted, strokeWidth = 1.5.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text(if (model.homeAppending) "后台补充…" else "正在寻找…", color = BrowseMuted, fontSize = 14.sp)
+                            Text("探索中…", color = colors.muted, fontSize = 14.sp)
                         }
                     } else if (model.homeError == null) {
                         TextButton(onClick = model::refreshHome, contentPadding = PaddingValues(vertical = 8.dp)) {
-                            Text(if (model.recommendations.isEmpty()) "寻找推荐" else "换一批", color = BrowseMuted)
+                            Text(if (model.recommendations.isEmpty()) "获取推荐" else "换一批", color = colors.muted)
                             Spacer(Modifier.width(6.dp))
-                            Text("✦", color = BrowseMuted, fontSize = 14.sp)
+                            Text("✦", color = colors.muted, fontSize = 14.sp)
                         }
                     }
                 }
@@ -151,113 +216,140 @@ internal fun HomeBrowseScreen(
                 if (model.recommendations.isEmpty() && !model.homeLoading && model.homeError == null && model.homeMessage.isNotBlank()) {
                     BrowseNotice(model.homeMessage)
                 }
-                model.dismissedTrack?.let { BrowseNotice("已减少推荐《${it.title}》", "撤销", model::undoDismissal) }
+                model.dismissedTrack?.let { BrowseNotice("已将《${it.title}》标记为不感兴趣", "撤销", model::undoDismissal) }
             }
-            items(model.recommendations, key = { it.id }) { track ->
+            if (model.recommendations.isEmpty() && !model.homeLoading && model.homeError == null) {
+                item {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        PipoEmptyArtwork(EmptyArtworkKind.Home)
+                    }
+                }
+            }
+            items(tracks, key = { it.id }) { track ->
                 Column(Modifier.padding(bottom = 10.dp)) {
                     BrowseTrackRow(track, {
-                        val index = model.recommendations.indexOfFirst { it.id == track.id }
-                        onPlay(model.recommendations.drop(index.coerceAtLeast(0)) + model.recommendations.take(index.coerceAtLeast(0)))
+                        val index = tracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+                        onPlay(tracks.drop(index) + tracks.take(index))
                     }, { onMore(track) })
-
                 }
             }
             item {
-                if (!signedIn) BrowseNotice("登录网易云，让推荐更了解你的收藏。", "登录", onLogin)
+                if (!signedIn) BrowseNotice("登录音乐账号后，推荐会参考你的歌单和喜欢的歌曲", "登录", onLogin)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal data class BrowseSearchPage(
+    val scroll: LazyListState,
+    val query: String,
+    val results: List<NativeTrack>,
+    val submitted: Boolean,
+    val loading: Boolean,
+    val hasMore: Boolean,
+    val error: String?,
+)
+
+internal fun openAppleMusicTest(context: android.content.Context) {
+    context.startActivity(
+        android.content.Intent("app.pipo.nativeapp.action.APPLE_MUSIC_TEST")
+            .setClassName(context.packageName, "app.pipo.nativeapp.apple.AppleMusicActivity"),
+    )
+}
+
 @Composable
-internal fun LibraryBrowseScreen(session: BrowseSession, model: BrowseViewModel, signedIn: Boolean, qqSignedIn: Boolean, cloudCount: Int, unifiedLibrary: app.pipo.nativeapp.data.library.UnifiedLibraryState, manualLibraryRefreshing: Boolean, onAccount: () -> Unit, onSearch: () -> Unit, onCloud: () -> Unit, onCreate: () -> Unit, onUnifiedPlaylist: (String) -> Unit, onCreateUnified: () -> Unit, onBindUnified: () -> Unit, onRefreshUnified: () -> Unit, onLogin: () -> Unit, onPlay: (List<NativeTrack>) -> Unit, onMore: (NativeTrack) -> Unit, onAi: () -> Unit) {
+internal fun SearchBrowseScreen(
+    session: BrowseSession,
+    page: BrowseSearchPage,
+    model: BrowseViewModel,
+    active: Boolean,
+    onAccount: () -> Unit,
+    onSearch: () -> Unit,
+    onClose: () -> Unit,
+    onAi: () -> Unit,
+    onPlay: (List<NativeTrack>) -> Unit,
+    onMore: (NativeTrack) -> Unit,
+    isPlaying: Boolean,
+) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    val submit: () -> Unit = { model.search(); keyboard?.hide(); focusManager.clearFocus() }
-    val closeSearch: () -> Unit = { session.closeSearch(); model.editQuery(""); keyboard?.hide(); focusManager.clearFocus() }
-    val filter = session.libraryFilter
-    var createMenuOpen by remember(filter, session.searchOpen) { mutableStateOf(false) }
-    PullToRefreshBox(
-        isRefreshing = !session.searchOpen && if (filter == "网盘") model.libraryLoading else manualLibraryRefreshing,
-        onRefresh = {
-            if (!session.searchOpen) {
-                if (filter == "网盘") model.refreshLibrary(showRefresh = true) else onRefreshUnified()
-            }
-        },
-        modifier = Modifier.fillMaxSize(),
-    ) {
-    LazyColumn(Modifier.fillMaxSize().background(BrowseBackground).statusBarsPadding(), state = if (session.searchOpen) session.librarySearchScroll else session.libraryScroll, contentPadding = PaddingValues(start = 22.dp, end = 22.dp, bottom = 20.dp + LocalBrowseBottomInset.current)) {
-        item {
-            BrowseBrand(onAccount, onSearch)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("资料库", color = BrowseInk, fontSize = 36.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                if (session.searchOpen) TextButton(onClick = closeSearch) { Text("取消", color = BrowseMuted) }
-                else Box {
-                    TextButton(onClick = {
-                        if (filter == "网盘") { if (signedIn) onCreate() else onLogin() }
-                        else createMenuOpen = true
-                    }) { Icon(Icons.Rounded.Add, null); Text("新建", color = BrowseInk) }
-                    DropdownMenu(expanded = createMenuOpen, onDismissRequest = { createMenuOpen = false }) {
-                        DropdownMenuItem(text = { Text("新建歌单") }, onClick = { createMenuOpen = false; onCreateUnified() })
-                        if (signedIn && qqSignedIn) DropdownMenuItem(text = { Text("绑定歌单") }, onClick = { createMenuOpen = false; onBindUnified() })
-                    }
-                }
-            }
-            if (session.searchOpen) {
-                val requester = remember { androidx.compose.ui.focus.FocusRequester() }
-                LaunchedEffect(session.searchFocusPending) {
-                    if (session.searchFocusPending) { requester.requestFocus(); session.searchFocusPending = false }
-                }
-                Spacer(Modifier.height(14.dp))
-                BrowseSearchField(model.query, model::editQuery, "搜索歌曲或歌手名", submit,
-                    modifier = Modifier.focusRequester(requester))
-                if (model.searchLoading) BrowseNotice("正在搜索…")
-                model.searchError?.let { BrowseNotice(it, "重试", model::search) }
-                if (!model.submitted) {
-                    TextButton(onClick = { keyboard?.hide(); focusManager.clearFocus(); onAi() }) {
-                        Text("还没想好听什么？让 PIPO 帮你选歌", color = BrowseMuted, fontSize = 13.sp)
-                    }
-                } else if (!model.searchLoading && model.searchError == null && model.results.isEmpty()) {
-                    BrowseNotice("没有找到歌曲，试试其他关键词。")
-                }
-                if (model.results.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("歌曲结果", color = BrowseMuted, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { onPlay(model.results) }) { Text("播放全部 ›", color = BrowseInk) }
-                    }
-                }
-                return@item
-            }
-            Spacer(Modifier.height(16.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                listOf("全部", "网易云", "QQ音乐", "网盘").forEach { value ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        TextButton(onClick = { session.libraryFilter = value }, modifier = Modifier.semantics { selected = value == filter }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(value, color = if (value == filter) BrowseInk else BrowseMuted, fontSize = 16.sp) }
-                        Box(Modifier.width(28.dp).height(2.dp).background(if (value == filter) BrowseInk else Color.Transparent, RoundedCornerShape(1.dp)))
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            if (!signedIn && filter == "网盘") BrowseNotice("登录后查看网易云网盘。", "登录网易云", onLogin)
-            if (filter == "网盘" && model.libraryError != null) BrowseNotice("网盘暂时无法加载，请稍后重试。", "重试", { model.refreshLibrary(showRefresh = true) })
-        }
-        if (session.searchOpen) {
-            items(model.results, key = { it.id }) { track ->
-                BrowseTrackRow(track, { onPlay(listOf(track)) }, { onMore(track) }, showSource = true)
-            }
-            return@LazyColumn
-        }
-        if (filter != "网盘") {
-            unifiedLibraryItems(unifiedLibrary, if (filter == "QQ音乐") MusicProviders.QQ else if (filter == "网易云") MusicProviders.NETEASE else null, signedIn, qqSignedIn, onUnifiedPlaylist, onRefreshUnified, onLogin)
-        }
-        if (signedIn && filter == "网盘") item {
-            Row(Modifier.fillMaxWidth().clickable(onClick = onCloud).padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Cloud, null, tint = BrowseMuted, modifier = Modifier.size(48.dp))
-                Column(Modifier.weight(1f).padding(start = 14.dp)) { Text("我的网盘", color = BrowseInk); Text(if (cloudCount > 0) "$cloudCount 首" else "网易云网盘", color = BrowseMuted, fontSize = 13.sp) }
-                Icon(Icons.Rounded.ChevronRight, null, tint = BrowseMuted)
-            }
+    val requester = remember { androidx.compose.ui.focus.FocusRequester() }
+    var fieldFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (!active && fieldFocused) {
+            keyboard?.hide()
+            focusManager.clearFocus()
         }
     }
+    val submit: () -> Unit = {
+        if (active) {
+            model.search()
+            keyboard?.hide()
+            focusManager.clearFocus()
+        }
+    }
+    val queueTracks = remember(page.results) { page.results.distinctBy { it.sourceKey } }
+    LazyColumn(
+        Modifier.fillMaxSize().background(BrowseBackground).statusBarsPadding(),
+        state = page.scroll,
+        contentPadding = PaddingValues(start = 22.dp, end = 22.dp, bottom = 20.dp + LocalBrowseBottomInset.current),
+    ) {
+        item {
+            BrowseBrand(onAccount, onSearch, isPlaying = isPlaying)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("资料库", color = BrowseInk, fontSize = 36.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(onClick = onClose) { Text("取消", color = BrowseMuted) }
+            }
+            LaunchedEffect(active, session.searchFocusPending) {
+                if (active && session.searchFocusPending) {
+                    requester.requestFocus()
+                    session.searchFocusPending = false
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            BrowseSearchField(page.query, { if (active) model.editQuery(it) }, "搜索歌曲、歌手", submit,
+                modifier = Modifier.focusRequester(requester).onFocusChanged { fieldFocused = it.isFocused })
+            Column {
+                if (page.loading && page.results.isEmpty()) BrowseNotice("正在搜索…")
+                if (!page.submitted) {
+                    TextButton(onClick = { keyboard?.hide(); focusManager.clearFocus(); onAi() }) {
+                        Text("不知道听什么？让 Pipo 帮你选", color = BrowseMuted, fontSize = 13.sp)
+                    }
+                } else if (!page.loading && !page.hasMore && page.error == null && page.results.isEmpty()) {
+                    BrowseNotice("没有找到相关歌曲，换个关键词试试")
+                    Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        PipoEmptyArtwork(EmptyArtworkKind.Search)
+                    }
+                }
+                if (page.results.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("歌曲", color = BrowseMuted, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { onPlay(queueTracks) }) { Text("播放全部", color = BrowseInk) }
+                    }
+                }
+            }
+        }
+        items(page.results, key = { it.sourceKey }) { track ->
+            BrowseTrackRow(
+                track,
+                onPlay = { onPlay(listOf(track)) },
+                onMore = { onMore(track) },
+                showSource = true,
+                sourceFirst = BuildConfig.THREE_CHANNELS,
+            )
+        }
+        item {
+            Column {
+                if (page.loading && page.results.isNotEmpty()) {
+                    BrowseNotice(if (BuildConfig.THREE_CHANNELS) "正在搜索…" else "正在加载更多…")
+                }
+                if (!page.loading) {
+                    page.error?.let { BrowseNotice(it, "重试", model::retrySearch) }
+                    if (page.hasMore) TextButton(onClick = model::loadMoreSearch) {
+                        Text("加载更多", color = BrowseInk)
+                    }
+                }
+            }
+        }
     }
 }

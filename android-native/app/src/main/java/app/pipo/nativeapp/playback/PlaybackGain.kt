@@ -1,13 +1,10 @@
 package app.pipo.nativeapp.playback
 
-import kotlin.math.pow
-
 /**
  * Per-player 响度对齐增益(loudness normalization)。
  *
- * Service 在换曲时按"当前轨整曲 rmsDb"算好衰减增益写入,[LoudnessGainProcessor] 在 audio
- * 渲染线程读取并缩放 PCM。采用**衰减式**(gainLinear ≤ 1.0):只把更响的歌压到统一目标响度,
- * 从不放大 → 零削顶风险。镜像 Apple Sound Check 的思路,消除"下一首突然更大声"的突兀感。
+ * Service 在换曲时写入 [PlaybackLoudness] 选定的固定增益，[LoudnessGainProcessor] 在音频
+ * 渲染线程读取并缩放 PCM。有整曲 LUFS 与峰值时可在峰值余量内补偿较轻歌曲，最大 +6 dB。
  *
  * 与 SmartAutoMixer 的 `player.volume` 淡变**正交**:一个在 PCM 链、一个在 player 标量,
  * 互不干扰 —— 因此双 player crossfade 时各自的响度归一不会被等功率淡变曲线破坏。
@@ -21,23 +18,38 @@ class PlaybackGain {
     @Volatile
     private var duckingGainLinear: Float = 1f
 
+    /**
+     * 流标记带来的增益（拼接条目已烘焙响度 → 1.0）。非空时优先于按 mediaId 设的整曲增益；
+     * 只在处理链 flush（= 新流第一个样本）时由暂存值生效，保证切在流边界上。
+     */
+    @Volatile
+    private var streamGainOverride: Float? = null
+
+    @Volatile
+    private var pendingStreamGain: Float? = null
+
+    @Volatile
+    private var hasPendingStreamGain: Boolean = false
+
     val gainLinear: Float
-        get() = (trackGainLinear * duckingGainLinear).coerceIn(MIN_LINEAR, 1f)
+        get() = ((streamGainOverride ?: trackGainLinear) * duckingGainLinear).coerceIn(0f, MAX_LINEAR)
 
-    /** 直接设衰减增益(dB,≤0);正值会被钳到 0(不放大)。 */
-    fun setTrackGainDb(db: Float) {
-        val clamped = db.coerceIn(MAX_CUT_DB, 0f)
-        trackGainLinear = 10.0.pow(clamped / 20.0).toFloat().coerceIn(MIN_LINEAR, 1f)
+    /** 新流格式到达 sink 时暂存它的流增益（null = 该流无标记，回到整曲增益）。 */
+    fun setPendingStreamGain(linear: Float?) {
+        pendingStreamGain = linear?.coerceIn(MIN_LINEAR, MAX_LINEAR)
+        hasPendingStreamGain = true
     }
 
-    /** 按当前轨整曲 rmsDb 设增益;null(如 transition clip 已内部对齐)→ 中性 1.0。 */
-    fun applyForRms(rmsDb: Double?) {
-        setTrackGainDb(gainDbForRms(rmsDb))
+    /** 处理链 flush 时调用：暂存的流增益从此刻（新流第一个样本）开始生效。 */
+    fun latchPendingStreamGain() {
+        if (!hasPendingStreamGain) return
+        streamGainOverride = pendingStreamGain
+        hasPendingStreamGain = false
     }
 
-    /** 直接设线性增益(双 player crossfade 时,把上游算好的 next 响度增益设给辅助 player)。 */
+    /** 设定已按峰值余量校验的固定增益；主辅播放器及渲染共用相同数值。 */
     fun setLinear(linear: Float) {
-        trackGainLinear = linear.coerceIn(MIN_LINEAR, 1f)
+        trackGainLinear = if (linear.isFinite()) linear.coerceIn(MIN_LINEAR, MAX_LINEAR) else 1f
     }
 
     /** 系统级声音避让增益;与曲目响度归一独立相乘,避免干扰 crossfade 的 player.volume。 */
@@ -48,29 +60,16 @@ class PlaybackGain {
     fun reset() {
         trackGainLinear = 1f
         duckingGainLinear = 1f
+        streamGainOverride = null
+        pendingStreamGain = null
+        hasPendingStreamGain = false
     }
 
     companion object {
-        /** 目标响度(dBFS RMS)。取偏低值,保证基本只衰减不放大。 */
-        const val TARGET_RMS_DB = -16.0
-
-        /** 最大衰减量,避免个别超响母带把整体压得太死。 */
-        const val MAX_CUT_DB = -12f
+        const val MAX_BOOST_DB = 6f
+        private const val MAX_LINEAR = 1.9952623f
 
         private const val MIN_LINEAR = 0.05f
 
-        /**
-         * 整曲 rmsDb → 衰减增益(dB,≤0)。rmsDb 越大(越响)衰减越多;偏轻的歌返回 0(不放大)。
-         * rmsDb 是 dBFS,正常为负值;异常值(null/NaN/≥0)按不处理返回 0。
-         */
-        fun gainDbForRms(rmsDb: Double?): Float {
-            if (rmsDb == null || rmsDb.isNaN() || rmsDb >= 0.0) return 0f
-            return (TARGET_RMS_DB - rmsDb).coerceAtMost(0.0).toFloat()
-        }
-
-        /** 整曲 rmsDb → 线性增益(≤1.0),供 transition clip 渲染按响度对齐缩放两轨。 */
-        fun linearForRms(rmsDb: Double?): Float {
-            return 10.0.pow(gainDbForRms(rmsDb) / 20.0).toFloat().coerceIn(MIN_LINEAR, 1f)
-        }
     }
 }

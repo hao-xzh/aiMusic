@@ -11,9 +11,7 @@ class _Welcome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) =>
-      defaultTargetPlatform == TargetPlatform.macOS
-      ? _DesktopWelcome(app)
-      : _mobile();
+      _desktopEntry ? _DesktopWelcome(app) : _mobile();
 
   Widget _mobile() => AnnotatedRegion<SystemUiOverlayStyle>(
     value: SystemUiOverlayStyle.dark,
@@ -321,19 +319,31 @@ class _DesktopWelcome extends StatelessWidget {
     color: DesktopPalette.background,
     child: LayoutBuilder(
       builder: (context, view) {
-        final w = view.maxWidth, h = view.maxHeight;
+        final phone = phoneLayout(context);
+        final safe = phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+        final w = view.maxWidth - safe.horizontal;
+        final h = view.maxHeight - safe.vertical;
+        final portrait = phone && (w <= h || w < 520);
         final short = h < 650;
-        final inset = (w / 12).clamp(32.0, 140.0);
+        final inset = (w / 12).clamp(phone ? 20.0 : 32.0, 140.0);
         final compact = w < 880 || short;
-        final artWidth = math.min(w, h * 1.72);
+        final artWidth = math.min(w, h * (phone ? 1.5 : 1.72));
         final copyWidth = math.min(w - artWidth * .52 - inset, 540.0);
-        final title = math.min((w * .056).clamp(33.0, 76.0), h * .095);
-        final intro = Column(
+        final title = portrait
+            ? math.min(w * .126, h * .073).clamp(30.0, 60.0)
+            : math.min((w * .056).clamp(33.0, 76.0), h * .095);
+        final copy = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
             const _WelcomeBrand(desktop: true),
-            SizedBox(height: short ? 40 : (h * .14).clamp(54.0, 132.0)),
+            SizedBox(
+              height: phone
+                  ? (h * (short ? .025 : .046)).clamp(12.0, 46.0)
+                  : short
+                  ? 40
+                  : (h * .14).clamp(54.0, 132.0),
+            ),
             Text(
               '嗨，欢迎来到 PIPO',
               style: TextStyle(
@@ -342,14 +352,26 @@ class _DesktopWelcome extends StatelessWidget {
                 letterSpacing: .9,
               ),
             ),
-            SizedBox(height: compact ? 12 : 20),
+            SizedBox(
+              height: phone && short
+                  ? 8
+                  : compact
+                  ? 12
+                  : 20,
+            ),
             Text(
               '好音乐，\n也在等你。',
               style: DesktopPalette.heading(
                 title,
               ).copyWith(height: 1.26, letterSpacing: -title * .047),
             ),
-            SizedBox(height: compact ? 16 : 27),
+            SizedBox(
+              height: phone && short
+                  ? 8
+                  : compact
+                  ? 16
+                  : 27,
+            ),
             Text(
               '带上你的歌单，遇见新的喜欢。\n让熟悉的旋律，带来一点新鲜。',
               style: TextStyle(
@@ -359,9 +381,15 @@ class _DesktopWelcome extends StatelessWidget {
                 letterSpacing: compact ? 0 : 1,
               ),
             ),
-            SizedBox(height: short ? 24 : (h * .085).clamp(40.0, 78.0)),
+          ],
+        );
+        final actions = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
             Wrap(
               spacing: compact ? 12 : 28,
+              runSpacing: phone ? 4 : 0,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 _EntryPress(
@@ -376,11 +404,13 @@ class _DesktopWelcome extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     spacing: compact ? 10 : 24,
                     children: [
-                      Text(
-                        '连接我的音乐',
-                        style: TextStyle(
-                          fontSize: compact ? 14 : 16,
-                          fontWeight: FontWeight.w600,
+                      Flexible(
+                        child: Text(
+                          '连接我的音乐',
+                          style: TextStyle(
+                            fontSize: compact ? 14 : 16,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                       const Icon(Icons.arrow_forward_rounded, size: 21),
@@ -403,25 +433,64 @@ class _DesktopWelcome extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 14),
+            SizedBox(height: phone && short ? 8 : 14),
             const Text(
               '支持网易云音乐 · QQ 音乐',
               style: TextStyle(color: DesktopPalette.muted, fontSize: 13),
             ),
           ],
         );
+        if (portrait) {
+          final edge = short ? 12.0 : 20.0;
+          final margin = EdgeInsets.symmetric(horizontal: inset);
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: EdgeInsets.symmetric(vertical: edge),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: math.max(0, h - 2 * edge),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(padding: margin, child: copy),
+                    // Keep the portrait and the animated sail in one viewport.
+                    SizedBox(
+                      height: (h * (short ? .35 : .42)).clamp(
+                        w * .53,
+                        w * 1.06,
+                      ),
+                      child: const DesktopArtwork(
+                        DesktopScene.welcome,
+                        fit: BoxFit.cover,
+                        alignment: Alignment.centerRight,
+                      ),
+                    ),
+                    SizedBox(height: edge),
+                    Padding(padding: margin, child: actions),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
         return Stack(
           fit: StackFit.expand,
           children: [
             Positioned(
-              right: 0,
+              right: safe.right,
               bottom: 0,
               width: artWidth,
               height: artWidth / 1.5,
               child: const DesktopArtwork(DesktopScene.welcome),
             ),
             SingleChildScrollView(
-              padding: EdgeInsets.only(left: inset, bottom: 22),
+              padding: EdgeInsets.only(
+                left: inset + safe.left,
+                top: safe.top,
+                bottom: 22 + safe.bottom,
+              ),
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: ConstrainedBox(
@@ -430,7 +499,21 @@ class _DesktopWelcome extends StatelessWidget {
                     width: copyWidth,
                     child: Align(
                       alignment: const Alignment(-1, -.28),
-                      child: intro,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          copy,
+                          SizedBox(
+                            height: phone
+                                ? 14
+                                : short
+                                ? 24
+                                : (h * .085).clamp(40.0, 78.0),
+                          ),
+                          actions,
+                        ],
+                      ),
                     ),
                   ),
                 ),

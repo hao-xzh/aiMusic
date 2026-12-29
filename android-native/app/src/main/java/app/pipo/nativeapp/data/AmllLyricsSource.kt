@@ -10,7 +10,7 @@ import okhttp3.Request
 import java.io.File
 
 /**
- * 从 AMLL TTML 数据库（amll-dev/amll-ttml-db）拉网易云逐字歌词，按需缓存到本地。
+ * 从 AMLL 社区逐词库按网易云或 Apple Music 的曲目 ID 查找，分平台缓存。
  *
  * 成功缓存七天，未收录记录一天；网络失败尝试作者镜像并保留已验证缓存。
  * 旧版无期限的空 .404 哨兵会失效，避免数据库补录后仍永久使用回退歌词。
@@ -26,51 +26,69 @@ class AmllLyricsSource(private val context: Context) {
      *   · 返回非空 list = 命中并解析成功
      *   · 返回 null = 没命中（404 / 非数字 ID / 网络失败 / 解析失败），调用方应回落到原源
      */
-    suspend fun lyricsForTrack(trackId: String): List<PipoLyricLine>? {
+    suspend fun lyricsForTrack(trackId: String, preferChinese: Boolean = false): List<PipoLyricLine>? =
+        load(trackId, null, preferChinese)
+
+    internal suspend fun lyricsForApple(track: NativeTrack): List<PipoLyricLine>? {
+        val source = track.musicSource?.takeIf { it.providerId == MusicProviders.APPLE } ?: return null
+        if (track.durationMs <= 0L) return null
+        return load(source.mediaId, track, preferChinese = true)
+    }
+
+    private suspend fun load(trackId: String, apple: NativeTrack?, preferChinese: Boolean): List<PipoLyricLine>? {
         if (trackId.length !in 1..24 || trackId.any { !it.isDigit() }) {
             log(trackId, "skip_non_numeric", lineCount = null)
             return null
         }
         return withContext(Dispatchers.IO) {
-            val cacheFile = File(cacheDir, "$trackId$TTML_SUFFIX")
-            val missFile = File(cacheDir, "$trackId$MISS_SUFFIX")
+            val key = if (apple == null) trackId else "apple-$trackId"
+            val diagnosticId = apple?.sourceKey ?: trackId
+            val cacheFile = File(cacheDir, "$key$TTML_SUFFIX")
+            val missFile = File(cacheDir, "$key$MISS_SUFFIX")
+            fun parse(body: String) = AmllTtmlParser.parse(body, apple?.musicSource?.mediaId, preferChinese)
+                .takeIf { OnlineLyricSupport.validTimings(it, apple?.durationMs ?: 0L) }
 
             val now = System.currentTimeMillis()
             val cached = if (cacheFile.length() in 1..MAX_CACHE_FILE_BYTES) {
-                runCatching { AmllTtmlParser.parse(cacheFile.readText(Charsets.UTF_8)) }
-                    .getOrNull()?.takeIf { OnlineLyricSupport.validTimings(it, 0L) }
+                runCatching { parse(cacheFile.readText(Charsets.UTF_8)) }.getOrNull()
             } else null
             if (cached != null && now - cacheFile.lastModified() in 0 until CACHE_TTL_MS) {
-                log(trackId, "hit_cache", cached.size)
+                log(diagnosticId, "hit_cache", cached.size)
                 return@withContext cached
             }
             val missUntil = runCatching { missFile.readText().toLongOrNull() }.getOrNull()
-            if (cached == null && missUntil != null && missUntil > now && missUntil - now <= MISS_TTL_MS) {
-                log(trackId, "miss_cached_404", lineCount = null)
-                return@withContext null
+            if ((cached == null || apple != null) && missUntil != null && missUntil > now && missUntil - now <= MISS_TTL_MS) {
+                log(diagnosticId, if (cached == null) "miss_cached_404" else "hit_stale_cache", cached?.size)
+                return@withContext cached
             }
             missFile.delete()
-            val result = fetchOnce(trackId)
+            val result = if (apple == null) fetchOnce(trackId) else fetchByAppleId(trackId)
             if (result == null) {
-                log(trackId, if (cached != null) "hit_stale_cache" else "miss_network_error", cached?.size)
+                log(diagnosticId, if (cached != null) "hit_stale_cache" else "miss_network_error", cached?.size)
                 return@withContext cached
             }
             when (result) {
+                FetchResult.WrongId -> {
+                    log(diagnosticId, "id_mismatch", cached?.size)
+                    cached
+                }
                 FetchResult.NotFound -> {
-                    cacheFile.delete()
-                    runCatching { missFile.writeText((now + MISS_TTL_MS).toString()) }
+                    if (apple == null) cacheFile.delete()
+                    val ttl = if (apple != null) APPLE_MISS_TTL_MS else MISS_TTL_MS
+                    runCatching { missFile.writeText((now + ttl).toString()) }
                     trimCache()
-                    log(trackId, "miss_404", lineCount = null)
-                    null
+                    val retained = cached.takeIf { apple != null }
+                    log(diagnosticId, if (retained == null) "miss_404" else "hit_stale_cache", retained?.size)
+                    retained
                 }
                 is FetchResult.Ok -> {
-                    val parsed = runCatching { AmllTtmlParser.parse(result.body) }.getOrNull()
-                    if (parsed.isNullOrEmpty() || !OnlineLyricSupport.validTimings(parsed, 0L)) {
-                        log(trackId, "parse_failed", lineCount = null)
+                    val parsed = runCatching { parse(result.body) }.getOrNull()
+                    if (parsed.isNullOrEmpty()) {
+                        log(diagnosticId, "parse_failed", lineCount = null)
                         cached
                     } else {
                         writeCache(cacheFile, result.body)
-                        log(trackId, "hit_${result.origin}", lineCount = parsed.size)
+                        log(diagnosticId, "hit_${result.origin}", lineCount = parsed.size)
                         parsed
                     }
                 }
@@ -91,6 +109,29 @@ class AmllLyricsSource(private val context: Context) {
             event = "amll_resolve",
             fields = fields,
         )
+    }
+
+    // This is AMLL's community index. Only send the public ID, never Apple credentials.
+    private suspend fun fetchByAppleId(id: String): FetchResult? {
+        return try {
+            val response = withTimeoutOrNull(3_000L) {
+                OnlineLyricSupport.requestJson(Request.Builder()
+                    .url("https://api.amll.dev/v1/lyrics/get?appleMusicId=$id")
+                    .header("User-Agent", USER_AGENT).header("Accept", "application/json").build())
+            } ?: return null
+            if (response.optInt("status") != 200) return null
+            val data = response.optJSONObject("data") ?: return null
+            val ids = data.optJSONArray("appleMusicIds") ?: return FetchResult.WrongId
+            if ((0 until ids.length()).none { ids.optString(it) == id }) return FetchResult.WrongId
+            val body = data.optString("lyrics").takeIf { it.isNotBlank() } ?: return null
+            FetchResult.Ok(body, "apple_id")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LyricHttpException) {
+            if (e.statusCode == 404) FetchResult.NotFound else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun fetchOnce(trackId: String): FetchResult? {
@@ -135,6 +176,7 @@ class AmllLyricsSource(private val context: Context) {
     }
 
     private sealed class FetchResult {
+        object WrongId : FetchResult()
         object NotFound : FetchResult()
         data class Ok(val body: String, val origin: String) : FetchResult()
     }
@@ -147,6 +189,7 @@ class AmllLyricsSource(private val context: Context) {
         private const val CACHE_SUBDIR = "amll-lyrics"
         private const val CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000L
         private const val MISS_TTL_MS = 24 * 60 * 60 * 1000L
+        private const val APPLE_MISS_TTL_MS = 60 * 60 * 1000L
         private const val MAX_CACHE_FILE_BYTES = 2 * 1024 * 1024L
         private const val MAX_CACHE_FILES = 256
         private const val USER_AGENT = "Pipo-Android/AMLL-fetch"

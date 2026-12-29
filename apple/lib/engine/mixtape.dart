@@ -330,6 +330,8 @@ extension _StudioMixtape on _Studio {
       throw StateError('请在本机播放器中播放这条混音曲序。');
     }
     final owner = app._playbackAccount;
+    final selection = app.playbackSelectionRevision;
+    final navigation = app.navigationRevision;
     final tracks = trackPayload
         .cast<Json>()
         .map(Track.fromJson)
@@ -346,6 +348,21 @@ extension _StudioMixtape on _Studio {
     _MixtapeTake? previous;
     for (final (index, track) in tracks.indexed) {
       final marked = {...track.extra, _mixtapeModeKey: _confirmedMixtape};
+      // A confirmed take already verifies the files on both sides of it.
+      if (args['allowUnmixed'] == true &&
+          track.provider == 'local' &&
+          previous == null &&
+          (index == takePayload.length || takePayload[index] == null)) {
+        final uri = Uri.tryParse(track.url);
+        if (uri == null || uri.scheme != 'file') {
+          throw StateError('混音曲序中的本地音频不可用。');
+        }
+        try {
+          await _mixFileIdentity(File.fromUri(uri));
+        } on FileSystemException {
+          throw StateError('无法读取选择的本地素材。');
+        }
+      }
       if (index + 1 < tracks.length) {
         final next = tracks[index + 1];
         final Json entry = {'fromTrackKey': track.key, 'toTrackKey': next.key};
@@ -400,8 +417,21 @@ extension _StudioMixtape on _Studio {
       throw StateError('账号已切换，请重新选择混音。');
     }
     if (playNow) {
-      await app._replaceQueue(output, start: 0, mix: true, confirmed: true);
-      if (app.error != null ||
+      final current = args['playbackCurrent'];
+      if (app.externalPlayback ||
+          selection != app.playbackSelectionRevision ||
+          navigation != app.navigationRevision ||
+          current is bool Function() && !current()) {
+        throw StateError('已停止当前操作。');
+      }
+      final applied = await app._replaceQueue(
+        output,
+        start: 0,
+        mix: true,
+        confirmed: true,
+      );
+      if (!applied ||
+          app.playbackError != null ||
           app.externalPlayback ||
           owner != app._playbackAccount ||
           app._localQueue.length != output.length ||
@@ -410,7 +440,7 @@ extension _StudioMixtape on _Studio {
             output.map((track) => track.key).toList(),
           ) ||
           app._playingEntry?.track.key != output.first.key) {
-        throw StateError(app.error ?? '混音曲序未成功装配。');
+        throw StateError(app.playbackError ?? '混音曲序未成功装配。');
       }
       final first = output.first.extra[_mixtapeTakeKey];
       if (first is Json &&

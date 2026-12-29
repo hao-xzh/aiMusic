@@ -272,7 +272,7 @@ extension _StudioEdits on _Studio {
       return (file: file, title: title);
     }
     final wave = File(path.join(work.path, '$stem.wav'));
-    _active[request] = 'decoding';
+    _checkJob(request);
     final meta =
         track ??
         Track(
@@ -281,7 +281,12 @@ extension _StudioEdits on _Studio {
           provider: 'local',
           url: file.uri.toString(),
         );
-    await _decodeTrack(_MediaInput(meta, file.uri), wave, request);
+    await _decodeTrack(
+      _MediaInput(meta, file.uri),
+      wave,
+      request,
+      legacyImport: args['legacy_import'],
+    );
     _checkJob(request);
     _active[request] = 'preparing-local';
     return (file: wave, title: title);
@@ -431,7 +436,10 @@ Json _runEdits(_EditJob job) {
       );
     }
     if (job.command == 'detect_slices') {
-      return {...properties, 'slices': _slices(source, start, end, args)};
+      return {
+        ...properties,
+        'slices': _slices(source, start, end, args, cancellation),
+      };
     }
     if (job.command == 'normalize_master') {
       return _normalizeMaster(
@@ -572,7 +580,13 @@ Json _measure(_PcmWave source, int start, int end, int bins, File cancel) {
   };
 }
 
-List<Json> _slices(_PcmWave source, int start, int end, Json args) {
+List<Json> _slices(
+  _PcmWave source,
+  int start,
+  int end,
+  Json args,
+  File cancel,
+) {
   final mode = args['mode'] ?? 'equal';
   final markers = <int>{start, end};
   if (mode == 'equal') {
@@ -593,6 +607,39 @@ List<Json> _slices(_PcmWave source, int start, int end, Json args) {
       throw ArgumentError('切片标记需为所选范围内的源帧。');
     }
     markers.addAll(supplied.cast<int>());
+  } else if ((mode == 'beat' || mode == 'transient') &&
+      args['analysis_start_frame'] is int &&
+      args['analysis_frame_count'] is int) {
+    final first = args['analysis_start_frame'] as int;
+    final count = args['analysis_frame_count'] as int;
+    if (first < 0 || count <= 0 || count > source.frames - first) {
+      throw ArgumentError('分析范围超出源素材时长。');
+    }
+    final detected = _rhythmMarkers(
+      source,
+      first,
+      count,
+      beats: mode == 'beat',
+      cancel: cancel,
+    ).where((frame) => frame > start && frame < end).toSet().toList();
+    if (detected.isEmpty) return const [];
+    if (args['snap_zero'] == false) {
+      markers.addAll(detected);
+    } else {
+      final radius = math.max(1, (source.rate * .002).round());
+      var previous = start;
+      for (final (index, frame) in detected.indexed) {
+        _checkStudioCancellation(cancel);
+        final next = index + 1 < detected.length ? detected[index + 1] : end;
+        previous = _snapSliceMarker(
+          source,
+          frame,
+          math.max(previous + 1, frame - radius),
+          math.min(next - 1, frame + radius),
+        );
+        markers.add(previous);
+      }
+    }
   } else {
     throw ArgumentError('此模式需要真实歌词、拍点或起音分析的源帧标记。');
   }
@@ -606,6 +653,29 @@ List<Json> _slices(_PcmWave source, int start, int end, Json args) {
         'end_ms': (sorted[i + 1] * 1000 / source.rate).round(),
       },
   ];
+}
+
+int _snapSliceMarker(_PcmWave source, int marker, int first, int last) {
+  final pcm = source.read(first, last - first + 1);
+  var quietest = marker, quietestLevel = double.infinity;
+  var previous = 0.0;
+  int? crossing;
+  for (var frame = first; frame <= last; frame++) {
+    final at = (frame - first) * source.channels;
+    final sample = source.channels == 1 ? pcm[at] : (pcm[at] + pcm[at + 1]) / 2;
+    if (frame > first &&
+        (sample >= 0) != (previous >= 0) &&
+        (crossing == null ||
+            (frame - marker).abs() < (crossing - marker).abs())) {
+      crossing = frame;
+    }
+    if (sample.abs() < quietestLevel) {
+      quietest = frame;
+      quietestLevel = sample.abs();
+    }
+    previous = sample;
+  }
+  return crossing ?? quietest;
 }
 
 class _RepairState {

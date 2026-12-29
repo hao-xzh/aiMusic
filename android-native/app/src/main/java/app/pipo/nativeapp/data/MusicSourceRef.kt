@@ -21,10 +21,20 @@ data class MusicSourceRef(
 object MusicProviders {
     const val NETEASE = "netease"
     const val QQ = "qq"
+    const val APPLE = "apple"
+    val nativeSearch = setOf(NETEASE, QQ)
+    val searchOptions = nativeSearch + APPLE
 
     fun label(providerId: String): String = when (providerId) {
         NETEASE -> "网易云"
         QQ -> "QQ 音乐"
+        APPLE -> "Apple Music"
         else -> providerId
+    }
+
+    /** 账号、登录和完整句子里用全称；筛选标签等空间有限处用 [label]。 */
+    fun fullLabel(providerId: String): String = when (providerId) {
+        NETEASE -> "网易云音乐"
+        else -> label(providerId)
     }
 }

@@ -327,7 +327,24 @@ class _RoomState {
        hostNeeds = (raw['hostNeeds'] as List? ?? const [])
            .whereType<String>()
            .where(_wireTrackId.hasMatch)
-           .toSet();
+           .toSet() {
+    // A state poll normally omits the queue. Reuse its immutable ID index
+    // across those polls and across all reads of the same playback state.
+    if (previous != null && identical(queue, previous.queue)) {
+      positions = previous.positions;
+    } else {
+      positions = {};
+      for (final (i, item) in queue.indexed) {
+        final id = _trackId(item);
+        if (id != null) positions[id] ??= i;
+      }
+    }
+    currentId = track == null ? null : _trackId(track!);
+  }
+
+  late final Map<String, int> positions;
+  late final String? currentId;
+  int get index => positions[currentId] ?? -1;
 
   final int revision,
       receivedAt,

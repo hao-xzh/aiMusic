@@ -606,6 +606,9 @@ extension _StudioMixtapeLayers on _Studio {
     required bool allowTrimOutro,
     Json? melodyEdit,
   }) async {
+    final edits = melodyEdit == null || melodyEdit.isEmpty
+        ? null
+        : _melodyEditToNative(melodyEdit);
     final a = await _mixtapeFacts(outgoing, '$request-a-structure');
     _checkJob(request);
     final b = await _mixtapeFacts(incoming, '$request-b-structure');
@@ -653,8 +656,7 @@ extension _StudioMixtapeLayers on _Studio {
     _checkJob(request);
     var melody = left.reference('other', method.melodyAt, 1, 250);
     Json? applied;
-    if (melodyEdit != null && melodyEdit.isNotEmpty) {
-      final edits = _melodyEditToNative(melodyEdit);
+    if (edits != null) {
       final output = File(path.join(work.path, 'melody-edited.f32'));
       final edited = await Bridge.call('audio_edit_stem', {
         ...edits,

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipo-music-studio"
+version = "0.1.0"
+description = "Local, revisioned music production workstation for Pipo"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "numpy>=1.26,<3",
+  "scipy>=1.12,<2",
+  "soundfile>=0.13,<1",
+  "mido>=1.3,<2",
+  "imageio-ffmpeg>=0.6,<1",
+]
+
+[project.optional-dependencies]
+plugins = ["pedalboard>=0.9.26,<1"]
+separation = ["audio-separator>=0.30,<1"]
+transcription = ["basic-pitch>=0.4,<1"]
+recording = ["sounddevice>=0.5,<1"]
+
+[project.scripts]
+pipo-studio = "pipo_studio.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pipo_studio*"]

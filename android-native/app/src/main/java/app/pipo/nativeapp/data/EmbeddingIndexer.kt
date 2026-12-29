@@ -23,6 +23,8 @@ class EmbeddingIndexer(
         batch: Int = 32,
         onProgress: ((Progress) -> Unit)? = null,
     ): Progress {
+        semanticStore.awaitLoaded()
+        store.awaitLoaded()
         var done = 0
         var skipped = 0
         var failed = 0

@@ -28,6 +28,7 @@ class BehaviorPreferenceEngine(
     private var cachedSnapshot: BehaviorPreferenceSnapshot = BehaviorPreferenceSnapshot.Empty
 
     suspend fun current(): BehaviorPreferenceSnapshot = withContext(Dispatchers.Default) {
+        semanticStore.awaitLoaded()
         val events = runCatching { behaviorLog.readAll() }.getOrDefault(emptyList())
         val lastTs = events.maxOfOrNull { it.tsMs } ?: 0L
         val key = "${events.size}:$lastTs:${System.currentTimeMillis() / 3_600_000}"
@@ -268,10 +269,10 @@ data class BehaviorPreferenceSnapshot(
         val avoids = topNegative(maxItems)
         if (likes.isEmpty() && avoids.isEmpty()) return null
         return buildString {
-            if (likes.isNotEmpty()) append("最近更常听完: ${likes.joinToString("、")}")
+            if (likes.isNotEmpty()) append("最近常听完：${likes.joinToString("、")}")
             if (avoids.isNotEmpty()) {
                 if (isNotEmpty()) append("；")
-                append("最近常跳过: ${avoids.joinToString("、")}")
+                append("最近常跳过：${avoids.joinToString("、")}")
             }
         }
     }

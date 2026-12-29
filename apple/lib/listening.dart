@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, compute, defaultTargetPlatform;
 
-import 'bridge.dart';
 import 'core.dart';
 
 part 'listening/profile.dart';
@@ -63,14 +62,9 @@ Json? listeningTasteProfile(Json settings, Json accounts) {
   return fallback;
 }
 
-typedef _TasteCheck = ({
-  String owner,
-  List<Playlist> playlists,
-  bool force,
-  bool allowRemote,
-});
+typedef _TasteCheck = ({String owner, List<Playlist> playlists});
 
-typedef _Skip = ({Track track, DateTime at});
+typedef _Skip = ({Track track, DateTime at, int selection});
 
 /// App-owned playback correction and mixed-library taste coordinator.
 class ListeningController {
@@ -105,7 +99,7 @@ class ListeningController {
 
   bool _disposed = false;
   bool _playerVisible = false;
-  bool _correcting = false;
+  Object? _correction;
   int? _queueRevision;
   String? _queueOwner;
   DateTime _queueStarted = DateTime.now();
@@ -150,6 +144,11 @@ class ListeningController {
     _skips.clear();
   }
 
+  void cancelCorrection() {
+    _skips.clear();
+    _correction = null;
+  }
+
   /// Report a real manual next before the engine changes selections.
   /// Automatic advances and a late manual cut are excluded.
   void recordSkip(Track track, {required double completion}) {
@@ -168,7 +167,11 @@ class ListeningController {
     }
     final now = DateTime.now();
     _skips.removeWhere((skip) => now.difference(skip.at) > _skipWindow);
-    _skips.add((track: track, at: now));
+    _skips.add((
+      track: track,
+      at: now,
+      selection: app.playbackSelectionRevision,
+    ));
     if (_skips.length > 3) _skips.removeAt(0);
   }
 
@@ -192,11 +195,18 @@ class ListeningController {
       !_disposed &&
       _playerVisible &&
       app.page == PageId.player &&
+      app.playing &&
       app.current != null &&
       app.current?.provider != 'apple';
 
   Future<void> _correct() async {
-    if (!_canCorrect || _correcting || _skips.length < 3) return;
+    if (_skips.length < 3 ||
+        _correction != null ||
+        !_canCorrect ||
+        app.loading ||
+        _skips.last.selection != app.playbackSelectionRevision) {
+      return;
+    }
     final now = DateTime.now();
     final oldest = _skips.first.at;
     final newest = _skips.last.at;
@@ -211,7 +221,7 @@ class ListeningController {
     final queueRevision = _queueRevision;
     final owner = _listeningOwner(app.accounts);
     if (owner != _queueOwner) return;
-    _correcting = true;
+    final attempt = _correction = Object();
     _lastCorrection = newest;
     try {
       final queue = app.queue;
@@ -260,8 +270,20 @@ class ListeningController {
         return;
       }
 
-      await _replaceQueue(selected);
-      if (!_canCorrect || _listeningOwner(app.accounts) != owner) return;
+      // playHome starts its own selection synchronously. Later selections
+      // belong to the user, even if they chose the same recording.
+      final replacement = _replaceQueue(selected);
+      final selection = app.playbackSelectionRevision;
+      await replacement;
+      if (_correction != attempt ||
+          !_canCorrect ||
+          _listeningOwner(app.accounts) != owner ||
+          _queueRevision == queueRevision ||
+          app.playbackSelectionRevision != selection ||
+          app.current?.key != selected.first.key ||
+          app.playbackError != null) {
+        return;
+      }
       _caption.value = '你连续跳过了几首，已换一组歌';
       _captionTimer?.cancel();
       _captionTimer = Timer(_captionDuration, () {
@@ -270,7 +292,7 @@ class ListeningController {
     } catch (_) {
       // An unapplied queue correction has no success caption.
     } finally {
-      _correcting = false;
+      if (_correction == attempt) _correction = null;
     }
   }
 
@@ -288,7 +310,6 @@ class ListeningController {
     List<Playlist> playlists, {
     required bool catalogComplete,
     bool force = false,
-    bool allowRemote = false,
   }) async {
     if (_disposed) return;
     final owner = _listeningOwner(app.accounts);
@@ -301,12 +322,7 @@ class ListeningController {
             app.accounts[playlist.provider] != null,
       ),
     );
-    final input = (
-      owner: owner,
-      playlists: snapshot,
-      force: force,
-      allowRemote: allowRemote,
-    );
+    final input = (owner: owner, playlists: snapshot);
     if (_activeTaste != null) {
       if (force) _queuedTaste = input;
       return;
@@ -369,10 +385,7 @@ class ListeningController {
       final signature = await compute(_tasteSignature, sources);
       if (!current()) return;
 
-      final configured = input.allowRemote && await _configuredAi();
-      if (!current()) return;
-      if (previous?['sourceHash'] == signature &&
-          (!configured || previous?['analysisKind'] == 'service')) {
+      if (previous?['sourceHash'] == signature) {
         _markChecked(input.owner);
         return;
       }
@@ -380,24 +393,14 @@ class ListeningController {
         label: '正在分析你的口味 · 读取歌单 $playlistCount/$playlistCount',
         running: true,
       );
-      final prepared = await compute(_prepareTaste, sources);
+      final profile = await compute(_prepareTaste, sources);
       sources.clear();
-      if (!current()) return;
-      final Json profile;
-      if (configured) {
-        _status.value = const _DistillStatus(label: '正在分析你的口味…', running: true);
-        profile = await _aiTaste(prepared);
-      } else {
-        profile = prepared.local;
-      }
       if (!current()) return;
       await app.setPref(_tasteKey(input.owner), {
         ...profile,
         'version': 2,
         'derivedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000,
         'sourcePlaylistCount': playlistCount,
-        'sampledTrackCount': prepared.sample.length,
-        'totalTrackCount': prepared.count,
         'sourceHash': signature,
         'sourceProviderIds': [
           for (final provider in _linkedSources)
@@ -405,7 +408,7 @@ class ListeningController {
         ],
         'sourceAccountKey': input.owner,
         'sourceDataComplete': true,
-        'analysisKind': configured ? 'service' : 'local',
+        'analysisKind': 'local',
       });
       if (current()) _markChecked(input.owner);
     } catch (_) {

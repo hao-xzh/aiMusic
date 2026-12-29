@@ -20,7 +20,10 @@ interface MusicProvider {
         var offset = 0
         repeat(1_000) {
             val page = playlistTracks(playlist, 200, offset)
-            page.items.firstOrNull { it.musicSource?.key == source.key }?.let {
+            // QQ may list a written song under another file mid; its numeric song ID still matches.
+            page.items.firstOrNull { item ->
+                item.musicSource?.let { it.key == source.key || (it.numericId != null && it.numericId == source.numericId) } == true
+            }?.let {
                 return MusicPlaylistMembership(true, it)
             }
             val end = offset + page.items.size

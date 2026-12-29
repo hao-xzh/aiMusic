@@ -10,7 +10,8 @@ const _suggestions = ['来点有劲的', '我刚才听了什么', '放几首类�
 const _chatStyle = TextStyle(color: _chatInk, fontSize: 15, height: 23 / 15);
 
 class AssistantPage extends StatefulWidget {
-  const AssistantPage(this.app, {super.key});
+  const AssistantPage(this.app, {super.key, this.phone = false});
+  final bool phone;
 
   final Pipo app;
 
@@ -22,8 +23,10 @@ class _AssistantPageState extends State<AssistantPage>
     with SingleTickerProviderStateMixin {
   static const _desktopInset = 12.0;
   late final _Assistant _owner;
+  late int _inputEpoch;
   _Dictation get _dictation => _owner.dictation;
   final _input = TextEditingController();
+  late final _composerChanges = Listenable.merge([_input, _dictation]);
   final _scroll = ScrollController();
   final _focus = FocusNode();
   AnimationController? _wake;
@@ -37,7 +40,8 @@ class _AssistantPageState extends State<AssistantPage>
   void initState() {
     super.initState();
     _owner = _assistant(widget.app);
-    if (!Platform.isMacOS) {
+    _inputEpoch = _owner._loadEpoch;
+    if (!isDesktop && !widget.phone) {
       _wake = AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 1080),
@@ -46,7 +50,6 @@ class _AssistantPageState extends State<AssistantPage>
     _owner.addListener(_changed);
     _owner.live.addListener(_liveChanged);
     widget.app.addListener(_preferencesChanged);
-    _input.addListener(_inputChanged);
     _hadLive = _owner.live.active;
     unawaited(_refreshVoice());
     unawaited(_owner.resume());
@@ -67,18 +70,26 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   bool _livePreference = true;
+  bool _visitedAiSettings = false;
+  int _voiceRequest = 0;
+
   void _preferencesChanged() {
-    if (Platform.isMacOS && widget.app.page != PageId.chat && _dictation.busy) {
+    final page = widget.app.page;
+    if ((isDesktop || widget.phone) && page != PageId.chat && _dictation.busy) {
       unawaited(_dictation.cancel());
     }
+    if (page == PageId.aiSettings) _visitedAiSettings = true;
+    if (_visitedAiSettings && page != PageId.chat) return;
     final enabled = widget.app.pref('liveVoiceEnabled', true);
-    if (enabled != _livePreference) {
-      _livePreference = enabled;
+    final refresh = _visitedAiSettings && enabled;
+    _visitedAiSettings = false;
+    if (refresh || enabled != _livePreference) {
       unawaited(_refreshVoice());
     }
   }
 
   Future<void> _refreshVoice() async {
+    final request = ++_voiceRequest;
     _livePreference = widget.app.pref('liveVoiceEnabled', true);
     var available = false;
     if (_livePreference) {
@@ -88,11 +99,9 @@ class _AssistantPageState extends State<AssistantPage>
         available = false;
       }
     }
-    if (mounted) setState(() => _canCall = _livePreference && available);
-  }
-
-  void _inputChanged() {
-    if (mounted) setState(() {});
+    if (mounted && request == _voiceRequest) {
+      setState(() => _canCall = _livePreference && available);
+    }
   }
 
   void _liveChanged() {
@@ -105,6 +114,10 @@ class _AssistantPageState extends State<AssistantPage>
 
   void _changed() {
     if (!mounted) return;
+    if (_inputEpoch != _owner._loadEpoch) {
+      _inputEpoch = _owner._loadEpoch;
+      _input.clear();
+    }
     setState(() {});
     if (_owner.needsSetup && !_presentingSetup) {
       _presentingSetup = true;
@@ -116,22 +129,38 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Future<void> _showSettings() async {
+    final themed = widget.phone || Platform.isWindows;
     final configure = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('需要先配置 AI 服务'),
-        content: const Text('选择 AI 服务商并填写 API Key 后，Pipo 就能根据你的口味选歌并播放。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('稍后'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('去配置'),
-          ),
-        ],
-      ),
+      builder: (context) {
+        final dialog = AlertDialog(
+          scrollable: themed,
+          title: const Text('需要先配置 AI 服务'),
+          content: const Text('选择 AI 服务商并填写 API Key 后，Pipo 就能根据你的口味选歌并播放。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('稍后'),
+            ),
+            if (themed)
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('去配置'),
+              )
+            else
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('去配置'),
+              ),
+          ],
+        );
+        return themed
+            ? Theme(
+                data: DesktopPalette.popupTheme(Theme.of(context)),
+                child: dialog,
+              )
+            : dialog;
+      },
     );
     _owner.needsSetup = false;
     _presentingSetup = false;
@@ -194,23 +223,27 @@ class _AssistantPageState extends State<AssistantPage>
       _owner.stop();
       return;
     }
-    final text = _input.text.trim();
-    if (text.isEmpty) return;
+    final draft = _input.text;
+    if (draft.trim().isEmpty) return;
+    final epoch = _inputEpoch;
     await _dictation.cancel();
-    if (!mounted) return;
-    _input.clear();
-    _focus.unfocus();
-    setState(() {
-      _follow = true;
-      _away = false;
-    });
-    await _owner.submit(text);
-    if (mounted && _owner.needsSetup && _input.text.isEmpty) _input.text = text;
+    if (!mounted || epoch != _inputEpoch || _input.text != draft) return;
+    await _owner.submit(
+      draft,
+      onAccepted: () {
+        if (!mounted || epoch != _inputEpoch || _input.text != draft) return;
+        _input.clear();
+        _focus.unfocus();
+        _follow = true;
+        _away = false;
+      },
+    );
   }
 
   Future<void> _dial() async {
+    final epoch = _inputEpoch;
     await _dictation.cancel();
-    if (!mounted) return;
+    if (!mounted || epoch != _inputEpoch) return;
     _focus.unfocus();
     await _owner.live.begin();
   }
@@ -239,6 +272,12 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Future<void> _playTrack(Track track) async {
+    if (track.provider == 'local' &&
+        (_studioFileReference(track.id) ||
+            track.url.startsWith('file:') ||
+            track.url.startsWith('/'))) {
+      return _playStudioCard(track: track);
+    }
     try {
       final active = widget.app.queue.indexWhere(
         (song) => song.key == track.key,
@@ -253,11 +292,27 @@ class _AssistantPageState extends State<AssistantPage>
     }
   }
 
-  Future<void> _playMix(_MixtapeResult mix) async {
-    final result = await _owner.tools.createTurn().call('play_studio_mixtape', {
-      'result_id': mix.id,
-    });
-    if (result['ok'] != true) widget.app.report(_string(result['message']));
+  Future<void> _playStudioCard({Track? track, _MixtapeResult? mix}) async {
+    final app = widget.app;
+    final navigation = app.navigationRevision;
+    final account = _owner._loadEpoch;
+    bool current() =>
+        mounted &&
+        account == _owner._loadEpoch &&
+        navigation == app.navigationRevision;
+    final turn = _owner.tools.createTurn();
+    try {
+      final result = track == null
+          ? await turn.call('play_studio_mixtape', {
+              'result_id': mix!.id,
+            }, valid: current)
+          : await turn._playAssetOrOrder(current, card: track);
+      if (current() && result['ok'] != true && result['cancelled'] != true) {
+        app.report(_string(result['message']));
+      }
+    } on Exception {
+      if (current()) app.report('这首歌暂时无法播放');
+    }
   }
 
   Future<void> _playPlaylist(List<Track> tracks) async {
@@ -270,27 +325,30 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Iterable<Widget> _results(_Turn turn) sync* {
-    final desktop = Platform.isMacOS;
+    final desktop = isDesktop || widget.phone;
     for (final mix in turn.mixes) {
       if (desktop) {
         yield _PlaylistCard(
           title: mix.title.isEmpty ? 'Mixtape' : mix.title,
           subtitle: '${mix.trackCount} 首 · ${mix.transitionCount} 段已确认过渡',
           covers: _owner._mixtape.orderedCovers(mix.id),
-          play: () => _playMix(mix),
+          play: () => _playStudioCard(mix: mix),
         );
       } else {
-        yield _MixtapeCard(mix: mix, play: () => _playMix(mix));
+        yield _MixtapeCard(
+          mix: mix,
+          play: () => _playStudioCard(mix: mix),
+        );
       }
     }
     if (turn.tracks.isEmpty) return;
     final grouped = <String>{};
-    if (desktop) {
-      for (final result in turn.playlists) {
-        final songs = result.tracks
-            .where((track) => AppleMusic.supportsProvider(track.provider))
-            .toList();
-        if (songs.isEmpty) continue;
+    for (final result in turn.playlists) {
+      final songs = result.tracks
+          .where((track) => AppleMusic.supportsProvider(track.provider))
+          .toList();
+      if (songs.isEmpty || songs.length != result.tracks.length) continue;
+      if (desktop) {
         grouped.addAll(songs.map((track) => track.key));
         yield _PlaylistCard(
           title: result.title,
@@ -303,6 +361,13 @@ class _AssistantPageState extends State<AssistantPage>
           covers: songs.map((song) => song.cover),
           play: () => _playPlaylist(songs),
         );
+      } else {
+        // Tablet chat shows a short preview while history retains the full list.
+        for (final track
+            in songs.where((song) => grouped.add(song.key)).take(6)) {
+          yield _TrackCard(track: track, play: () => _playTrack(track));
+        }
+        grouped.addAll(songs.map((track) => track.key));
       }
     }
     for (final track in turn.tracks) {
@@ -319,10 +384,16 @@ class _AssistantPageState extends State<AssistantPage>
     final call = _owner.live;
     final wake = _wake;
     final body = Material(
-      color: Platform.isMacOS ? DesktopPalette.background : _chatBg,
+      color: isDesktop || widget.phone ? DesktopPalette.background : _chatBg,
       child: SafeArea(
+        bottom: !widget.phone,
         child: call.active
             ? _CallPanel(call: call, minimize: _close)
+            : widget.phone
+            ? LayoutBuilder(
+                builder: (context, box) =>
+                    _conversation(context, compact: box.maxHeight < 216),
+              )
             : _conversation(context),
       ),
     );
@@ -356,30 +427,73 @@ class _AssistantPageState extends State<AssistantPage>
     );
   }
 
-  Widget _conversation(BuildContext context) {
-    final desktop = Platform.isMacOS;
+  Widget _conversation(BuildContext context, {bool compact = false}) {
+    final desktop = isDesktop;
+    final phone = widget.phone;
     final empty = _owner.hydrated && _owner.messages.isEmpty && !_owner.pending;
-    final centered = desktop && empty;
-    final thread = Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        if (!desktop) _header(),
-        if (_owner.live.notice != null || _owner.notice != null) _notices(),
-        Flexible(
-          fit: centered ? FlexFit.loose : FlexFit.tight,
-          child: _transcript(),
-        ),
-        if (empty && !desktop) _suggested(),
+    final centered = (desktop || phone) && empty;
+    final notice = _owner.live.notice != null || _owner.notice != null;
+    // The outer Scaffold already deducted the keyboard from the body height.
+    final keyboard = phone && View.of(context).viewInsets.bottom > 0;
+
+    Widget thread({double? phoneHeight}) {
+      final controls = [
+        if (compact && notice) _notices(),
         _composer(),
-        if (centered) _suggested(),
-        SizedBox(height: desktop ? 16 : 8),
-      ],
-    );
+        if (centered && !keyboard) ...[
+          if (phone) const SizedBox(height: 14),
+          _suggested(),
+        ],
+        if (!compact) SizedBox(height: desktop ? 16 : 8),
+      ];
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (!desktop && !phone) _header(),
+          if (!phone && notice) _notices(),
+          Flexible(
+            fit: centered ? FlexFit.loose : FlexFit.tight,
+            child: _transcript(),
+          ),
+          if (empty && !centered) _suggested(),
+          if (phoneHeight == null)
+            ...controls
+          else
+            // Keep the input and voice controls reachable even when a
+            // landscape keyboard leaves less room than a notice and a row.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: phoneHeight),
+              child: SingleChildScrollView(
+                primary: false,
+                reverse: true,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: controls,
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
     if (!desktop) {
       return Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 620),
-          child: thread,
+          child: !phone
+              ? thread()
+              : Column(
+                  children: [
+                    if (!compact || !keyboard) _header(),
+                    if (!compact && notice) _notices(),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (_, area) =>
+                            thread(phoneHeight: area.maxHeight),
+                      ),
+                    ),
+                  ],
+                ),
         ),
       );
     }
@@ -390,18 +504,33 @@ class _AssistantPageState extends State<AssistantPage>
       children: [
         _header(),
         Expanded(
-          child: SizedBox(width: textWidth + 2 * _desktopInset, child: thread),
+          child: SizedBox(
+            width: textWidth + 2 * _desktopInset,
+            child: thread(),
+          ),
         ),
       ],
     );
   }
 
   Widget _header() => Padding(
-    padding: EdgeInsets.symmetric(horizontal: Platform.isMacOS ? 24 : 12),
+    padding: EdgeInsets.symmetric(horizontal: isDesktop ? 24 : 12),
     child: Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        if (Platform.isMacOS)
+        if (widget.phone)
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(9, 10, 0, 10),
+              child: Text(
+                '音乐助手',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: DesktopPalette.heading(28),
+              ),
+            ),
+          )
+        else if (isDesktop)
           const Text(
             '音乐助手',
             style: TextStyle(
@@ -423,11 +552,15 @@ class _AssistantPageState extends State<AssistantPage>
           onPressed: _owner.starting
               ? null
               : () async {
+                  final epoch = _inputEpoch;
                   _input.clear();
                   await _dictation.cancel();
+                  if (!mounted || epoch != _inputEpoch) return;
                   await _owner.clear();
                 },
-          style: TextButton.styleFrom(foregroundColor: _accent),
+          style: TextButton.styleFrom(
+            foregroundColor: widget.phone ? DesktopPalette.gold : _accent,
+          ),
           child: const Text('新建对话'),
         ),
       ],
@@ -461,15 +594,15 @@ class _AssistantPageState extends State<AssistantPage>
   );
 
   Widget _transcript() {
-    final desktop = Platform.isMacOS;
+    final desktop = isDesktop;
     final turns = _owner.messages;
     if (turns.isEmpty && !_owner.pending) {
       return _owner.hydrated
           ? Center(
-              heightFactor: desktop ? 1 : null,
-              child: Image.asset(
-                'assets/pipo_empty_chat.webp',
-                width: 140,
+              heightFactor: desktop || widget.phone ? 1 : null,
+              child: DesktopArtwork(
+                DesktopScene.empty,
+                width: widget.phone ? 210 : 140,
                 height: 140,
               ),
             )
@@ -483,6 +616,9 @@ class _AssistantPageState extends State<AssistantPage>
           onNotification: _movement,
           child: ListView.builder(
             controller: _scroll,
+            keyboardDismissBehavior: widget.phone
+                ? ScrollViewKeyboardDismissBehavior.onDrag
+                : ScrollViewKeyboardDismissBehavior.manual,
             padding: EdgeInsets.symmetric(
               horizontal: desktop ? _desktopInset : 20,
               vertical: desktop ? 16 : 8,
@@ -504,8 +640,38 @@ class _AssistantPageState extends State<AssistantPage>
                 );
               }
               final turn = turns[index];
+              Widget response() {
+                final content = Column(
+                  key: ObjectKey(turn),
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (turn.steps.isNotEmpty)
+                      _ToolLog(steps: turn.steps, onBrowse: _browse),
+                    if (turn.text.isNotEmpty) _ChatText(turn.text),
+                    ..._results(turn),
+                  ],
+                );
+                if (!widget.phone) return content;
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(right: 10, top: 3),
+                      child: Icon(
+                        Icons.auto_awesome_rounded,
+                        color: DesktopPalette.gold,
+                        size: 17,
+                      ),
+                    ),
+                    Expanded(child: content),
+                  ],
+                );
+              }
+
               return Padding(
-                padding: EdgeInsets.symmetric(vertical: desktop ? 10 : 4),
+                padding: EdgeInsets.symmetric(
+                  vertical: desktop || widget.phone ? 10 : 4,
+                ),
                 child: turn.role == 'user'
                     ? Align(
                         alignment: Alignment.centerRight,
@@ -521,22 +687,15 @@ class _AssistantPageState extends State<AssistantPage>
                             vertical: 8,
                           ),
                           decoration: BoxDecoration(
-                            color: _userBubble,
+                            color: widget.phone
+                                ? const Color(0xff303c60)
+                                : _userBubble,
                             borderRadius: BorderRadius.circular(16),
                           ),
                           child: SelectableText(turn.text, style: _chatStyle),
                         ),
                       )
-                    : Column(
-                        key: ObjectKey(turn),
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (turn.steps.isNotEmpty)
-                            _ToolLog(steps: turn.steps, onBrowse: _browse),
-                          if (turn.text.isNotEmpty) _ChatText(turn.text),
-                          ..._results(turn),
-                        ],
-                      ),
+                    : response(),
               );
             },
           ),
@@ -570,7 +729,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Widget _suggested() => Padding(
-    padding: Platform.isMacOS
+    padding: isDesktop
         ? const EdgeInsets.only(top: 14)
         : const EdgeInsets.fromLTRB(14, 0, 14, 8),
     child: SingleChildScrollView(
@@ -609,35 +768,37 @@ class _AssistantPageState extends State<AssistantPage>
   );
 
   Widget _composer() => ListenableBuilder(
-    listenable: _dictation,
+    listenable: _composerChanges,
     builder: (context, _) {
       final canSend =
           !_owner.starting && (_owner.pending || _input.text.trim().isNotEmpty);
       final listening = _dictation.busy;
       final inputHint = _owner.messages.isEmpty ? '想听什么，直接告诉我' : '输入消息…';
-      final desktop = Platform.isMacOS;
+      final desktop = isDesktop;
       final border = BorderSide(color: _accent.withValues(alpha: .42));
+      final micColor = widget.phone
+          ? DesktopPalette.paper
+          : const Color(0xbff2f3f6);
       final voice = _canCall && !listening
           ? PopupMenuButton<String>(
               tooltip: '语音输入',
+              clipBehavior: widget.phone ? Clip.antiAlias : Clip.none,
               onSelected: (item) =>
                   item == 'call' ? unawaited(_dial()) : _voice(),
               itemBuilder: (context) => const [
                 PopupMenuItem(value: 'dictation', child: Text('语音转文字')),
                 PopupMenuItem(value: 'call', child: Text('实时通话')),
               ],
-              icon: const Icon(
-                Icons.mic_rounded,
-                color: Color(0xbff2f3f6),
-                size: 21,
-              ),
+              icon: Icon(Icons.mic_rounded, color: micColor, size: 21),
             )
           : IconButton(
               tooltip: listening ? '结束语音输入' : '语音输入',
               onPressed: _owner.starting ? null : _voice,
               icon: Icon(
                 listening ? Icons.stop_rounded : Icons.mic_rounded,
-                color: listening ? _accent : const Color(0xbff2f3f6),
+                color: listening
+                    ? (widget.phone ? DesktopPalette.gold : _accent)
+                    : micColor,
                 size: 21,
               ),
             );
@@ -713,7 +874,7 @@ class _AssistantPageState extends State<AssistantPage>
               ),
             DecoratedBox(
               decoration: ShapeDecoration(
-                color: _composerBg,
+                color: widget.phone ? DesktopPalette.rail : _composerBg,
                 shape: desktop
                     ? RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(20),
@@ -735,8 +896,9 @@ class _AssistantPageState extends State<AssistantPage>
                       )
                     : Row(
                         children: [
-                          mic,
+                          if (!widget.phone) mic,
                           Expanded(child: field),
+                          if (widget.phone) mic,
                           send,
                         ],
                       ),
@@ -771,7 +933,7 @@ class _ToolLogState extends State<_ToolLog> {
   @override
   Widget build(BuildContext context) {
     final expanded = _expanded ?? widget.active;
-    final desktop = Platform.isMacOS;
+    final desktop = isDesktop;
     final failed = widget.steps.where((step) => step.failed).length;
     final status = widget.active
         ? '执行中'

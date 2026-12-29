@@ -1,7 +1,5 @@
 package app.pipo.nativeapp.ui
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -22,26 +20,39 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pipo.nativeapp.data.PipoLyricLine
+
+internal fun landscapePlayerCoverWidth(width: Dp, height: Dp): Dp = minOf(height + 42.dp, width * 0.5f)
 
 /**
  * 横屏播放/歌词共用布局：
@@ -51,6 +62,8 @@ import app.pipo.nativeapp.data.PipoLyricLine
 @Composable
 internal fun LandscapePlayerLyricsScreen(
     coverUrl: String?,
+    motionArtwork: PlayerMotionArtwork?,
+    coverEdges: EdgeColors,
     title: String,
     artist: String,
     album: String,
@@ -67,59 +80,47 @@ internal fun LandscapePlayerLyricsScreen(
     hasTranslation: Boolean,
     onToggle: () -> Unit,
     onNext: () -> Unit,
+    onOpenQueue: () -> Unit,
     onToggleTranslation: () -> Unit,
     onSeek: (Float) -> Unit,
     onSeekToMs: (Long) -> Unit,
 ) {
-    val edges = useCoverEdgeColors(coverUrl)
-    val ambientRgb = edges.ambient ?: edges.right ?: edges.top ?: edges.bottom ?: edges.left
-    val ambientColor = rgbToColor(ambientRgb, fallback = PipoColors.Bg1)
-    val seamColor = appleMusicLandscapeSurfaceColor(edges, fallback = ambientColor)
-    val coverEdgeColor = appleMusicLandscapeCoverColor(edges, fallback = seamColor)
-    val upperColor = animateColorAsState(
-        targetValue = rgbToColor(edges.rightUpper, fallback = coverEdgeColor),
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "landscapeUpperColor",
-    )
-    val middleColor = animateColorAsState(
-        targetValue = rgbToColor(edges.rightMiddle, fallback = coverEdgeColor),
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "landscapeMiddleColor",
-    )
-    val lowerColor = animateColorAsState(
-        targetValue = rgbToColor(edges.rightLower, fallback = coverEdgeColor),
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "landscapeLowerColor",
-    )
-    // 只有真正提取到高色度 accent 才给歌词染色；灰度封面保持透明。
-    val accentRgb = edges.accent?.let { blendRgb(it, ambientRgb, 0.22f) }
-    val tone = toneForColor(seamColor)
+    val surfaceColor = queueAwareCoverColor(coverEdges, "landscapeSurfaceColor") {
+        appleMusicLandscapeSurfaceColor(it).readingSurface()
+    }
+    val upperColor = queueAwareCoverColor(coverEdges, "landscapeUpperColor") {
+        rgbToColor(it.rightUpper, appleMusicLandscapeCoverColor(it))
+    }
+    val middleColor = queueAwareCoverColor(coverEdges, "landscapeMiddleColor") { appleMusicLandscapeCoverColor(it) }
+    val lowerColor = queueAwareCoverColor(coverEdges, "landscapeLowerColor") {
+        rgbToColor(it.rightLower, appleMusicLandscapeCoverColor(it))
+    }
+    val tone by remember(surfaceColor) {
+        derivedStateOf(structuralEqualityPolicy()) { toneForColor(surfaceColor.value) }
+    }
     val fg = pickFg(tone)
     val fgDim = pickFgDim(tone)
     val fgUnsung = pickFgUnsung(tone)
-    val landscapeAccentState = animateColorAsState(
-        targetValue = rgbToColor(accentRgb, fallback = Color.Transparent),
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "landscapeLyricAccent",
-    )
+    val landscapeAccentState = queueAwareCoverColor(coverEdges, "landscapeLyricAccent") { lyricAccent(it.accent) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize(),
         ) {
             // 高度驱动的封面在平板/窄横屏会挤空右栏，给歌词至少保留半屏宽度。
-            val coverPaneWidth = minOf(maxHeight + 42.dp, maxWidth * 0.5f)
+            val coverPaneWidth = landscapePlayerCoverWidth(maxWidth, maxHeight)
             LandscapeBackdrop(
-                baseColor = seamColor,
+                baseColor = { surfaceColor.value },
                 upperColor = { upperColor.value },
                 middleColor = { middleColor.value },
                 lowerColor = { lowerColor.value },
                 coverFraction = coverPaneWidth / maxWidth.coerceAtLeast(1.dp),
             )
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Absolute.Left) {
                 LandscapeCoverPane(
                     coverUrl = coverUrl,
-                    seamColor = coverEdgeColor,
+                    motionArtwork = motionArtwork,
+                    seamColor = middleColor,
                     modifier = Modifier
                         .width(coverPaneWidth)
                         .fillMaxHeight(),
@@ -140,6 +141,7 @@ internal fun LandscapePlayerLyricsScreen(
                         showTranslation = showTranslation,
                         hasTranslation = hasTranslation,
                         onToggleTranslation = onToggleTranslation,
+                        onOpenQueue = onOpenQueue,
                     )
 
                     Spacer(modifier = Modifier.height(8.dp))
@@ -208,83 +210,54 @@ internal fun LandscapePlayerLyricsScreen(
 
 @Composable
 private fun LandscapeBackdrop(
-    baseColor: Color,
+    baseColor: () -> Color,
     upperColor: () -> Color,
     middleColor: () -> Color,
     lowerColor: () -> Color,
     coverFraction: Float,
 ) {
-    // 保留上、中、下各区原色，只在歌词区远端轻收底色；不能把整条边缘
-    // 压成单一颜色，也不再用放大的整张封面把人物高光带进接缝。
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .drawWithCache {
-                val edgeField = Brush.verticalGradient(
-                    colorStops = arrayOf(
-                        0.0f to upperColor(),
-                        0.20f to upperColor(),
-                        0.50f to middleColor(),
-                        0.80f to lowerColor(),
-                        1.0f to lowerColor(),
-                    ),
-                )
-                val panelWash = Brush.horizontalGradient(
-                    colorStops = arrayOf(
-                        0.0f to baseColor.copy(alpha = 0f),
-                        coverFraction to baseColor.copy(alpha = 0f),
-                        1.0f to baseColor.copy(alpha = 0.22f),
-                    ),
-                )
-                onDrawBehind {
-                    drawRect(edgeField)
-                    drawRect(panelWash)
-                }
-            },
+            .coverBlendBackground(
+                horizontal = true,
+                coverExtent = { it.width * coverFraction },
+                nearStart = upperColor,
+                nearMiddle = middleColor,
+                nearEnd = lowerColor,
+                surface = baseColor,
+            ),
     )
 }
 
 @Composable
 private fun LandscapeCoverPane(
     coverUrl: String?,
-    seamColor: Color,
+    motionArtwork: PlayerMotionArtwork?,
+    seamColor: State<Color>,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    val source = remember { QueueCoverSource() }
+    SideEffect { source.background = { seamColor.value } }
+    PlayerMotionArtworkLayer(
+        artwork = motionArtwork,
+        staticUrl = coverUrl,
         modifier = modifier
             .reportCoverRect()
+            .reportQueueCoverLanding(QueueCoverMask.Horizontal, source = source)
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Black,
-                            0.68f to Color.Black,
-                            0.82f to Color.Black.copy(alpha = 0.88f),
-                            0.94f to Color.Black.copy(alpha = 0.28f),
-                            1.0f to Color.Transparent,
-                        ),
-                    ),
-                    blendMode = BlendMode.DstIn,
-                )
+            .drawWithCache {
+                val mask = landscapeCoverMask()
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(brush = mask, blendMode = BlendMode.DstIn)
+                }
             },
     ) {
-        if (coverUrl != null) {
-            CrossfadeCoverImage(
-                url = coverUrl,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(seamColor),
-                contentScale = ContentScale.Crop,
-                durationMs = 520,
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(seamColor),
-            )
+        CompositionLocalProvider(LocalQueueCoverSource provides source) {
+            Box(Modifier.fillMaxSize().drawBehind { drawRect(seamColor.value) }) {
+                PlayerCoverImage(coverUrl, Modifier.fillMaxSize())
+            }
         }
     }
 }
@@ -299,6 +272,7 @@ private fun LandscapeTrackHeader(
     showTranslation: Boolean,
     hasTranslation: Boolean,
     onToggleTranslation: () -> Unit,
+    onOpenQueue: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -333,6 +307,17 @@ private fun LandscapeTrackHeader(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        val queueButtonAnchor = if (LocalCoverTransitionVisible.current) {
+            val state = LocalQueueCoverLanding.current
+            val owner = remember { Any() }
+            DisposableEffect(state, owner) {
+                onDispose { state.releaseLandscapeQueueButton(owner) }
+            }
+            Modifier.onGloballyPositioned { state.reportLandscapeQueueButton(owner, it) }
+        } else Modifier
+        IconButton(onClick = onOpenQueue, modifier = Modifier.size(44.dp).then(queueButtonAnchor)) {
+            Icon(Icons.AutoMirrored.Rounded.QueueMusic, "播放队列", tint = fg, modifier = Modifier.size(22.dp))
         }
         if (hasTranslation) {
             LandscapeRoundButton(

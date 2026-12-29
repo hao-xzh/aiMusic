@@ -5,14 +5,23 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import app.pipo.nativeapp.data.PipoGraph
 
-/** Retries durable tasks after process death through the detached MediaController gateway. */
+/** Runs durable tasks and schedules the next workstation poll when nothing is due yet. */
 class AgentTaskWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val coordinator = runCatching { PipoGraph.agentTasks }.getOrNull() ?: return Result.retry()
-        val pending = coordinator.store.pending()
-        if (pending.isEmpty()) return Result.success()
-        for (task in pending) coordinator.executePersisted(task.id)
-        // One successful task must not hide another task that was re-queued in the same pass.
-        return if (coordinator.store.pending().isEmpty()) Result.success() else Result.retry()
+        if (AgentExecutionService.running && coordinator.store.pending().isNotEmpty()) return Result.retry()
+        for (task in coordinator.store.pending()) {
+            if (coordinator.isExecuting(task.id)) continue
+            if (task.status == AgentTaskStatus.WAITING_STUDIO && task.nextRunAtMs > System.currentTimeMillis()) continue
+            try {
+                coordinator.executePersisted(task.id)
+            } catch (_: AgentTaskPersistenceException) {
+                // The acknowledged state remains pending and will use WorkManager backoff below.
+            }
+        }
+        val remaining = coordinator.store.pending()
+        if (remaining.any { it.status != AgentTaskStatus.WAITING_STUDIO }) return Result.retry()
+        if (remaining.isNotEmpty()) coordinator.scheduleRecovery()
+        return Result.success()
     }
 }

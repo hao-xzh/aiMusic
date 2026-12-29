@@ -37,9 +37,7 @@ class PipoHdrCover extends StatefulWidget {
     required this.horizontal,
     required this.zoom,
     required this.active,
-    this.originalBytes,
     this.disc,
-    this.bottomFade = 0,
     this.exclude = const [],
     this.fadeDuration = const Duration(milliseconds: 1100),
   });
@@ -48,11 +46,8 @@ class PipoHdrCover extends StatefulWidget {
   final ImageProvider image;
   final Widget child;
   final bool horizontal;
-  final double zoom, bottomFade;
+  final double zoom;
   final bool active;
-
-  /// Original encoded image, when the caller already owns these bytes.
-  final Uint8List? originalBytes;
 
   /// Rectangles occupied by Flutter controls, in this cover's local coordinates.
   final List<Rect> exclude;
@@ -72,8 +67,7 @@ class _PipoHdrCoverState extends State<PipoHdrCover> {
   @override
   void didUpdateWidget(PipoHdrCover oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.image != widget.image ||
-        oldWidget.originalBytes != widget.originalBytes) {
+    if (_appleHdr && oldWidget.image != widget.image) {
       _generation++;
       _detachImage();
       final lease = _lease;
@@ -115,11 +109,11 @@ class _PipoHdrCoverState extends State<PipoHdrCover> {
   Future<void> _readCover(_HdrLease lease, int generation) async {
     final image = widget.image;
     final configuration = createLocalImageConfiguration(context);
-    Uint8List? encoded = widget.originalBytes;
+    Uint8List? encoded;
     try {
-      if (encoded == null && image is FileImage) {
+      if (image is FileImage) {
         encoded = await image.file.readAsBytes();
-      } else if (encoded == null && image is AssetBundleImageProvider) {
+      } else if (image is AssetBundleImageProvider) {
         final key = await image.obtainKey(configuration);
         final data = await key.bundle.load(key.name);
         encoded = data.buffer.asUint8List(
@@ -191,17 +185,19 @@ class _PipoHdrCoverState extends State<PipoHdrCover> {
   }
 
   @override
-  Widget build(BuildContext context) => _HdrAnchor(
-    mode: 'cover',
-    disc: widget.disc,
-    active: widget.active && _transition == null,
-    onLease: _bind,
-    horizontal: widget.horizontal,
-    zoom: widget.zoom,
-    bottomFade: widget.bottomFade,
-    exclude: widget.exclude,
-    child: widget.child,
-  );
+  Widget build(BuildContext context) {
+    if (!_appleHdr) return widget.child;
+    return _HdrAnchor(
+      mode: 'cover',
+      disc: widget.disc,
+      active: widget.active && _transition == null,
+      onLease: _bind,
+      horizontal: widget.horizontal,
+      zoom: widget.zoom,
+      exclude: widget.exclude,
+      child: widget.child,
+    );
+  }
 }
 
 /// The Flutter painter remains the text/layout source. The native layer only
@@ -215,6 +211,7 @@ class PipoHdrLyrics extends StatelessWidget {
     this.fadeTop = 0,
     this.fadeBottom = 0,
     this.exclude = const [],
+    this.discRings = const [],
   });
 
   final PipoHdrLyricsController controller;
@@ -222,6 +219,8 @@ class PipoHdrLyrics extends StatelessWidget {
   final bool active;
   final double fadeTop, fadeBottom;
   final List<Rect> exclude;
+  // Unit-circle transforms for the physical disc and its clear center.
+  final List<List<double>> discRings;
 
   @override
   Widget build(BuildContext context) => _HdrAnchor(
@@ -231,6 +230,7 @@ class PipoHdrLyrics extends StatelessWidget {
     fadeTop: fadeTop,
     fadeBottom: fadeBottom,
     exclude: exclude,
+    discRings: discRings,
     child: child,
   );
 }
@@ -301,6 +301,7 @@ class PipoHdrLyricsController extends ChangeNotifier {
   final _keys = <Object, int>{};
   final _failed = <Object>{};
   var _nextKey = 0;
+  int _binding = 0;
   _HdrLease? _lease;
   List<PipoHdrLyricGlyph> _last = const [];
   List<PipoHdrLyricGlyph>? _pending;
@@ -312,8 +313,13 @@ class PipoHdrLyricsController extends ChangeNotifier {
 
   void _bind(_HdrLease? lease) {
     if (_disposed || identical(lease, _lease)) return;
+    // Headroom can disappear and return on the same native lease. Each
+    // binding owns its own pending frame, mask cache and send cycle.
+    final binding = ++_binding;
     final previous = _lease;
     _lease = lease;
+    _scheduled = false;
+    _sending = false;
     if (previous != null && lease == null) {
       unawaited(previous.call('lyrics', {'reset': true, 'glyphs': const []}));
     }
@@ -324,22 +330,24 @@ class PipoHdrLyricsController extends ChangeNotifier {
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
       SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (!_disposed) notifyListeners();
+        if (binding == _binding) notifyListeners();
       });
     } else {
       notifyListeners();
     }
   }
 
-  /// Can be called from paint. Only one channel update is sent at a time.
+  /// Can be called from paint. Send one update at a time per binding.
   void submit(List<PipoHdrLyricGlyph> glyphs) {
     if (!enabled) return;
     _pending = glyphs;
     if (_scheduled || _sending) return;
     _scheduled = true;
+    final binding = _binding;
     SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (binding != _binding) return;
       _scheduled = false;
-      unawaited(_drain());
+      unawaited(_drain(binding));
     });
   }
 
@@ -359,64 +367,106 @@ class PipoHdrLyricsController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _drain() async {
-    if (_sending) return;
+  // A whole row of independently animated letters shares one atlas.
+  // Limit distinct textures, not the number of draws from that texture.
+  Map<Object, PipoHdrLyricGlyph> _atlases(List<PipoHdrLyricGlyph> frame) {
+    final atlases = <Object, PipoHdrLyricGlyph>{};
+    for (final glyph in frame) {
+      if (glyph.bounds.isEmpty) continue;
+      atlases[glyph.id] = glyph;
+      if (atlases.length == _maxMasks) break;
+    }
+    return atlases;
+  }
+
+  Future<void> _drain(int binding) async {
+    if (binding != _binding || _sending) return;
     final lease = _lease;
     if (lease == null) return;
+    bool current() => binding == _binding && identical(_lease, lease);
     _sending = true;
     try {
-      while (identical(_lease, lease) && _pending != null) {
-        final frame = _pending!;
+      while (current() && _pending != null) {
+        var frame = _pending!;
         _pending = null;
         if (_same(_last, frame)) continue;
-        // A whole row of independently animated letters shares one atlas.
-        // Limit distinct textures, not the number of draws from that texture.
-        final ids = <Object>{};
-        final active = frame
-            .where((glyph) {
-              if (ids.length >= _maxMasks) return ids.contains(glyph.id);
-              ids.add(glyph.id);
-              return true;
-            })
-            .toList(growable: false);
-        final newKeys = ids.where((id) => !_keys.containsKey(id)).length;
-        final reset = _keys.length + newKeys > _maxMasks;
-        if (reset) {
-          _keys.clear();
-          _failed.clear();
+        var atlases = _atlases(frame);
+        final newKeys = atlases.keys
+            .where((id) => !_keys.containsKey(id))
+            .length;
+        var reset = _keys.length + newKeys > _maxMasks;
+        if (reset) _failed.clear();
+        // Prepare a bounded batch. Motion during encoding changes the pose,
+        // not the mask, so don't restart the batch on every display refresh.
+        final prepared = newKeys == 0
+            ? const <Object, Uint8List>{}
+            : <Object, Uint8List>{};
+        for (final glyph in atlases.values) {
+          if ((!reset && _keys.containsKey(glyph.id)) ||
+              _failed.contains(glyph.id)) {
+            continue;
+          }
+          ui.Image? image;
+          try {
+            image = await glyph.mask();
+            if (!current()) return;
+            final bytes = await image.toByteData(
+              format: ui.ImageByteFormat.png,
+            );
+            if (!current()) return;
+            if (bytes == null) {
+              _failed.add(glyph.id);
+              continue;
+            }
+            prepared[glyph.id] = bytes.buffer.asUint8List(
+              bytes.offsetInBytes,
+              bytes.lengthInBytes,
+            );
+          } on Exception {
+            if (!current()) return;
+            _failed.add(glyph.id);
+          } finally {
+            image?.dispose();
+          }
         }
+        // No awaits between taking the latest geometry and dispatch. If a
+        // new line just entered, send the ready pieces and prepare it next.
+        if (_pending case final latest?) {
+          _pending = null;
+          frame = latest;
+          if (_same(_last, frame)) continue;
+          atlases = _atlases(frame);
+          if (reset) {
+            final additions = prepared.keys.where(
+              (id) => atlases.containsKey(id) && !_keys.containsKey(id),
+            );
+            reset = _keys.length + additions.length > _maxMasks;
+          }
+          bool ready(Object id) =>
+              prepared.containsKey(id) || (!reset && _keys.containsKey(id));
+          if (atlases.keys.any((id) => !_failed.contains(id) && !ready(id))) {
+            _pending = frame;
+            frame = [
+              for (final glyph in frame)
+                if (atlases.containsKey(glyph.id) && ready(glyph.id)) glyph,
+            ];
+            if (_same(_last, frame)) continue;
+          }
+        }
+        Map<Object, int>? uploading;
         final uploads = <Map<String, Object>>[];
         final rows = <Map<String, Object>>[];
-        for (final glyph in active) {
-          if (glyph.bounds.isEmpty || _failed.contains(glyph.id)) continue;
-          var key = _keys[glyph.id];
+        for (final glyph in frame) {
+          if (!atlases.containsKey(glyph.id) ||
+              glyph.bounds.isEmpty ||
+              _failed.contains(glyph.id)) {
+            continue;
+          }
+          var key = (reset ? null : _keys[glyph.id]) ?? uploading?[glyph.id];
           if (key == null) {
-            ui.Image? image;
-            try {
-              image = await glyph.mask();
-              final bytes = await image.toByteData(
-                format: ui.ImageByteFormat.png,
-              );
-              if (!identical(_lease, lease)) return;
-              if (bytes == null) {
-                _failed.add(glyph.id);
-                continue;
-              }
-              key = _nextKey++;
-              _keys[glyph.id] = key;
-              uploads.add({
-                'key': key,
-                'bytes': bytes.buffer.asUint8List(
-                  bytes.offsetInBytes,
-                  bytes.lengthInBytes,
-                ),
-              });
-            } on Exception {
-              if (identical(_lease, lease)) _failed.add(glyph.id);
-              continue;
-            } finally {
-              image?.dispose();
-            }
+            key = _nextKey++;
+            (uploading ??= {})[glyph.id] = key;
+            uploads.add({'key': key, 'bytes': prepared[glyph.id]!});
           }
           rows.add({
             'key': key,
@@ -428,28 +478,32 @@ class PipoHdrLyricsController extends ChangeNotifier {
                 .toList(growable: false),
           });
         }
-        if (!identical(_lease, lease)) return;
         final sent = await lease.call('lyrics', {
           'glyphs': rows,
           if (reset) 'reset': true,
           if (uploads.isNotEmpty) 'masks': uploads,
         });
-        if (!identical(_lease, lease)) return;
+        if (!current()) return;
         if (sent == true) {
+          if (reset) _keys.clear();
+          if (uploading != null) _keys.addAll(uploading);
           _last = frame;
         } else {
           _keys.clear();
         }
       }
     } finally {
-      _sending = false;
-      if (enabled && _pending != null) unawaited(_drain());
+      if (current()) {
+        _sending = false;
+        if (_pending != null) unawaited(_drain(binding));
+      }
     }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _binding++;
     _lease = null;
     _pending = null;
     _last = const [];
@@ -524,6 +578,7 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
   }
 
   Future<void> _sync() async {
+    if (!_appleHdr) return;
     final life = WidgetsBinding.instance.lifecycleState;
     final active =
         widget.active &&
@@ -565,7 +620,7 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _lease.end();
+    if (_appleHdr) _lease.end();
     super.dispose();
   }
 
@@ -618,10 +673,10 @@ class _HdrAnchor extends StatefulWidget {
     required this.child,
     this.horizontal = false,
     this.zoom = 1,
-    this.bottomFade = 0,
     this.fadeTop = 0,
     this.fadeBottom = 0,
     this.exclude = const [],
+    this.discRings = const [],
   });
 
   final String mode;
@@ -630,9 +685,10 @@ class _HdrAnchor extends StatefulWidget {
   final ValueChanged<_HdrLease?> onLease;
   final Widget child;
   final bool horizontal;
-  final double zoom, bottomFade;
+  final double zoom;
   final double fadeTop, fadeBottom;
   final List<Rect> exclude;
+  final List<List<double>> discRings;
 
   @override
   State<_HdrAnchor> createState() => _HdrAnchorState();
@@ -646,8 +702,15 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
   bool _visible = true;
   bool _enabled = false;
   bool _placing = false;
+  bool _metricsPending = false;
 
-  bool get _active => widget.active && _foreground && _visible && _appleHdr;
+  bool get _androidLyrics =>
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.android &&
+      widget.mode == 'lyrics';
+
+  bool get _active =>
+      widget.active && _foreground && _visible && (_appleHdr || _androidLyrics);
 
   @override
   void initState() {
@@ -682,12 +745,25 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
         (oldWidget.disc != widget.disc ||
             oldWidget.horizontal != widget.horizontal ||
             oldWidget.zoom != widget.zoom ||
-            oldWidget.bottomFade != widget.bottomFade ||
             oldWidget.fadeTop != widget.fadeTop ||
             oldWidget.fadeBottom != widget.fadeBottom ||
+            oldWidget.discRings != widget.discRings ||
             !listEquals(oldWidget.exclude, widget.exclude))) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _place());
     }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!_androidLyrics || !_active) return;
+    // Insets, DPR or the global origin can change without changing either fade.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_placing) {
+        _metricsPending = true;
+      } else {
+        unawaited(_place());
+      }
+    });
   }
 
   @override
@@ -728,7 +804,12 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
 
   Future<void> _place() async {
     final lease = _lease;
-    if (!mounted || !_active || lease == null || _placing) return;
+    if (!mounted || !_active || lease == null) return;
+    if (_placing) {
+      // A rotated phone or a new focus pose can supersede an in-flight frame.
+      if (widget.discRings.isNotEmpty) _metricsPending = true;
+      return;
+    }
     final render = _surface.currentContext?.findRenderObject();
     if (render is! RenderBox || !render.attached || !render.hasSize) return;
     final origin = render.localToGlobal(Offset.zero);
@@ -740,6 +821,9 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
       final result = await lease.call('place', {
         'frame': _rect(frame),
         'mode': widget.mode,
+        // Frame and all sweep geometry are logical. Atlas pixels have their
+        // own capped density and are mapped into the supplied glyph bounds.
+        if (_androidLyrics) 'dpr': View.of(context).devicePixelRatio,
         if (widget.disc case final pose? when projection != null)
           'disc': {
             'turn': pose.turns.value,
@@ -758,20 +842,27 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
           },
         'horizontal': widget.horizontal,
         'zoom': widget.zoom,
-        'bottomFade': widget.bottomFade,
         'fadeTop': widget.fadeTop,
         'fadeBottom': widget.fadeBottom,
+        if (widget.discRings.isNotEmpty) 'discRings': widget.discRings,
         if (widget.exclude.isNotEmpty)
           'exclude': widget.exclude.map(_rect).toList(growable: false),
       });
       if (!mounted || !identical(lease, _lease)) return;
-      if (result == null) {
+      if (result == null ||
+          (_androidLyrics && result is Map && result['potential'] == false)) {
         _stop();
         return;
       }
+      // Android requests an HDR window first. Keep probing while the display
+      // has potential but no headroom, without preparing any glyph masks.
       _notify(result is Map && result['enabled'] == true);
     } finally {
       _placing = false;
+      if (_metricsPending) {
+        _metricsPending = false;
+        unawaited(_place());
+      }
     }
   }
 

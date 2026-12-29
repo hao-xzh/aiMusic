@@ -75,7 +75,7 @@ sudo systemctl status pipo-pwa --no-pager
 
 用户明确反馈两端短信登录会提示风险，因此修复登录协议差异，而非只要求改用扫码。网易云官网当前脚本 [`core_42bdcddfea41cddc3b970c14b3d2f307.js`](https://s3.music.126.net/web/s/core_42bdcddfea41cddc3b970c14b3d2f307.js) 将验证码登录与密码登录分开：前者使用 `captcha-login` 和 `/api/login/cellphone`，后者使用 `mobile-login` 和 `/api/w/login/cellphone`。脚本 [`pt_frame_index_30a8de4fcd987858710f3bd9fc3d8aed.js`](https://s3.music.126.net/web/s/pt_frame_index_30a8de4fcd987858710f3bd9fc3d8aed.js) 的验证码 payload 包含 `phone`、`countrycode`、`captcha` 和 `rememberLogin=true`。
 
-共用 Rust 业务代码 `src-tauri/src/netease/api.rs` 已将 `login_cellphone` 的请求从 `/weapi/w/login/cellphone` 改为 `/weapi/login/cellphone`，移除密码流程的 `type`、`https`、`remember` 和空 `secureCaptcha`，改用 `rememberLogin` 布尔值。PWA 与 Android 共用这段代码。官网还会获取 `checkToken`；本批没有伪造该值、接入设备验证 SDK 或绕过验证，也不能把账号风控完全归因于这一项协议差异，更不能承诺已经消除风险提示。
+共用 Rust 业务代码 `android-native/native-bridge/src/netease/api.rs` 已将 `login_cellphone` 的请求从 `/weapi/w/login/cellphone` 改为 `/weapi/login/cellphone`，移除密码流程的 `type`、`https`、`remember` 和空 `secureCaptcha`，改用 `rememberLogin` 布尔值。PWA 与 Android 共用这段代码。官网还会获取 `checkToken`；本批没有伪造该值、接入设备验证 SDK 或绕过验证，也不能把账号风控完全归因于这一项协议差异，更不能承诺已经消除风险提示。
 
 Linux musl release 在 8.59 秒内通过，Android arm64 native release 在 25.62 秒内通过，`:app:assembleDebug` 在 31 秒内通过。测试 APK 位于 `android-native/app/build/outputs/apk/debug/app-debug.apk`，约 36 MB，`applicationId` 为 `app.pipo.nativeapp.debug`、版本为 `0.4.3-debug`（`versionCode` 32）、最低 API 26、目标 API 36，包含 `arm64-v8a`，可与原版并存。没有进行生产签名、真机安装、短信发送或自动化测试。
 
@@ -100,7 +100,7 @@ Linux musl release 在 8.59 秒内通过，Android arm64 native release 在 25.6
 | 安装、资源缓存、完整音频与 Range 请求缓存 | `public/pwa-sw.js`、`public/pwa/manifest.webmanifest` |
 | 页面高度、安全区、缩放限制和页面导航 | `src/components/pwa/NativeApp.tsx`、`app.css`、`src/app/pwa/layout.tsx` |
 
-`/pwa` 使用独立的浏览器播放器；其他桌面入口保留原有 Provider。旧的本地文件试听验证入口保留在 `/pwa/probe`，没有放入正式导航。原图、字体、图标和动效参数来自已读取的 Android 基线。
+`/pwa` 使用独立的浏览器播放器；根路径转到 `/pwa`。桌面版由 `apple/` 的 Flutter 工程维护。旧的本地文件试听验证入口保留在 `/pwa/probe`，没有放入正式导航。原图、字体、图标和动效参数来自已读取的 Android 基线。
 
 音频由浏览器媒体元素播放，不在手机上整曲解码成 PCM。完整编码音频写入 Service Worker 缓存，容量上限默认 4 GB，同时受浏览器可用空间约束。页面关闭后的 AI 搜索、整理工作可在服务器继续；需要控制播放器时，任务等待页面恢复并确认实际执行结果。
 

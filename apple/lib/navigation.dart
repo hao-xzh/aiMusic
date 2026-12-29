@@ -222,7 +222,8 @@ class _Tabs extends StatelessWidget {
 }
 
 class _MiniDock extends StatefulWidget {
-  const _MiniDock(this.app);
+  const _MiniDock(this.app, {this.phone = false});
+  final bool phone;
   final AppState app;
   @override
   State<_MiniDock> createState() => _MiniDockState();
@@ -237,8 +238,27 @@ class _MiniDockState extends State<_MiniDock> {
   DesktopLyricClock? _timing;
   Timer? _boundary;
 
+  bool _visible = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!widget.phone && !isDesktop) return;
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled == _visible) return;
+    _visible = enabled;
+    if (enabled) {
+      update();
+    } else {
+      _boundary?.cancel();
+      _clock?.removeListener(_advanceLine);
+      _clock = null;
+    }
+  }
+
   void _advanceLine() {
     _boundary?.cancel();
+    if (!_visible) return;
     final timing = _timing;
     if (timing == null) {
       _subtitle.value = _lineAt(_clock?.value ?? 0);
@@ -290,10 +310,11 @@ class _MiniDockState extends State<_MiniDock> {
   }
 
   void update() {
+    if (!_visible) return;
     final owner = app;
     final track = owner.current;
     final clock = owner.clock;
-    if (Platform.isMacOS) {
+    if (isDesktop || widget.phone) {
       final timing = DesktopLyricClock.of(owner);
       if (_timing != timing) {
         _timing?.removeListener(_advanceLine);
@@ -349,7 +370,7 @@ class _MiniDockState extends State<_MiniDock> {
       app.go(target, showLyrics: showLyrics);
     }
 
-    if (Platform.isMacOS) {
+    if (isDesktop || widget.phone) {
       return DesktopDock(
         app,
         track: track,

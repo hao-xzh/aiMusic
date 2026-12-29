@@ -44,11 +44,12 @@ pub extern "system" fn Java_app_pipo_nativeapp_data_studio_local_LocalStudioNati
 ) {
     if let Ok(id) = env.get_string(&request_id) { cancel_audio_feature(&id.to_string_lossy()); }
 }
-const RETIRED_AUDIO_FEATURE_REQUESTS: usize = 128;
+const RECENT_AUDIO_FEATURE_REQUESTS: usize = 128;
 
 #[derive(Default)]
 struct AudioFeatureCancellationRegistry {
     active: HashMap<String, Arc<AtomicBool>>,
+    cancelled_before_start: VecDeque<String>,
     finished: VecDeque<String>,
 }
 
@@ -63,10 +64,12 @@ fn audio_feature_cancellation(request_id: &str) -> Arc<AtomicBool> {
     let mut requests = audio_feature_cancellations()
         .lock()
         .expect("lock audio feature cancellations");
+    let pending = requests.cancelled_before_start.iter().position(|id| id == request_id);
+    let cancelled = pending.and_then(|i| requests.cancelled_before_start.remove(i)).is_some();
     requests
         .active
         .entry(request_id.to_string())
-        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .or_insert_with(|| Arc::new(AtomicBool::new(cancelled)))
         .clone()
 }
 
@@ -74,14 +77,20 @@ fn cancel_audio_feature(request_id: &str) {
     let mut requests = audio_feature_cancellations()
         .lock()
         .expect("lock audio feature cancellations");
-    if requests.finished.iter().any(|finished| finished == request_id) {
+    if let Some(active) = requests.active.get(request_id) {
+        active.store(true, Ordering::Release);
         return;
     }
-    requests
-        .active
-        .entry(request_id.to_string())
-        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-        .store(true, Ordering::Release);
+    if requests.finished.iter().any(|id| id == request_id)
+        || requests.cancelled_before_start.iter().any(|id| id == request_id)
+    {
+        return;
+    }
+    // Cancellation can win the race with registration, or cover a stage never started.
+    requests.cancelled_before_start.push_back(request_id.to_string());
+    if requests.cancelled_before_start.len() > RECENT_AUDIO_FEATURE_REQUESTS {
+        requests.cancelled_before_start.pop_front();
+    }
 }
 
 fn finish_audio_feature(request_id: &str) {
@@ -93,7 +102,7 @@ fn finish_audio_feature(request_id: &str) {
         return;
     }
     requests.finished.push_back(request_id.to_string());
-    if requests.finished.len() > RETIRED_AUDIO_FEATURE_REQUESTS {
+    if requests.finished.len() > RECENT_AUDIO_FEATURE_REQUESTS {
         requests.finished.pop_front();
     }
 }
@@ -207,11 +216,11 @@ pub extern "system" fn Java_app_pipo_nativeapp_data_JsonRustPipoBridge_invokeToo
     string_or_null(&mut env, &out)
 }
 
-fn dispatch_tool_chat(args: Value, on_text: Option<ai::openai_compat::TextSink<'_>>) -> String {
+fn dispatch_tool_chat(mut args: Value, on_text: Option<ai::openai_compat::TextSink<'_>>) -> String {
     // Kotlin owns the schema and multi-turn loop. Native sends one model stage.
     let (key, base_url, model, reasoning, diagnostics) = active_chat_request("ai_chat_tools", &args);
-    let messages = args.get("messages").cloned().unwrap_or_else(|| json!([]));
-    let tools = args.get("tools").cloned().unwrap_or_else(|| json!([]));
+    let messages = args.get_mut("messages").map(Value::take).unwrap_or_else(|| json!([]));
+    let tools = args.get_mut("tools").map(Value::take).unwrap_or_else(|| json!([]));
     let temperature = args
         .get("temperature")
         .and_then(Value::as_f64)
@@ -236,6 +245,23 @@ fn dispatch_tool_chat(args: Value, on_text: Option<ai::openai_compat::TextSink<'
         )
         .await
     })
+}
+
+fn dispatch_audio_features(args: &Value, cache_track_id: Option<i64>) -> String {
+    let source = audio_source(args);
+    let request_id = args.get("requestId").and_then(Value::as_str).unwrap_or_default();
+    let max_work_ms = args
+        .get("maxWorkMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000)
+        .clamp(1, 30_000);
+    let control = audio::AnalysisControl::new(
+        audio_feature_cancellation(request_id),
+        Duration::from_millis(max_work_ms),
+    );
+    let output = run_json(audio_store().features_json(cache_track_id, source, &control));
+    finish_audio_feature(request_id);
+    output
 }
 
 fn dispatch(command: &str, args: Value) -> String {
@@ -486,28 +512,7 @@ fn dispatch(command: &str, args: Value) -> String {
         },
         "audio_get_features" => {
             let track_id = args.get("trackId").and_then(Value::as_i64).unwrap_or(0);
-            let source = audio_source(&args);
-            let request_id = args
-                .get("requestId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let max_work_ms = args
-                .get("maxWorkMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(30_000)
-                .clamp(1, 30_000);
-            let control = audio::AnalysisControl::new(
-                audio_feature_cancellation(&request_id),
-                Duration::from_millis(max_work_ms),
-            );
-            let output = run_json(async move {
-                audio_store()
-                    .features_json(track_id, source, &control)
-                    .await
-            });
-            finish_audio_feature(&request_id);
-            output
+            dispatch_audio_features(&args, Some(track_id))
         }
         "audio_get_structure" => {
             let track_id = args.get("trackId").and_then(Value::as_i64).unwrap_or(0);

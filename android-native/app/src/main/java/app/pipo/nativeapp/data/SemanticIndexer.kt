@@ -28,6 +28,30 @@ class SemanticIndexer(
     private val store: TrackSemanticStore,
     private val featuresStore: AudioFeaturesStore,
 ) {
+    private companion object {
+        val CHINESE_CHARACTERS = Regex("[\\u4e00-\\u9fff]")
+        val KANA_CHARACTERS = Regex("[\\u3040-\\u30ff]")
+        val HANGUL_CHARACTERS = Regex("[\\uac00-\\ud7af]")
+        val LATIN_CHARACTERS = Regex("[a-zA-Z]")
+        val RNB = Regex("(r&b|rnb|节奏布鲁斯|neo soul|neosoul|soul)")
+        val SOUL = Regex("(soul|灵魂|neo soul|neosoul)")
+        val HIP_HOP = Regex("(hip.?hop|rap|说唱)")
+        val JAZZ = Regex("(jazz|爵士|bossa|swing)")
+        val FOLK = Regex("(folk|民谣|acoustic|unplugged)")
+        val ELECTRONIC = Regex("(edm|dance|club|remix|电子|techno|house|trance)")
+        val ROCK = Regex("(rock|摇滚|indie rock|britpop)")
+        val ALTERNATIVE_RNB = Regex("(alternative|alt r&b|另类)")
+        val NEO_SOUL = Regex("(neo soul|neosoul)")
+        val CITY_POP = Regex("city pop|城市流行")
+        val INSTRUMENTAL = Regex("instrumental|纯音乐|伴奏")
+        val DUET = Regex("feat\\.|with|duet|合唱|/|&")
+        val MELANCHOLIC_NIGHT = Regex("night|moon|雨|rain|深夜|lonely|blue")
+        val DRIVING = Regex("drive|road|car|开车")
+        val RAIN = Regex("rain|雨")
+        val ACOUSTIC = Regex("acoustic|民谣|unplugged")
+        val RELEASE_YEAR = Regex("\\b(19[7-9]\\d|20[0-2]\\d)\\b")
+    }
+
     data class Progress(val total: Int, val done: Int, val skipped: Int, val failed: Int)
 
     suspend fun indexAll(
@@ -37,6 +61,7 @@ class SemanticIndexer(
         concurrency: Int = 2,
         onProgress: ((Progress) -> Unit)? = null,
     ): Progress {
+        store.awaitLoaded()
         var done = 0
         var skipped = 0
         var failed = 0
@@ -82,6 +107,7 @@ class SemanticIndexer(
     }
 
     suspend fun indexOne(track: NativeTrack): TrackSemanticProfile {
+        store.awaitLoaded()
         val cached = store.get(track.id)
         if (cached != null && cached.sourceLlm) return cached
 
@@ -104,6 +130,7 @@ class SemanticIndexer(
 
     /** 为选歌候选补一次有上限的语义标注；推断结果仍不等于官方曲风元数据。 */
     suspend fun indexSelectionCandidates(tracks: List<NativeTrack>) {
+        store.awaitLoaded()
         val pending = tracks.distinctBy { it.id }
             .filter { store.get(it.id)?.sourceLlm != true }
             .take(16)
@@ -151,7 +178,8 @@ class SemanticIndexer(
         }
     }
 
-    fun needsIndex(track: NativeTrack): Boolean {
+    suspend fun needsIndex(track: NativeTrack): Boolean {
+        store.awaitLoaded()
         val cached = store.get(track.id) ?: return true
         if (cached.version != 1) return true
         if (!cached.sourceLlm) return true
@@ -330,10 +358,10 @@ class SemanticIndexer(
 
     private fun detectLanguage(metaText: String, lyricsSample: String): Pair<TrackLanguage, Double> {
         val text = "$lyricsSample $metaText"
-        val chinese = Regex("[\\u4e00-\\u9fff]").findAll(text).count()
-        val kana = Regex("[\\u3040-\\u30ff]").findAll(text).count()
-        val hangul = Regex("[\\uac00-\\ud7af]").findAll(text).count()
-        val latin = Regex("[a-zA-Z]").findAll(text).count()
+        val chinese = CHINESE_CHARACTERS.findAll(text).count()
+        val kana = KANA_CHARACTERS.findAll(text).count()
+        val hangul = HANGUL_CHARACTERS.findAll(text).count()
+        val latin = LATIN_CHARACTERS.findAll(text).count()
         return when {
             kana > 20 -> TrackLanguage.Japanese to 0.85
             hangul > 20 -> TrackLanguage.Korean to 0.85
@@ -354,13 +382,13 @@ class SemanticIndexer(
     private fun inferGenres(metaText: String): List<String> {
         val t = metaText.lowercase()
         val genres = mutableListOf<String>()
-        if (Regex("(r&b|rnb|节奏布鲁斯|neo soul|neosoul|soul)").containsMatchIn(t)) genres += "r&b"
-        if (Regex("(soul|灵魂|neo soul|neosoul)").containsMatchIn(t)) genres += "soul"
-        if (Regex("(hip.?hop|rap|说唱)").containsMatchIn(t)) genres += "hip-hop"
-        if (Regex("(jazz|爵士|bossa|swing)").containsMatchIn(t)) genres += "jazz"
-        if (Regex("(folk|民谣|acoustic|unplugged)").containsMatchIn(t)) genres += "folk"
-        if (Regex("(edm|dance|club|remix|电子|techno|house|trance)").containsMatchIn(t)) genres += "electronic"
-        if (Regex("(rock|摇滚|indie rock|britpop)").containsMatchIn(t)) genres += "rock"
+        if (RNB.containsMatchIn(t)) genres += "r&b"
+        if (SOUL.containsMatchIn(t)) genres += "soul"
+        if (HIP_HOP.containsMatchIn(t)) genres += "hip-hop"
+        if (JAZZ.containsMatchIn(t)) genres += "jazz"
+        if (FOLK.containsMatchIn(t)) genres += "folk"
+        if (ELECTRONIC.containsMatchIn(t)) genres += "electronic"
+        if (ROCK.containsMatchIn(t)) genres += "rock"
         // Unknown metadata must remain unknown.  Defaulting every unclassified title to
         // pop polluted long-term taste and made online fallback converge on pop/city-pop.
         // Empty is intentional here; callers already treat missing genre as low confidence.
@@ -371,18 +399,18 @@ class SemanticIndexer(
         val t = metaText.lowercase()
         val out = mutableListOf<String>()
         if ("r&b" in genres) {
-            if (Regex("(alternative|alt r&b|另类)").containsMatchIn(t)) out += "alternative r&b"
-            if (Regex("(neo soul|neosoul)").containsMatchIn(t)) out += "neo soul"
+            if (ALTERNATIVE_RNB.containsMatchIn(t)) out += "alternative r&b"
+            if (NEO_SOUL.containsMatchIn(t)) out += "neo soul"
             out += "late-night r&b"
         }
-        if (Regex("city pop|城市流行").containsMatchIn(t)) out += "city pop"
+        if (CITY_POP.containsMatchIn(t)) out += "city pop"
         return out.distinct().take(4)
     }
 
     private fun inferVocalType(metaText: String, lang: TrackLanguage): VocalType {
         val t = metaText.lowercase()
-        if (Regex("instrumental|纯音乐|伴奏").containsMatchIn(t) || lang == TrackLanguage.Instrumental) return VocalType.Instrumental
-        if (Regex("feat\\.|with|duet|合唱|/|&").containsMatchIn(t)) return VocalType.Duet
+        if (INSTRUMENTAL.containsMatchIn(t) || lang == TrackLanguage.Instrumental) return VocalType.Instrumental
+        if (DUET.containsMatchIn(t)) return VocalType.Duet
         return VocalType.Unknown
     }
 
@@ -400,7 +428,7 @@ class SemanticIndexer(
         val t = metaText.lowercase()
         val out = mutableListOf<String>()
         if ("r&b" in genres) out += listOf("chill", "sensual", "smooth")
-        if (Regex("night|moon|雨|rain|深夜|lonely|blue").containsMatchIn(t)) out += listOf("melancholic", "night")
+        if (MELANCHOLIC_NIGHT.containsMatchIn(t)) out += listOf("melancholic", "night")
         if (energy != null && energy < 0.35) out += "calm"
         if (energy != null && energy > 0.62) out += "energetic"
         return out.distinct().take(6)
@@ -410,8 +438,8 @@ class SemanticIndexer(
         val t = metaText.lowercase()
         val out = mutableListOf<String>()
         if ("r&b" in genres) out += listOf("night", "city walk")
-        if (Regex("drive|road|car|开车").containsMatchIn(t)) out += "driving"
-        if (Regex("rain|雨").containsMatchIn(t)) out += "rainy day"
+        if (DRIVING.containsMatchIn(t)) out += "driving"
+        if (RAIN.containsMatchIn(t)) out += "rainy day"
         if (energy != null && energy < 0.38) out += listOf("coding", "focus")
         return out.distinct().take(6)
     }
@@ -420,7 +448,7 @@ class SemanticIndexer(
         val out = mutableListOf<String>()
         if ("r&b" in genres) out += listOf("smooth", "warm")
         if (energy != null && energy < 0.35) out += listOf("soft", "minimal")
-        if (Regex("acoustic|民谣|unplugged").containsMatchIn(metaText.lowercase())) out += "acoustic"
+        if (ACOUSTIC.containsMatchIn(metaText.lowercase())) out += "acoustic"
         return out.distinct().take(6)
     }
 
@@ -457,7 +485,7 @@ class SemanticIndexer(
     }
 
     private fun inferDecade(text: String): String? {
-        val m = Regex("\\b(19[7-9]\\d|20[0-2]\\d)\\b").find(text) ?: return null
+        val m = RELEASE_YEAR.find(text) ?: return null
         val y = m.value.toIntOrNull() ?: return null
         return when {
             y < 1980 -> "1970s"

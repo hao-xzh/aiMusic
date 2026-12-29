@@ -15,11 +15,11 @@ import com.google.zxing.MultiFormatWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 @Composable
-internal fun QrCode(content: String, modifier: Modifier = Modifier) {
+internal fun QrCode(content: String, modifier: Modifier = Modifier, contentDescription: String = "QR login") {
     val bitmap = remember(content) { buildQrBitmap(content) }
     Image(
         bitmap = bitmap.asImageBitmap(),
-        contentDescription = "QR login",
+        contentDescription = contentDescription,
         modifier = modifier.background(Color.White),
         contentScale = ContentScale.FillBounds,
     )

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.apple.android.music" />
+    </queries>
+    <application>
+        <service
+            android:name=".apple.AppleSessionAccess"
+            android:exported="false"
+            android:label="@string/apple_control_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+            <meta-data android:name="android.service.notification.default_filter_types" android:value="ongoing" />
+            <meta-data android:name="android.service.notification.disabled_filter_types"
+                android:value="conversations|alerting|silent" />
+        </service>
+        <activity
+            android:name=".apple.AppleMusicActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="app.pipo.nativeapp.action.APPLE_MUSIC_TEST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity-alias
+            android:name=".apple.ReceiveSong"
+            android:exported="true"
+            android:label="@string/apple_control_label"
+            android:targetActivity=".apple.AppleMusicActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>

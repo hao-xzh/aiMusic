@@ -1,10 +1,15 @@
 package app.pipo.nativeapp.data
 
 import android.content.Context
+import app.pipo.nativeapp.data.agent.lifecycle.AgentRetentionPolicy
+import app.pipo.nativeapp.data.agent.runtime.AgentContextWindow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,13 +22,16 @@ import org.json.JSONObject
  *
  *   ❌ 不喂"偏爱/跳过率高"艺人给 AI：把瞬时心情误读成长期排斥，库丰富度被悄悄削平
  *   ✅ 记累积事实 + 最近原话：陪伴痕迹，不是把 TA 框成某种类型
- *   ✅ userFacts：TA 自述比任何推断都准
+ *   ✅ 用户自述和明确喜恶由 UserTasteStore 统一管理
  */
 class PetMemory(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     /** 后台 IO 调度器 —— SharedPrefs JSON 构建 + 写盘都不能阻塞主线程 */
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _revision = MutableStateFlow(0L)
+    val revision: StateFlow<Long> = _revision.asStateFlow()
 
     data class Memory(
         val version: Int,
@@ -32,9 +40,17 @@ class PetMemory(context: Context) {
         val musicReferences: MutableList<MusicReference>,
         var firstSeenAt: Long,
         var lastSeenAt: Long,
-        var userFacts: String,
         var conversationSummary: String,
         var conversationEpoch: Long,
+        val voiceSources: MutableMap<String, VoiceSourceWatermark> = linkedMapOf(),
+    )
+
+    data class VoiceSourceWatermark(
+        val revision: Int,
+        val sequence: Long,
+        val tsSec: Long,
+        val linkedTaskId: String = "",
+        val summaryExcerpt: String = "",
     )
 
     data class Utterance(val tsSec: Long, val text: String)
@@ -45,6 +61,8 @@ class PetMemory(context: Context) {
         val taskId: String = "",
         /** Same task sequence is shared by its request and reply, so they recover as one pair. */
         val taskSequence: Long = 0L,
+        val sourceRevision: Int = 0,
+        val linkedTaskId: String = "",
     )
     data class MusicReference(
         val title: String,
@@ -61,6 +79,14 @@ class PetMemory(context: Context) {
 
     @Volatile
     private var memo: Memory? = null
+    private var savedMemo: Memory? = null
+
+    private fun snapshot(m: Memory): Memory = m.copy(
+        utterances = m.utterances.toMutableList(),
+        conversation = m.conversation.toMutableList(),
+        musicReferences = m.musicReferences.toMutableList(),
+        voiceSources = m.voiceSources.toMutableMap(),
+    )
 
     @Synchronized
     private fun load(): Memory {
@@ -76,50 +102,18 @@ class PetMemory(context: Context) {
                     utt.add(Utterance(o.optLong("ts"), o.optString("text")))
                 }
             }
-            val conv = mutableListOf<ConversationTurn>()
-            val convArr = parsed.optJSONArray("conversation")
-            if (convArr != null) {
-                for (i in 0 until convArr.length()) {
-                    val o = convArr.optJSONObject(i) ?: continue
-                    val role = normalizeRole(o.optString("role"))
-                    val text = cleanConversationText(o.optString("text"))
-                    if (role != null && text.isNotBlank()) {
-                        conv.add(
-                            ConversationTurn(
-                                role = role,
-                                text = text,
-                                tsSec = o.optLong("ts"),
-                                taskId = o.optString("taskId"),
-                                taskSequence = o.optLong("taskSequence"),
-                            ),
-                        )
-                    }
-                }
-            }
-            val refs = mutableListOf<MusicReference>()
-            val refArr = parsed.optJSONArray("musicReferences")
-            if (refArr != null) {
-                for (i in 0 until refArr.length()) {
-                    val o = refArr.optJSONObject(i) ?: continue
-                    cleanMusicReference(
-                        title = o.optString("title"),
-                        artist = o.optString("artist"),
-                        reason = o.optString("reason"),
-                        tsSec = o.optLong("ts"),
-                    )?.let { refs.add(it) }
-                }
-            }
+            val conversation = decodeConversation(parsed)
             memo = Memory(
                 version = VERSION,
                 utterances = utt,
-                conversation = conv.takeLast(MAX_RAW_CONVERSATION_TURNS).toMutableList(),
-                musicReferences = refs.takeLast(MAX_MUSIC_REFERENCES).toMutableList(),
+                conversation = conversation.turns.toMutableList(),
+                musicReferences = conversation.musicReferences.toMutableList(),
                 firstSeenAt = parsed.optLong("firstSeenAt"),
                 lastSeenAt = parsed.optLong("lastSeenAt"),
-                userFacts = parsed.optString("userFacts"),
-                conversationSummary = parsed.optString("conversationSummary").take(MAX_SUMMARY_CHARS),
-                conversationEpoch = parsed.optLong("conversationEpoch"),
-            )
+                conversationSummary = conversation.summary,
+                conversationEpoch = conversation.conversationEpoch,
+                voiceSources = decodeVoiceSources(parsed, conversation.turns),
+            ).also(::trimConversation)
         } else {
             val now = System.currentTimeMillis() / 1000
             memo = Memory(
@@ -129,17 +123,39 @@ class PetMemory(context: Context) {
                 musicReferences = mutableListOf(),
                 firstSeenAt = now,
                 lastSeenAt = now,
-                userFacts = "",
                 conversationSummary = "",
                 conversationEpoch = 0L,
             )
         }
+        savedMemo = snapshot(memo!!)
         return memo!!
     }
 
     @Synchronized
-    private fun save(durable: Boolean = false) {
+    private fun save(durable: Boolean = true, archivedConversations: JSONArray? = null) {
         val m = memo ?: return
+        try {
+            val obj = encodeConversation(m).apply {
+                put("version", m.version)
+                put("firstSeenAt", m.firstSeenAt)
+                put("lastSeenAt", m.lastSeenAt)
+            }
+            val editor = prefs.edit().putString(KEY, obj.toString())
+            archivedConversations?.let {
+                if (it.length() == 0) editor.remove(KEY_ARCHIVED_CONVERSATIONS)
+                else editor.putString(KEY_ARCHIVED_CONVERSATIONS, it.toString())
+            }
+            if (durable) check(editor.commit()) { "conversation_persist_failed" } else editor.apply()
+        } catch (failure: Exception) {
+            // A failed commit must not make a retry look like an already-persisted revision.
+            memo = savedMemo?.let(::snapshot)
+            throw failure
+        }
+        savedMemo = snapshot(m)
+        _revision.value += 1L
+    }
+
+    private fun encodeConversation(m: Memory): JSONObject {
         val arr = JSONArray()
         m.utterances.forEach {
             arr.put(JSONObject().apply { put("ts", it.tsSec); put("text", it.text) })
@@ -152,6 +168,8 @@ class PetMemory(context: Context) {
                 put("ts", it.tsSec)
                 if (it.taskId.isNotBlank()) put("taskId", it.taskId)
                 if (it.taskSequence > 0L) put("taskSequence", it.taskSequence)
+                if (it.sourceRevision > 0) put("sourceRevision", it.sourceRevision)
+                if (it.linkedTaskId.isNotBlank()) put("linkedTaskId", it.linkedTaskId)
             })
         }
         val refArr = JSONArray()
@@ -163,19 +181,117 @@ class PetMemory(context: Context) {
                 put("ts", it.tsSec)
             })
         }
-        val obj = JSONObject().apply {
-            put("version", m.version)
+        val voiceArr = JSONArray()
+        m.voiceSources.forEach { (key, source) ->
+            voiceArr.put(JSONObject().apply {
+                put("key", key)
+                put("revision", source.revision)
+                put("sequence", source.sequence)
+                put("ts", source.tsSec)
+                put("linkedTaskId", source.linkedTaskId)
+                put("summaryExcerpt", source.summaryExcerpt)
+            })
+        }
+        return JSONObject().apply {
+            put("voiceSources", voiceArr)
             put("utterances", arr)
             put("conversation", convArr)
             put("musicReferences", refArr)
-            put("firstSeenAt", m.firstSeenAt)
-            put("lastSeenAt", m.lastSeenAt)
-            put("userFacts", m.userFacts)
             put("conversationSummary", m.conversationSummary)
             put("conversationEpoch", m.conversationEpoch)
         }
-        val editor = prefs.edit().putString(KEY, obj.toString())
-        if (durable) editor.commit() else editor.apply()
+    }
+
+    private fun decodeConversation(json: JSONObject, maxTurns: Int = Int.MAX_VALUE): ConversationContext {
+        val turns = buildList {
+            val items = json.optJSONArray("conversation") ?: return@buildList
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                val role = normalizeRole(item.optString("role")) ?: continue
+                val text = cleanConversationText(item.optString("text"))
+                if (text.isNotBlank()) {
+                    add(ConversationTurn(
+                        role, text, item.optLong("ts"), item.optString("taskId"), item.optLong("taskSequence"),
+                        item.optInt("sourceRevision"), item.optString("linkedTaskId"),
+                    ))
+                }
+            }
+        }
+        val references = buildList {
+            val items = json.optJSONArray("musicReferences") ?: return@buildList
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                cleanMusicReference(
+                    title = item.optString("title"),
+                    artist = item.optString("artist"),
+                    reason = item.optString("reason"),
+                    tsSec = item.optLong("ts"),
+                )?.let { add(it) }
+            }
+        }
+        return ConversationContext(
+            summary = AgentContextWindow.summarize(json.optString("conversationSummary"), emptyList()),
+            turns = turns.takeLast(maxTurns),
+            musicReferences = references.takeLast(MAX_MUSIC_REFERENCES),
+            conversationEpoch = json.optLong("conversationEpoch"),
+        )
+    }
+
+    private fun voiceSourceKey(role: String, sourceId: String): String = "$role|$sourceId"
+
+    private fun decodeVoiceSources(json: JSONObject, turns: List<ConversationTurn>): MutableMap<String, VoiceSourceWatermark> {
+        val sources = linkedMapOf<String, VoiceSourceWatermark>()
+        val items = json.optJSONArray("voiceSources") ?: JSONArray()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val key = item.optString("key")
+            if (key.isBlank()) continue
+            sources[key] = VoiceSourceWatermark(
+                item.optInt("revision"), item.optLong("sequence"), item.optLong("ts"),
+                item.optString("linkedTaskId"), item.optString("summaryExcerpt"),
+            )
+        }
+        // Existing live rows can be upgraded without losing their identity or ordering.
+        turns.filter { it.taskId.startsWith("live:") }.forEach { turn ->
+            val key = voiceSourceKey(turn.role, turn.taskId)
+            if (key !in sources) sources[key] = VoiceSourceWatermark(
+                turn.sourceRevision, turn.taskSequence, turn.tsSec, turn.linkedTaskId,
+            )
+        }
+        return sources
+    }
+
+    private fun readArchivedConversations(): List<JSONObject> {
+        val items = runCatching { JSONArray(prefs.getString(KEY_ARCHIVED_CONVERSATIONS, "[]")) }.getOrDefault(JSONArray())
+        return (0 until items.length()).mapNotNull(items::optJSONObject)
+    }
+
+    /** Active and still-referenced conversations outlive the archive retention window. */
+    @Synchronized
+    fun pruneExpiredArchives(nowMs: Long, protectedEpochs: Set<Long>): Int {
+        val currentEpoch = load().conversationEpoch
+        val archives = readArchivedConversations()
+        var changed = false
+        val retained = archives.filter { archive ->
+            val archivedAtMs = archive.optLong("archivedAtMs")
+            if (archivedAtMs <= 0L) {
+                archive.put("archivedAtMs", nowMs)
+                changed = true
+            }
+            val epoch = archive.optLong("conversationEpoch")
+            val expired = epoch != currentEpoch && epoch !in protectedEpochs &&
+                AgentRetentionPolicy.expired(archivedAtMs, nowMs, AgentRetentionPolicy.terminalRecordAgeMs)
+            if (expired) changed = true
+            !expired
+        }
+        if (changed) {
+            val editor = prefs.edit()
+            if (retained.isEmpty()) editor.remove(KEY_ARCHIVED_CONVERSATIONS)
+            else editor.putString(KEY_ARCHIVED_CONVERSATIONS, JSONArray(retained).toString())
+            check(editor.commit()) { "conversation_archive_maintenance_persist_failed" }
+            _revision.value += 1L
+        }
+        return archives.size - retained.size
     }
 
     /**
@@ -210,15 +326,24 @@ class PetMemory(context: Context) {
     /** 最后一句有意义的话 + 上次时间标签 */
     fun lastUtterance(): Utterance? = load().utterances.lastOrNull()
 
-    fun conversationContext(): ConversationContext {
+    @Synchronized
+    fun conversationContext(maxTurns: Int = Int.MAX_VALUE, conversationEpoch: Long? = null): ConversationContext {
         val m = load()
+        if (conversationEpoch != null && conversationEpoch != m.conversationEpoch) {
+            return readArchivedConversations().lastOrNull { it.optLong("conversationEpoch") == conversationEpoch }
+                ?.let { decodeConversation(it, maxTurns) }
+                ?: ConversationContext(conversationEpoch = conversationEpoch)
+        }
         return ConversationContext(
             summary = m.conversationSummary,
-            turns = m.conversation.toList(),
+            turns = m.conversation.takeLast(maxTurns),
             musicReferences = m.musicReferences.toList(),
             conversationEpoch = m.conversationEpoch,
         )
     }
+
+    /** Screen hydration remains small even when the agent has a long working history. */
+    fun recentConversationContext(): ConversationContext = conversationContext(18)
 
     fun conversationEpoch(): Long = load().conversationEpoch
 
@@ -269,6 +394,95 @@ class PetMemory(context: Context) {
         save()
     }
 
+    /** A live transcript is mutable until a newer source revision replaces it. */
+    suspend fun upsertVoiceTurn(
+        role: String,
+        text: String,
+        sourceId: String,
+        sourceRevision: Int,
+        sequence: Long,
+        conversationEpoch: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        upsertVoiceTurnBlocking(role, text, sourceId, sourceRevision, sequence, conversationEpoch)
+    }
+
+    @Synchronized
+    private fun upsertVoiceTurnBlocking(
+        role: String,
+        text: String,
+        sourceId: String,
+        sourceRevision: Int,
+        sequence: Long,
+        conversationEpoch: Long,
+    ): Boolean {
+        val normalizedRole = normalizeRole(role) ?: return false
+        val id = sourceId.trim()
+        if (!id.startsWith("live:") || id.length <= 5 || sourceRevision < 0) return false
+        val cleaned = cleanConversationText(text)
+        if (cleaned.isBlank()) return false
+        val m = load()
+        if (m.conversationEpoch != conversationEpoch) return false
+        val key = voiceSourceKey(normalizedRole, id)
+        val previous = m.voiceSources[key]
+        val index = m.conversation.indexOfFirst { it.role == normalizedRole && it.taskId == id }
+        val oldTurn = m.conversation.getOrNull(index)
+        val priorRevision = previous?.revision ?: oldTurn?.sourceRevision
+        if (priorRevision != null && sourceRevision <= priorRevision) return false
+        val now = System.currentTimeMillis() / 1000
+        val source = VoiceSourceWatermark(
+            revision = sourceRevision,
+            sequence = previous?.sequence ?: oldTurn?.taskSequence ?: sequence.coerceAtLeast(0L),
+            tsSec = previous?.tsSec ?: oldTurn?.tsSec ?: now,
+            linkedTaskId = previous?.linkedTaskId ?: oldTurn?.linkedTaskId.orEmpty(),
+            summaryExcerpt = previous?.summaryExcerpt.orEmpty(),
+        )
+        val revisedText = if (source.summaryExcerpt.isNotBlank()) {
+            // Summaries are extractive: remove only this source's exact old line.
+            m.conversationSummary = m.conversationSummary.lineSequence()
+                .filter { it != source.summaryExcerpt }
+                .joinToString("\n")
+            "语音转写更正（来源 $id，修订 $sourceRevision；原摘录已被本次修订取代，以本次为准）：\n$cleaned"
+        } else cleaned
+        val turn = ConversationTurn(
+            normalizedRole, revisedText, source.tsSec, id, source.sequence, sourceRevision, source.linkedTaskId,
+        )
+        if (index >= 0) m.conversation[index] = turn else m.conversation.add(turn)
+        m.voiceSources[key] = source
+        trimConversation(m)
+        m.lastSeenAt = now
+        save(durable = true)
+        return true
+    }
+
+    suspend fun linkVoiceTurns(sourceIds: Set<String>, taskId: String, conversationEpoch: Long) {
+        withContext(Dispatchers.IO) {
+            linkVoiceTurnsBlocking(sourceIds, taskId, conversationEpoch)
+        }
+    }
+
+    @Synchronized
+    private fun linkVoiceTurnsBlocking(sourceIds: Set<String>, taskId: String, conversationEpoch: Long) {
+        val id = taskId.trim()
+        if (id.isBlank() || id.startsWith("live:")) return
+        val m = load()
+        if (m.conversationEpoch != conversationEpoch) return
+        var changed = false
+        sourceIds.filter { it.startsWith("live:") }.forEach { sourceId ->
+            val key = voiceSourceKey(ROLE_USER, sourceId)
+            val source = m.voiceSources[key] ?: return@forEach
+            if (source.linkedTaskId != id) {
+                m.voiceSources[key] = source.copy(linkedTaskId = id)
+                changed = true
+            }
+            val index = m.conversation.indexOfFirst { it.role == ROLE_USER && it.taskId == sourceId }
+            if (index >= 0 && m.conversation[index].linkedTaskId != id) {
+                m.conversation[index] = m.conversation[index].copy(linkedTaskId = id)
+                changed = true
+            }
+        }
+        if (changed) save(durable = true)
+    }
+
     suspend fun recordMusicReferences(references: List<MusicReference>, conversationEpoch: Long? = null) {
         if (references.isEmpty()) return
         withContext(Dispatchers.IO) {
@@ -309,18 +523,27 @@ class PetMemory(context: Context) {
 
     fun firstSeenAt(): Long = load().firstSeenAt
 
-    fun userFacts(): String = load().userFacts
-
-    fun setUserFacts(text: String) {
-        val m = load()
-        m.userFacts = text.trim().take(400)
-        save()
+    @Synchronized
+    fun clear() {
+        AgentContextWindow.clearHistoryDigest()
+        val now = System.currentTimeMillis() / 1000
+        val nextEpoch = load().conversationEpoch + 1L
+        memo = Memory(VERSION, mutableListOf(), mutableListOf(), mutableListOf(), now, now, "", nextEpoch)
+        save(archivedConversations = JSONArray())
     }
 
-    fun clear() {
-        val now = System.currentTimeMillis() / 1000
-        memo = Memory(VERSION, mutableListOf(), mutableListOf(), mutableListOf(), now, now, "", "", 0L)
-        save()
+    @Synchronized
+    fun startNewConversation(): Long {
+        val m = load()
+        val archives = readArchivedConversations().toMutableList()
+        if (m.conversation.isNotEmpty() || m.musicReferences.isNotEmpty() ||
+            m.utterances.isNotEmpty() || m.conversationSummary.isNotBlank()
+        ) {
+            archives += encodeConversation(m).put("archivedAtMs", System.currentTimeMillis())
+        }
+        resetActiveConversation(m)
+        save(durable = true, archivedConversations = JSONArray(archives))
+        return m.conversationEpoch
     }
 
     /**
@@ -331,14 +554,20 @@ class PetMemory(context: Context) {
     @Synchronized
     fun clearConversation(): Long {
         val m = load()
+        resetActiveConversation(m)
+        save(durable = true, archivedConversations = JSONArray())
+        return m.conversationEpoch
+    }
+
+    private fun resetActiveConversation(m: Memory) {
+        AgentContextWindow.clearHistoryDigest()
         m.conversation.clear()
+        m.voiceSources.clear()
         m.musicReferences.clear()
         m.utterances.clear()
         m.conversationSummary = ""
         m.conversationEpoch += 1L
         m.lastSeenAt = System.currentTimeMillis() / 1000
-        save(durable = true)
-        return m.conversationEpoch
     }
 
     /**
@@ -360,64 +589,40 @@ class PetMemory(context: Context) {
             }
             parts.add("上次说\"${last.text.take(30)}\"($ageLabel)")
         }
-        if (m.userFacts.isNotBlank()) parts.add("自述:${m.userFacts.trim()}")
+        PipoGraph.userTaste.userFacts.value.trim().takeIf { it.isNotEmpty() }?.let { parts.add("自述:$it") }
         if (!tasteSummary.isNullOrBlank()) parts.add(tasteSummary.trim())
         return parts.joinToString(" · ")
     }
 
     private fun trimConversation(m: Memory) {
-        if (m.conversation.size <= MAX_RAW_CONVERSATION_TURNS) return
-        val moveCount = (m.conversation.size - RAW_CONVERSATION_KEEP_TURNS)
-            .coerceAtLeast(1)
-            .coerceAtMost(m.conversation.size)
-        val moved = m.conversation.take(moveCount)
-        val remaining = m.conversation.drop(moveCount)
-        val addition = summarizeConversationTurns(moved)
-        m.conversationSummary = compactSummary(m.conversationSummary, addition)
-        m.conversation.clear()
-        m.conversation.addAll(remaining)
-    }
-
-    private fun summarizeConversationTurns(turns: List<ConversationTurn>): String {
-        val lines = mutableListOf<String>()
-        var pendingUser: String? = null
-        for (turn in turns) {
-            when (turn.role) {
-                ROLE_USER -> pendingUser = turn.text
-                ROLE_ASSISTANT -> {
-                    val u = pendingUser
-                    if (!u.isNullOrBlank()) {
-                        lines.add("用户:${u.take(54)} / Pipo:${turn.text.take(54)}")
-                        pendingUser = null
-                    } else {
-                        lines.add("Pipo:${turn.text.take(70)}")
-                    }
-                }
-            }
+        val costs = m.conversation.map { AgentContextWindow.textCost(JSONObject.quote(it.text)) + 96 }
+        var total = costs.sumOf(Int::toLong)
+        if (total < AgentContextWindow.HISTORY_COMPACT_AT) return
+        var moveCount = 0
+        while (total > AgentContextWindow.HISTORY_COMPACT_TO && moveCount < costs.size) {
+            total -= costs[moveCount++]
         }
-        if (!pendingUser.isNullOrBlank()) lines.add("用户:${pendingUser.take(70)}")
-        return lines.joinToString("\n")
-    }
-
-    private fun compactSummary(existing: String, addition: String): String {
-        val combined = listOf(existing.trim(), addition.trim())
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
-        if (combined.length <= MAX_SUMMARY_CHARS) return combined
-        return combined
-            .lines()
-            .filter { it.isNotBlank() }
-            .takeLast(MAX_SUMMARY_LINES)
-            .joinToString("\n")
-            .takeLast(MAX_SUMMARY_CHARS)
-            .trim()
+        // Keep an adjacent persisted request and reply together when advancing the summary.
+        while (moveCount in 1 until m.conversation.size &&
+            m.conversation[moveCount].taskId.isNotBlank() &&
+            m.conversation[moveCount].taskId == m.conversation[moveCount - 1].taskId
+        ) moveCount++
+        val moved = m.conversation.take(moveCount)
+        moved.filter { it.taskId.startsWith("live:") }.forEach { turn ->
+            val key = voiceSourceKey(turn.role, turn.taskId)
+            val source = m.voiceSources[key] ?: VoiceSourceWatermark(
+                turn.sourceRevision, turn.taskSequence, turn.tsSec, turn.linkedTaskId,
+            )
+            m.voiceSources[key] = source.copy(
+                summaryExcerpt = AgentContextWindow.summarize("", listOf(turn)),
+            )
+        }
+        m.conversationSummary = AgentContextWindow.summarize(m.conversationSummary, moved)
+        m.conversation.subList(0, moveCount).clear()
     }
 
     private fun cleanConversationText(text: String): String =
-        text.replace('\n', ' ')
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(MAX_CONVERSATION_TEXT_CHARS)
+        text.trim().take(AgentContextWindow.MAX_TOKENS)
 
     private fun cleanMusicReference(
         title: String,
@@ -425,10 +630,11 @@ class PetMemory(context: Context) {
         reason: String,
         tsSec: Long,
     ): MusicReference? {
-        val t = cleanConversationText(title).take(80)
+        fun cleanField(value: String) = value.trim().replace(Regex("\\s+"), " ").take(80)
+        val t = cleanField(title)
         if (t.isBlank() || t == "null") return null
-        val a = cleanConversationText(artist).take(80).takeUnless { it == "null" }.orEmpty()
-        val r = cleanConversationText(reason).take(80).takeUnless { it == "null" }.orEmpty()
+        val a = cleanField(artist).takeUnless { it == "null" }.orEmpty()
+        val r = cleanField(reason).takeUnless { it == "null" }.orEmpty()
         return MusicReference(title = t, artist = a, reason = r, tsSec = tsSec)
     }
 
@@ -444,18 +650,19 @@ class PetMemory(context: Context) {
         }
 
     companion object {
+        internal fun legacyUserFacts(context: Context): String {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY, null) ?: return ""
+            return runCatching { JSONObject(raw).optString("userFacts") }.getOrDefault("")
+        }
+
         const val ROLE_USER = "user"
         const val ROLE_ASSISTANT = "assistant"
         private const val PREFS_NAME = "claudio_pet_memory"
         private const val KEY = "v1"
+        private const val KEY_ARCHIVED_CONVERSATIONS = "archived_conversations"
         private const val VERSION = 1
         private const val MAX_UTTERANCES = 30
         private const val UTTERANCE_TTL_DAYS = 30
-        private const val MAX_RAW_CONVERSATION_TURNS = 18
-        private const val RAW_CONVERSATION_KEEP_TURNS = 12
-        private const val MAX_CONVERSATION_TEXT_CHARS = 220
-        private const val MAX_SUMMARY_CHARS = 900
-        private const val MAX_SUMMARY_LINES = 12
         private const val MAX_MUSIC_REFERENCES = 16
         private const val MUSIC_REFERENCE_TTL_DAYS = 7
     }

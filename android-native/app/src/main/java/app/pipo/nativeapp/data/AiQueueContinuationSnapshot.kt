@@ -15,6 +15,7 @@ import app.pipo.nativeapp.data.agent.domain.ReferenceContext
 import app.pipo.nativeapp.data.agent.domain.TrackPlacement
 import app.pipo.nativeapp.data.agent.domain.TrackRequirement
 import app.pipo.nativeapp.data.agent.resolve.MusicResolver
+import app.pipo.nativeapp.data.dj.DjContinuousSource
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -38,9 +39,13 @@ data class AiQueueContinuationSnapshot(
         repository: PipoRepository,
         currentTrack: NativeTrack?,
         queue: List<NativeTrack>,
-    ): ContinuousQueueSource = if (homeAccountKey != null) {
-        HomeRecommendationQueueSource(homeAccountKey, queue, anchor = currentTrack ?: queue.lastOrNull())
-    } else RestoredContinuousQueueSource(this, repository, currentTrack, queue)
+    ): ContinuousQueueSource = when {
+        homeAccountKey != null -> HomeRecommendationQueueSource(homeAccountKey, queue, anchor = currentTrack ?: queue.lastOrNull())
+        // DJ set 从队尾接着排；DJ 已退出时它自己退化成普通续播。
+        plannerRaw == DjContinuousSource.PLANNER_RAW ->
+            DjContinuousSource.restore(this, repository, queue.lastOrNull() ?: currentTrack)
+        else -> RestoredContinuousQueueSource(this, repository, currentTrack, queue)
+    }
 
     private class RestoredContinuousQueueSource(
         private val snapshot: AiQueueContinuationSnapshot,
@@ -54,13 +59,14 @@ data class AiQueueContinuationSnapshot(
 
         override suspend fun fetchMore(excludeIds: Set<Long>): List<NativeTrack> = source().fetchMore(excludeIds)
 
+        override suspend fun fetchMore(exclusions: QueueContinuationExclusions): List<NativeTrack> =
+            source().fetchMore(exclusions)
+
         override fun pendingTracks(): List<NativeTrack> = source?.pendingTracks().orEmpty()
 
-        override fun startsAutomatically(): Boolean =
-            snapshot.goal.continuationPolicy.mode !in setOf(ContinuationMode.Disabled, ContinuationMode.SingleLoop)
+        override fun startsAutomatically(): Boolean = snapshot.goal.continuationPolicy.startsAutomatically
 
-        override fun repeatsCurrentTrack(): Boolean =
-            snapshot.goal.continuationPolicy.mode == ContinuationMode.SingleLoop
+        override fun repeatsCurrentTrack(): Boolean = snapshot.goal.continuationPolicy.repeatsCurrentTrack
 
         /** 尚未重建 source 前也不能退化成通用发现流。 */
         override fun permitsDefaultFallback(): Boolean = false

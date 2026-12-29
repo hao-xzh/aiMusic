@@ -17,6 +17,7 @@ class _RecordShelf extends StatefulWidget {
     required this.onSelect,
     required this.onPlay,
     required this.onOpen,
+    this.onReturnSlot,
   });
 
   final List<_PlaylistGroup> groups;
@@ -27,6 +28,7 @@ class _RecordShelf extends StatefulWidget {
   final ValueChanged<String> onSelect;
   final ValueChanged<_PlaylistGroup> onPlay;
   final _OpenRecord onOpen;
+  final ValueChanged<BuildContext>? onReturnSlot;
 
   @override
   State<_RecordShelf> createState() => _RecordShelfState();
@@ -43,6 +45,18 @@ class _RecordShelfState extends State<_RecordShelf>
   double? _wheelTarget;
   final _focus = FocusNode(debugLabel: '歌单架');
   final _origin = GlobalKey();
+  late final _returnSlot = GlobalKey();
+  DiscScrollMotion? _touch;
+  double _lastScroll = 0;
+
+  void _sampleGlide() {
+    final position = _scroll.value;
+    if (_scroll.isAnimating) {
+      _touch?.input(position - _lastScroll, _scroll.lastElapsedDuration);
+    }
+    _lastScroll = position;
+  }
+
   final _spines = <int, Widget>{};
   double? _cachedWidth;
   late int _index = _selectionIndex();
@@ -98,6 +112,7 @@ class _RecordShelfState extends State<_RecordShelf>
   @override
   void dispose() {
     _scrollEnd?.cancel();
+    _touch?.dispose();
     _scroll.dispose();
     _focus.dispose();
     _turn.dispose();
@@ -107,6 +122,7 @@ class _RecordShelfState extends State<_RecordShelf>
   void _stopBrowsing() {
     _scrollEnd?.cancel();
     _scroll.stop();
+    _touch?.stop();
     _wheelTarget = null;
   }
 
@@ -163,6 +179,29 @@ class _RecordShelfState extends State<_RecordShelf>
         curve: Curves.easeOutCubic,
       );
     }
+  }
+
+  void _fling(double speed, double pitch) {
+    if (_wheelTarget == null || !widget.active) return;
+    final velocity = -speed / pitch;
+    if (MediaQuery.disableAnimationsOf(context) || velocity.abs() < 2) {
+      _snapBrowse();
+      return;
+    }
+    final last = widget.groups.length - 1;
+    final target = (_scroll.value + velocity * .16).round().clamp(0, last);
+    final distance = (target - _scroll.value).abs();
+    setState(() => _index = target);
+    _wheelTarget = target.toDouble();
+    _scroll.animateTo(
+      _wheelTarget!,
+      curve: Curves.decelerate,
+      duration: Duration(
+        milliseconds: (2000 * distance / velocity.abs())
+            .clamp(110, 440)
+            .round(),
+      ),
+    );
   }
 
   void _choose(int index, {bool close = false}) {
@@ -238,7 +277,23 @@ class _RecordShelfState extends State<_RecordShelf>
         builder: (context, limits) {
           final width = limits.maxWidth;
           final height = limits.maxHeight;
+          final phone = phoneLayout(context);
+          if (phone && _touch == null) {
+            _touch = DiscScrollMotion();
+            _scroll.addListener(_sampleGlide);
+          }
+          if (phone &&
+              !widget.active &&
+              !_closed &&
+              widget.onReturnSlot != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || widget.active) return;
+              final slot = _returnSlot.currentContext;
+              if (slot != null) widget.onReturnSlot?.call(slot);
+            });
+          }
           final compact = height < 460;
+          if (phone && height < 110) return const SizedBox.shrink();
           final rulerSpace = widget.groups.length > 1
               ? (compact ? 42.0 : 48.0)
               : 0.0;
@@ -246,10 +301,12 @@ class _RecordShelfState extends State<_RecordShelf>
           final space = math.max(1.0, height - rulerSpace - caption);
           final bottom = math.min(
             math.min(space * .945, 600.0),
-            width * .55 / _JewelCase.ratio,
+            width * (phone ? .69 : .55) / _JewelCase.ratio,
           );
           final jacket = bottom * _JewelCase.ratio;
-          final spine = (bottom * .084).clamp(32.0, 52.0);
+          final spine = phone
+              ? (bottom * .105).clamp(23.0, 36.0)
+              : (bottom * .084).clamp(32.0, 52.0);
           final pitch = spine + (spine * .136).clamp(3.5, 7.0);
           final items = widget.groups;
           // Flat spines keep their elements and decoded thumbnails in motion.
@@ -257,7 +314,7 @@ class _RecordShelfState extends State<_RecordShelf>
             _spines.clear();
             _cachedWidth = jacket;
           }
-          return Listener(
+          final shelf = Listener(
             behavior: HitTestBehavior.opaque,
             onPointerSignal: (event) {
               if (event is! PointerScrollEvent ||
@@ -369,7 +426,9 @@ class _RecordShelfState extends State<_RecordShelf>
                                       ),
                             height: bottom * (.947 + .053 * f),
                             child: !widget.active && i == _index && !_closed
-                                ? const SizedBox.shrink()
+                                ? (phone
+                                      ? SizedBox.expand(key: _returnSlot)
+                                      : const SizedBox.shrink())
                                 : f == 0 && widget.arrival.isCompleted
                                 ? _spines.putIfAbsent(i, () => jacketAt(i, 0))
                                 : jacketAt(i, f),
@@ -382,7 +441,24 @@ class _RecordShelfState extends State<_RecordShelf>
                         child: Semantics(
                           container: true,
                           explicitChildNodes: true,
-                          child: Stack(children: row),
+                          child:
+                              phone && !MediaQuery.disableAnimationsOf(context)
+                              ? AnimatedBuilder(
+                                  animation: Listenable.merge([
+                                    _touch!,
+                                    _touch!.strength,
+                                  ]),
+                                  child: Stack(children: row),
+                                  builder: (_, strip) => ImageFiltered(
+                                    enabled: _touch!.value,
+                                    imageFilter: ui.ImageFilter.blur(
+                                      sigmaX: _touch!.strength.value * 4.5,
+                                      sigmaY: 0,
+                                    ),
+                                    child: strip,
+                                  ),
+                                )
+                              : Stack(children: row),
                         ),
                       );
                     },
@@ -390,7 +466,9 @@ class _RecordShelfState extends State<_RecordShelf>
                 ),
                 SizedBox(
                   height: caption,
-                  width: math.min(width, math.max(285.0, jacket * .89)),
+                  width: phone
+                      ? width * .83
+                      : math.min(width, math.max(285.0, jacket * .89)),
                   child: _closed || !widget.active
                       ? null
                       : AnimatedBuilder(
@@ -417,6 +495,7 @@ class _RecordShelfState extends State<_RecordShelf>
                           ),
                         ),
                 ),
+                if (phone) const Spacer(),
                 if (items.length > 1)
                   Padding(
                     padding: EdgeInsets.fromLTRB(
@@ -425,7 +504,7 @@ class _RecordShelfState extends State<_RecordShelf>
                       width * .03,
                       0,
                     ),
-                    child: _ShelfRuler(
+                    child: DiscRuler(
                       count: items.length,
                       index: _index,
                       readPosition: () => _position,
@@ -437,6 +516,27 @@ class _RecordShelfState extends State<_RecordShelf>
                   ),
               ],
             ),
+          );
+          if (!phone || items.length < 2) return shelf;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragStart: (_) {
+              if (widget.active) _scrub(_position);
+            },
+            onHorizontalDragUpdate: (event) {
+              final next = (_position - event.delta.dx / pitch).clamp(
+                0.0,
+                items.length - 1.0,
+              );
+              if (!MediaQuery.disableAnimationsOf(context)) {
+                _touch?.input(next - _position, event.sourceTimeStamp);
+              }
+              _scrub(next);
+            },
+            onHorizontalDragEnd: (event) =>
+                _fling(event.primaryVelocity ?? 0, pitch),
+            onHorizontalDragCancel: _snapBrowse,
+            child: shelf,
           );
         },
       ),
@@ -678,19 +778,21 @@ class _RecordCaption extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final phone = phoneLayout(context);
     final title = group.lead.name;
     final button = compact ? 35.0 : 43.0;
     return Row(
       children: [
-        SizedBox.square(
-          dimension: button,
-          child: _toolbarButton(
-            Icons.keyboard_arrow_up_rounded,
-            '收起$title',
-            onClose,
-            color: Colors.white70,
+        if (!phone)
+          SizedBox.square(
+            dimension: button,
+            child: _toolbarButton(
+              Icons.keyboard_arrow_up_rounded,
+              '收起$title',
+              onClose,
+              color: Colors.white70,
+            ),
           ),
-        ),
         Expanded(
           child: ExcludeSemantics(
             child: MouseRegion(
@@ -702,6 +804,9 @@ class _RecordCaption extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: phone
+                        ? CrossAxisAlignment.start
+                        : CrossAxisAlignment.center,
                     children: [
                       Text(
                         title,
@@ -775,8 +880,9 @@ class _ShelfEdges extends StatelessWidget {
   );
 }
 
-class _ShelfRuler extends StatelessWidget {
-  const _ShelfRuler({
+class DiscRuler extends StatelessWidget {
+  const DiscRuler({
+    super.key,
     this.onScrub,
     this.onRelease,
     this.label = '歌单位置',

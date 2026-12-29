@@ -6,6 +6,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.function.Predicate
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -231,6 +233,9 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
                 bitrate = o.optInt("br", o.optInt("bitrate", 0)),
                 sizeBytes = o.optLong("size", o.optLong("sizeBytes", 0L)),
                 isTrial = o.optJSONObject("freeTrialInfo") != null,
+                level = o.optStringOrNull("level"),
+                fileType = o.optStringOrNull("type"),
+                encodeType = o.optStringOrNull("encodeType"),
             )
         }
     }
@@ -252,19 +257,13 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         val translations = raw.optStringOrNull("translation")
             ?.let { LrcParser.parse(it) }
             .orEmpty()
-        raw.optStringOrNull("yrc")?.let { yrc ->
-            val parsed = YrcParser.parse(yrc)
-            if (parsed.isNotEmpty()) return attachTranslationLines(parsed, translations)
-        }
-        val lrc = raw.optStringOrNull("lyric") ?: return emptyList()
-        val splitLines = splitEmbeddedTranslationLines(
-            lines = LrcParser.parse(lrc),
-            translationLines = translations,
-        )
-        val effectiveTranslations = splitLines.embeddedTranslationLines
-            .takeIf { it.isNotEmpty() }
-            ?: translations
-        return attachTranslationLines(splitLines.primaryLines, effectiveTranslations)
+        val wordLines = raw.optStringOrNull("yrc")?.let(YrcParser::parse).orEmpty()
+        val lrc = raw.optStringOrNull("lyric")?.let(LrcParser::parse).orEmpty()
+        val split = splitEmbeddedTranslationLines(lrc, translations)
+        // 独立译文和内嵌译文都可能只覆盖一部分，不能因其中一份非空就整份舍弃另一份。
+        val primary = wordLines.ifEmpty { split.primaryLines }
+        val withEmbedded = attachTranslationLines(primary, split.embeddedTranslationLines)
+        return attachTranslationLines(withEmbedded, translations)
     }
 
     override suspend fun neteaseLikeSong(id: Long, like: Boolean) {
@@ -298,27 +297,14 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
     override suspend fun audioCacheStats(): AudioCacheStats {
         val o = callObject("audio_cache_stats")
         return AudioCacheStats(
-            totalBytes = o.optLong("totalBytes", o.optLong("total_bytes", 0L)),
+            totalBytes = o.optLong("totalBytes", 0L),
             count = o.optInt("count", 0),
-            maxBytes = o.optLong("maxBytes", o.optLong("max_bytes", 0L)),
+            maxBytes = 0L,
         )
     }
 
-    override suspend fun audioCacheSetMaxMb(mb: Long) {
-        callRaw("audio_cache_set_max_mb", jsonObject("mb" to mb))
-    }
-
-    override suspend fun audioGetFeatures(trackId: Long, url: String, cacheBytes: Boolean): AudioFeatures {
-        val raw = try {
-            withTimeout(DEFAULT_CALL_TIMEOUT_MS) {
-                awaitAudioFeatures(
-                    trackId = trackId,
-                    args = jsonObject("trackId" to trackId, "url" to url, "cacheBytes" to cacheBytes),
-                )
-            }
-        } catch (e: TimeoutCancellationException) {
-            throw RustBridgeException("audio_get_features", "timeout after ${DEFAULT_CALL_TIMEOUT_MS / 1000}s")
-        }
+    override suspend fun audioGetFeatures(trackId: Long, source: AudioAnalysisSource): AudioFeatures? {
+        val raw = audioAnalysis("audio_get_features", trackId, source) ?: return null
         val o = JSONObject(raw)
         return AudioFeatures(
             trackId = o.getLong("trackId"),
@@ -355,8 +341,10 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         val providers = o.optJSONArray("providers") ?: JSONArray()
         return AiConfigView(
             activeProvider = o.optString("activeProvider", o.optString("active_provider", "")),
+            activeChatProtocol = o.optStringOrNull("activeChatProtocol"),
             providers = List(providers.length()) { i ->
                 val p = providers.getJSONObject(i)
+                val reasoningOptions = p.optJSONArray("reasoningOptions") ?: JSONArray()
                 AiProviderView(
                     id = p.getString("id"),
                     label = p.getString("label"),
@@ -364,10 +352,17 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
                     keyPreview = p.optStringOrNull("keyPreview") ?: p.optStringOrNull("key_preview"),
                     model = p.getString("model"),
                     baseUrl = p.optString("baseUrl", p.optString("base_url", "")),
+                    reasoningEffort = p.optStringOrNull("reasoningEffort"),
+                    reasoningOptions = List(reasoningOptions.length()) { reasoningOptions.getString(it) },
+                    reasoningSource = p.optStringOrNull("reasoningSource"),
+                    reasoningFetchedAtMs = p.optLong("reasoningFetchedAtMs").takeIf { it > 0L },
                 )
             },
         )
     }
+
+    override suspend fun aiLiveCredentials(): AiLiveCredentials =
+        AiLiveCredentials(callObject("ai_live_credentials").getString("apiKey"))
 
     override suspend fun aiListModels(providerId: String): List<ModelOption> {
         val arr = callArray("ai_list_models", jsonObject("provider" to providerId))
@@ -378,6 +373,24 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
                 label = o.getString("label"),
             )
         }
+    }
+
+    override suspend fun aiFetchModels(providerId: String): AiModelCatalog {
+        val o = callObject("ai_fetch_models", jsonObject("provider" to providerId))
+        val arr = o.optJSONArray("models") ?: JSONArray()
+        return AiModelCatalog(
+            models = List(arr.length()) { i ->
+                val m = arr.getJSONObject(i)
+                ModelOption(id = m.getString("id"), label = m.optString("label", m.getString("id")))
+            },
+            fetchedAtMs = o.optLong("fetchedAtMs", System.currentTimeMillis()),
+            baseUrl = o.optString("baseUrl", ""),
+            capabilityRefreshIncomplete = o.optBoolean("capabilityRefreshIncomplete", false),
+        )
+    }
+
+    override suspend fun aiSetBaseUrl(providerId: String, baseUrl: String) {
+        callRaw("ai_set_base_url", jsonObject("provider" to providerId, "baseUrl" to baseUrl))
     }
 
     override suspend fun aiSetApiKey(providerId: String, key: String) {
@@ -392,8 +405,12 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         callRaw("ai_set_model", jsonObject("provider" to providerId, "model" to model))
     }
 
+    override suspend fun aiSetReasoningEffort(providerId: String, effort: String) {
+        callRaw("ai_set_reasoning_effort", jsonObject("provider" to providerId, "effort" to effort))
+    }
+
     override suspend fun aiPing(): String {
-        return parseJsonString(callRaw("ai_ping"))
+        return parseJsonString(callAiRaw("ai_ping", JSONObject(), chatReadExecutor))
     }
 
     override suspend fun aiChat(
@@ -407,7 +424,7 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
             .put("system", system)
             .put("temperature", temperature)
             .put("maxTokens", maxTokens)
-        return parseJsonString(callRaw("ai_chat", args, timeoutMs = AI_CHAT_CALL_TIMEOUT_MS))
+        return parseJsonString(callAiRaw("ai_chat", args, chatReadExecutor))
     }
 
     override suspend fun aiChatTools(
@@ -415,16 +432,31 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         toolsJson: String,
         temperature: Float?,
         maxTokens: Int?,
-    ): String {
-        val args = JSONObject()
+    ): String = callAiRaw(
+        "ai_chat_tools",
+        toolChatArgs(messagesJson, toolsJson, temperature, maxTokens),
+        toolChatReadExecutor,
+    )
+
+    override suspend fun aiChatToolsStreaming(
+        messagesJson: String,
+        toolsJson: String,
+        temperature: Float?,
+        maxTokens: Int?,
+        onText: (String) -> Unit,
+    ): String = callAiRaw(
+        "ai_chat_tools",
+        toolChatArgs(messagesJson, toolsJson, temperature, maxTokens),
+        toolChatReadExecutor,
+        onText,
+    )
+
+    private fun toolChatArgs(messagesJson: String, toolsJson: String, temperature: Float?, maxTokens: Int?): JSONObject =
+        JSONObject()
             .put("messages", JSONArray(messagesJson))
             .put("tools", JSONArray(toolsJson))
             .put("temperature", temperature)
             .put("maxTokens", maxTokens)
-        // 成功时 bridge 原样回传 assistant message JSON 对象（含 tool_calls）。
-        // callRaw 只在出现顶层 "error" 字段时抛错；普通 message 不含该字段，原样返回。
-        return callRaw("ai_chat_tools", args, timeoutMs = AI_CHAT_CALL_TIMEOUT_MS)
-    }
 
     override suspend fun aiEmbed(inputs: List<String>): List<FloatArray> {
         if (inputs.isEmpty()) return emptyList()
@@ -440,8 +472,8 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         return out
     }
 
-    private suspend fun callObject(command: String, args: JSONObject = JSONObject()): JSONObject {
-        return JSONObject(callRaw(command, args))
+    private suspend fun callObject(command: String, args: JSONObject = JSONObject(), timeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS): JSONObject {
+        return JSONObject(callRaw(command, args, timeoutMs))
     }
 
     private suspend fun callArray(
@@ -456,25 +488,148 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
      * 同一首歌的特征只保留一条 JNI 分析；多个调用方共享其成功或失败结果。
      * 单个调用方取消时仍让其他等待者继续，最后一个等待者离开才通知 Rust 停止。
      */
-    private suspend fun awaitAudioFeatures(trackId: Long, args: JSONObject): String =
+    override suspend fun audioGetStructure(trackId: Long, source: AudioAnalysisSource): TrackStructure? {
+        val raw = audioAnalysis("audio_get_structure", trackId, source) ?: return null
+        return TrackStructure.fromJson(raw)
+    }
+
+    override suspend fun audioRenderTransition(pairKey: Long, args: JSONObject): RenderedTransition? {
+        val command = "audio_render_transition"
+        val raw = if (args.optBoolean("cacheOnly")) {
+            audioCachedResult(command, args)
+        } else {
+            try {
+                withTimeout(DEFAULT_CALL_TIMEOUT_MS) {
+                    awaitAudioAnalysis(
+                        command = command,
+                        trackId = pairKey,
+                        args = args,
+                        audioKey = listOf("outgoing", "incoming").joinToString("|") {
+                            args.optJSONObject(it)?.optString("path").orEmpty()
+                        },
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                throw RustBridgeException(command, "timeout after ${DEFAULT_CALL_TIMEOUT_MS / 1000}s")
+            }
+        } ?: return null
+        return RenderedTransition.fromJson(raw)
+    }
+
+    override suspend fun audioDecodeWindow(
+        trackId: Long, url: String, cacheKey: String?, startMs: Long, endMs: Long, outputPath: String, path: String,
+        targetSampleRate: Int?,
+    ): AudioWindow {
+        val args = JSONObject()
+            .put(
+                "deck",
+                JSONObject()
+                    .put("trackId", trackId)
+                    .put("url", url)
+                    .put("cacheKey", cacheKey ?: url)
+                    .put("path", path)
+                    .put("startMs", startMs)
+                    .put("gapless", false)
+                    .put("gain", 1.0),
+            )
+            .put("endMs", endMs)
+            .put("outputPath", outputPath)
+            .apply { targetSampleRate?.let { put("targetSampleRate", it) } }
+        val o = callObject("audio_decode_window", args, timeoutMs = DECODE_WINDOW_TIMEOUT_MS)
+        return AudioWindow(
+            path = o.optString("path", outputPath),
+            sampleRate = o.optInt("sampleRate", 44_100),
+            frames = o.optInt("frames", 0),
+            startMs = o.optDouble("startMs", startMs.toDouble()).toLong(),
+        )
+    }
+
+    override suspend fun audioEditStem(args: JSONObject): JSONObject? {
+        val outputPath = args.getString("outputPath")
+        val raw = withTimeoutOrNull(STEM_EDIT_TIMEOUT_MS) {
+            awaitAudioAnalysis("audio_edit_stem", 0L, args, outputPath, STEM_EDIT_TIMEOUT_MS)
+        } ?: return null
+        return JSONObject(raw)
+    }
+
+    override suspend fun audioRenderSplice(pairKey: Long, args: JSONObject): SplicedTransition? {
+        val command = "audio_render_splice"
+        val raw = try {
+            withTimeout(SPLICE_CALL_TIMEOUT_MS) {
+                awaitAudioAnalysis(
+                    command = command,
+                    trackId = pairKey,
+                    args = args,
+                    audioKey = args.optString("outputPath"),
+                    maxWorkMs = SPLICE_CALL_TIMEOUT_MS,
+                )
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw RustBridgeException(command, "timeout after ${SPLICE_CALL_TIMEOUT_MS / 1000}s", retryable = true)
+        }
+        return SplicedTransition.fromJson(raw)
+    }
+
+    private suspend fun audioAnalysis(command: String, trackId: Long, source: AudioAnalysisSource): String? {
+        val args = jsonObject("trackId" to trackId, "url" to source.url)
+        source.path?.let { args.put("path", it) }
+        if (source.cacheOnly) return audioCachedResult(command, args.put("cacheOnly", true))
+        return try {
+            withTimeout(DEFAULT_CALL_TIMEOUT_MS) {
+                awaitAudioAnalysis(command = command, trackId = trackId, args = args, audioKey = source.path.orEmpty())
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw RustBridgeException(command, "timeout after ${DEFAULT_CALL_TIMEOUT_MS / 1000}s")
+        }
+    }
+
+    /**
+     * 只查 Rust 已缓存的分析/渲染结果（读一个 JSON 文件）：不进串行分析队列排在整曲解码后面，
+     * 也不与真正的分析请求合并。未命中返回 null。
+     */
+    private suspend fun audioCachedResult(command: String, args: JSONObject): String? {
+        val requestId = "cached-${nextAudioRequestId.incrementAndGet()}"
+        return callRaw(command, JSONObject(args.toString()).put("requestId", requestId))
+            .takeUnless { it.trim() == "null" }
+    }
+
+    /**
+     * 特征与结构分析共用一个串行执行器；同一命令 + 曲目 + 音频文件的并发请求合并为一次 native 调用。
+     * [audioKey] 是本次的临时音频路径：合并只发生在共用同一文件（同一份租约）的调用方之间，
+     * 否则先到者的租约释放、文件删除后，合并请求会退回按 url 重下。不同文件的请求串行执行，
+     * 后一个直接命中 Rust 已写下的结果缓存。
+     */
+    private suspend fun awaitAudioAnalysis(
+        command: String,
+        trackId: Long,
+        args: JSONObject,
+        audioKey: String,
+        maxWorkMs: Long = DEFAULT_CALL_TIMEOUT_MS,
+    ): String =
         suspendCancellableCoroutine { continuation ->
+            val key = "$command:$trackId:$audioKey"
             val (request, created) = synchronized(audioFeatureRequests) {
-                val existing = audioFeatureRequests[trackId]
+                val existing = audioFeatureRequests[key]
                 val request = if (existing != null && !existing.finished.get() && !existing.cancelled.get()) {
                     existing
                 } else {
                     AudioFeatureRequest(
-                        trackId = trackId,
+                        key = key,
+                        command = command,
                         requestId = "audio-$trackId-${nextAudioRequestId.incrementAndGet()}",
-                        args = JSONObject(args.toString()).put("maxWorkMs", DEFAULT_CALL_TIMEOUT_MS),
+                        args = JSONObject(args.toString()).put("maxWorkMs", maxWorkMs),
                     ).also { created ->
-                        audioFeatureRequests[trackId] = created
+                        audioFeatureRequests[key] = created
                     }
                 }
                 request.waiters.incrementAndGet()
                 request to (request !== existing)
             }
-            if (created) audioFeatureExecutor.execute { runAudioFeatureRequest(request) }
+            if (created) {
+                val executor = if (command == "audio_render_splice" && args.optBoolean("bridgeOnly"))
+                    playbackSpliceExecutor else audioFeatureExecutor
+                executor.execute { runAudioFeatureRequest(request) }
+            }
 
             continuation.invokeOnCancellation { releaseAudioFeatureWaiter(request) }
             request.result.whenComplete { raw, error ->
@@ -498,23 +653,23 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
             }
         }
         if (!shouldRun) {
-            request.result.completeExceptionally(RustBridgeException("audio_get_features", "cancelled"))
+            request.result.completeExceptionally(RustBridgeException(request.command, "cancelled"))
             request.finished.set(true)
             return
         }
         val outcome = runCatching {
             validateRawResponse(
-                "audio_get_features",
+                request.command,
                 invokeNative(
-                    "audio_get_features",
+                    request.command,
                     request.args.put("requestId", request.requestId).toString(),
                 ),
             )
         }
         request.finished.set(true)
         synchronized(audioFeatureRequests) {
-            if (audioFeatureRequests[request.trackId] === request) {
-                audioFeatureRequests.remove(request.trackId)
+            if (audioFeatureRequests[request.key] === request) {
+                audioFeatureRequests.remove(request.key)
             }
         }
         outcome.fold(request.result::complete, request.result::completeExceptionally)
@@ -526,8 +681,8 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
             if (remaining != 0 || request.finished.get() || !request.cancelled.compareAndSet(false, true)) {
                 false
             } else {
-                if (audioFeatureRequests[request.trackId] === request) {
-                    audioFeatureRequests.remove(request.trackId)
+                if (audioFeatureRequests[request.key] === request) {
+                    audioFeatureRequests.remove(request.key)
                 }
                 request.started.get()
             }
@@ -535,12 +690,50 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         if (shouldCancel) {
             // This command only flips an atomic flag under a short registry lock;
             // it performs no I/O. Never queue cancellation behind slow search/AI calls.
-            runCatching {
-                invokeNative(
-                    "audio_cancel_features",
-                    jsonObject("requestId" to request.requestId).toString(),
-                )
-            }
+            cancelAudioRequest(request.requestId)
+        }
+    }
+
+    private fun cancelAudioRequest(requestId: String) {
+        runCatching {
+            invokeNative("audio_cancel_features", jsonObject("requestId" to requestId).toString())
+        }
+    }
+
+    // Tool calls get their own slots. Cancelling an AI waiter never holds the chat queue
+    // until native returns, and running requests still have the Rust HTTP deadline.
+    private suspend fun callAiRaw(
+        command: String,
+        args: JSONObject,
+        executor: ThreadPoolExecutor,
+        onText: ((String) -> Unit)? = null,
+    ): String {
+        val requestId = nextAiRequestId.incrementAndGet()
+        args.put("_pipoRequestId", requestId)
+        val tools = args.optJSONArray("tools")
+        val webSearch = tools != null && (0 until tools.length()).any {
+            tools.optJSONObject(it)?.optString("type") == "web_search"
+        }
+        val compaction = args.optJSONArray("messages")?.optJSONObject(0)?.let {
+            it.optString("role") == "system" && it.optBoolean("_pipo_context_compaction")
+        } == true && args.optJSONArray("tools")?.length() == 0
+        val timeoutMs = when {
+            compaction || webSearch -> AiRequestPolicy.LONG_BRIDGE_TIMEOUT_MS
+            else -> AiRequestPolicy.CHAT_BRIDGE_TIMEOUT_MS
+        }
+        // Interactive tool calls and their compaction must not queue behind DJ batch analysis.
+        val requestExecutor = if (command == "ai_chat_tools" && (onText != null || compaction))
+            interactiveToolChatReadExecutor else executor
+        return withTimeoutOrNull(timeoutMs) {
+            awaitCancellableRead(command, args.toString(), requestExecutor, onText)
+        } ?: run {
+            // A waiter deadline can expire before native returns its snapshot.
+            // Do not attribute this request to a cached or subsequently selected model.
+            DiagnosticsLogStore.record(
+                "ai_agent", "bridge_ai_wait_timeout",
+                mapOf("stage" to command, "requestId" to requestId, "bridgeTimeoutMs" to timeoutMs),
+            )
+            throw RustBridgeException(command, "timeout after ${timeoutMs / 1000}s")
         }
     }
 
@@ -553,14 +746,13 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         // 搜索、资料库水合与单曲成员确认分别限制并发/排队；只读取消不占住播放与账号的 bridge 池。
         // 音频分析改由 awaitAudioFeatures 单独调度，并通过专用原子标记传播取消。
         //
-        // 默认 30s 是按网易 API 估的(正常 RTT < 2s)。AI chat/tools 的 Rust 硬超时
-        // 是 24s；embedding 仍保留 60s。Kotlin 分别多留 3/5s，让 Rust 先收口，
-        // 避免 Kotlin 提前取消 JNI 协程后留下仍在网络中的 zombie bridge 线程。
+        // 默认 30s 是按网易 API 估的(正常 RTT < 2s)。Embedding 的 Rust 超时为 60s，
+        // Kotlin 多留 5s，让 Rust 先收口。
         return try {
             withTimeout(timeoutMs) {
-                if (command in CANCELLABLE_CATALOG_READS) awaitCatalogRead(command, args.toString(), catalogReadExecutor)
-                else if (command == "netease_playlist_track_ids") awaitCatalogRead(command, args.toString(), membershipReadExecutor)
-                else if (command in CANCELLABLE_LIBRARY_READS) awaitCatalogRead(command, args.toString(), libraryReadExecutor)
+                if (command in CANCELLABLE_CATALOG_READS) awaitCancellableRead(command, args.toString(), catalogReadExecutor)
+                else if (command == "netease_playlist_track_ids") awaitCancellableRead(command, args.toString(), membershipReadExecutor)
+                else if (command in CANCELLABLE_LIBRARY_READS) awaitCancellableRead(command, args.toString(), libraryReadExecutor)
                 else withContext(bridgeDispatcher) {
                     validateRawResponse(command, invokeNative(command, args.toString()))
                 }
@@ -576,13 +768,25 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
      * HTTP deadlines on bounded executors. Multi-request hydration may finish later,
      * but cannot keep a foreground coroutine (and its library/UI lock) waiting.
      * Account mutations, playback resolution and audio analysis retain their own owners. */
-    private suspend fun awaitCatalogRead(command: String, args: String, executor: ThreadPoolExecutor): String =
+    private suspend fun awaitCancellableRead(
+        command: String,
+        args: String,
+        executor: ThreadPoolExecutor,
+        onText: ((String) -> Unit)? = null,
+    ): String =
         suspendCancellableCoroutine { continuation ->
             val task = FutureTask<Unit> {
                 if (continuation.isActive) {
                     try {
-                        val raw = validateRawResponse(command, invokeNative(command, args))
-                        continuation.resume(raw)
+                        val raw = if (onText == null) {
+                            invokeNative(command, args)
+                        } else {
+                            invokeToolChatNative(args, Predicate { text ->
+                                if (continuation.isActive) onText(text)
+                                continuation.isActive
+                            })
+                        }
+                        continuation.resume(validateRawResponse(command, raw))
                     } catch (error: Exception) {
                         continuation.resumeWithException(error)
                     }
@@ -603,6 +807,31 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
         }
         if (trimmed.startsWith("{")) {
             val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val aiRequest = obj?.optJSONObject("_pipoAiRequest")
+            if (obj != null && aiRequest != null) {
+                val message = obj.optStringOrNull("error")
+                // Native labels come from the exact snapshot used for this request.
+                // Only copy explicit safe fields; never dump the envelope or args.
+                DiagnosticsLogStore.record(
+                    "ai_agent", "bridge_ai_request",
+                    mapOf(
+                        "stage" to command,
+                        "requestId" to aiRequest.optLongOrNull("requestId"),
+                        "metadataSource" to "native_request_snapshot",
+                        "provider" to aiRequest.optStringOrNull("provider"),
+                        "model" to aiRequest.optStringOrNull("model"),
+                        "protocol" to aiRequest.optStringOrNull("protocol"),
+                        "reasoningEffort" to aiRequest.optStringOrNull("reasoningEffort"),
+                        "nativeElapsedMs" to aiRequest.optLongOrNull("nativeElapsedMs"),
+                        "success" to message.isNullOrBlank(),
+                        "providerError" to message?.let { AiRequestPolicy.diagnostic(it, null) },
+                    ),
+                )
+                if (!message.isNullOrBlank()) throw RustBridgeException(command, message)
+                // JSONObject.get returns an unquoted String for ordinary chat.
+                val result = obj.get("result")
+                return if (result is String) JSONObject.quote(result) else result.toString()
+            }
             // 显式 error 字段 → bridge 层传上来的错误(不是网易业务码)
             val message = obj?.optStringOrNull("error")
             if (!message.isNullOrBlank()) {
@@ -613,6 +842,7 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
     }
 
     private external fun invokeNative(command: String, argsJson: String): String
+    private external fun invokeToolChatNative(argsJson: String, onText: Predicate<String>): String
 
     private fun callInit(appDataDir: String) {
         invokeNative("bridge_init", jsonObject("appDataDir" to appDataDir).toString())
@@ -640,18 +870,37 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
             3, 3, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(12),
             { task -> Thread(task, "pipo-catalog-read").apply { isDaemon = true } },
         )
+        private val toolChatReadExecutor = ThreadPoolExecutor(
+            2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2),
+            { task -> Thread(task, "pipo-ai-tools").apply { isDaemon = true } },
+        )
+        private val interactiveToolChatReadExecutor = ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(1),
+            { task -> Thread(task, "pipo-ai-interactive").apply { isDaemon = true } },
+        )
+        private val chatReadExecutor = ThreadPoolExecutor(
+            2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2),
+            { task -> Thread(task, "pipo-ai-chat").apply { isDaemon = true } },
+        )
+        private val nextAiRequestId = AtomicLong(0)
         private const val DEFAULT_CALL_TIMEOUT_MS = 30_000L
+        /** 拼接渲染要解码并写完整首下一首。 */
+        private const val SPLICE_CALL_TIMEOUT_MS = 90_000L
+        /** 窗口解码可能要先把整首歌下载进缓存。 */
+        private const val DECODE_WINDOW_TIMEOUT_MS = 75_000L
+        private const val STEM_EDIT_TIMEOUT_MS = 20_000L
 
-        /** Chat/tools: Rust 硬超时 24s，Kotlin 留 27s 等 Rust 收口。 */
-        private const val AI_CHAT_CALL_TIMEOUT_MS = 27_000L
         /** Embedding 可批处理较大输入；Rust 60s，Kotlin 留 65s。 */
         private const val AI_EMBED_CALL_TIMEOUT_MS = 65_000L
 
         private val audioFeatureExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "pipo-audio-analysis").apply { isDaemon = true }
         }
+        private val playbackSpliceExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "pipo-playback-splice").apply { isDaemon = true }
+        }
 
-        private val audioFeatureRequests = HashMap<Long, AudioFeatureRequest>()
+        private val audioFeatureRequests = HashMap<String, AudioFeatureRequest>()
         private val nextAudioRequestId = AtomicLong(0)
 
         private const val BRIDGE_PARALLELISM = 6
@@ -666,7 +915,8 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
     }
 
     private class AudioFeatureRequest(
-        val trackId: Long,
+        val key: String,
+        val command: String,
         val requestId: String,
         val args: JSONObject,
         val result: CompletableFuture<String> = CompletableFuture(),
@@ -677,7 +927,8 @@ class JsonRustPipoBridge(appDataDir: String? = null) : RustPipoBridge {
     )
 }
 
-class RustBridgeException(command: String, message: String) : RuntimeException("$command: $message")
+class RustBridgeException(val command: String, message: String, val retryable: Boolean = false) :
+    RuntimeException("$command: $message")
 
 internal object LrcParser {
     private val stamp = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]""")
@@ -701,8 +952,14 @@ internal object LrcParser {
             }
         }.sortedBy { it.startMs }.toList()
 
+        // 同一拍的两行应一起持续到下一个不同的时间戳。
+        var nextIndex = 0
         return points.mapIndexed { index, line ->
-            val next = points.getOrNull(index + 1)?.startMs
+            if (nextIndex <= index) {
+                nextIndex = index + 1
+                while (nextIndex < points.size && points[nextIndex].startMs == line.startMs) nextIndex++
+            }
+            val next = points.getOrNull(nextIndex)?.startMs
             line.copy(durationMs = ((next ?: (line.startMs + 3200L)) - line.startMs).coerceAtLeast(500L))
         }
     }
@@ -725,54 +982,33 @@ private fun splitEmbeddedTranslationLines(
     lines: List<PipoLyricLine>,
     translationLines: List<PipoLyricLine>,
 ): EmbeddedTranslationSplit {
-    if (
-        lines.size < MIN_EMBEDDED_TRANSLATION_LINES * 2 ||
-        translationLines.size < MIN_EMBEDDED_TRANSLATION_LINES
-    ) {
-        return EmbeddedTranslationSplit(lines)
+    if (lines.size < 2) return EmbeddedTranslationSplit(lines)
+    // 只拆实际成对的双语行。整首混唱两种语言，不能仅凭行数相近删掉其中一种语言。
+    val pairs = lines.groupBy { it.startMs }.values.filter { group ->
+        group.size == 2 && group.none { LyricSingerLabels.isSingerHeading(it.text) }
     }
-
-    val translationBucket = dominantLanguageBucket(translationLines) ?: return EmbeddedTranslationSplit(lines)
-    val translationBucketCount = translationLines.count { languageBucketForText(it.text) == translationBucket }
-    if (translationBucketCount < MIN_EMBEDDED_TRANSLATION_LINES) return EmbeddedTranslationSplit(lines)
-
-    val primaryBuckets = lines.map { languageBucketForText(it.text) }
-    val embeddedIndices = primaryBuckets
-        .mapIndexedNotNull { index, bucket -> if (bucket == translationBucket) index else null }
-    val embeddedCount = embeddedIndices.size
-    val otherRenderableCount = primaryBuckets.count { it != null && it != translationBucket }
-    if (embeddedCount < MIN_EMBEDDED_TRANSLATION_LINES || otherRenderableCount < MIN_EMBEDDED_TRANSLATION_LINES) {
-        return EmbeddedTranslationSplit(lines)
+    if (pairs.isEmpty()) return EmbeddedTranslationSplit(lines)
+    val known = translationLines.groupBy { it.text.trim() }
+    val embedded = mutableSetOf<PipoLyricLine>()
+    val bilingual = mutableListOf<PipoLyricLine>()
+    for (pair in pairs) {
+        val confirmed = pair.singleOrNull { line ->
+            known[line.text.trim()].orEmpty().any { kotlin.math.abs(it.startMs - line.startMs) <= 200L }
+        }
+        if (confirmed != null) {
+            embedded += confirmed
+            continue
+        }
+        val first = languageBucketForText(pair[0].text) ?: continue
+        val second = languageBucketForText(pair[1].text) ?: continue
+        if (first != LyricLanguageBucket.Cjk && second == LyricLanguageBucket.Cjk) bilingual += pair[1]
     }
-
-    val embeddedRatio = embeddedCount.toFloat() / lines.size.toFloat()
-    if (embeddedRatio !in EMBEDDED_TRANSLATION_MIN_RATIO..EMBEDDED_TRANSLATION_MAX_RATIO) {
-        return EmbeddedTranslationSplit(lines)
+    // 无独立译文时，只接收反复出现的“外文原文 + 同拍中文译文”结构。
+    if (bilingual.size >= MIN_EMBEDDED_TRANSLATION_LINES && bilingual.size * 4 >= lines.size) {
+        embedded.addAll(bilingual)
     }
-
-    val allowedDelta = maxOf(
-        MIN_EMBEDDED_TRANSLATION_COUNT_DELTA,
-        (translationBucketCount * EMBEDDED_TRANSLATION_COUNT_DELTA_RATIO).toInt(),
-    )
-    if (kotlin.math.abs(embeddedCount - translationBucketCount) > allowedDelta) {
-        return EmbeddedTranslationSplit(lines)
-    }
-
-    val drop = embeddedIndices.toHashSet()
-    return EmbeddedTranslationSplit(
-        primaryLines = lines.filterIndexed { index, _ -> index !in drop },
-        embeddedTranslationLines = lines.filterIndexed { index, _ -> index in drop },
-    )
-}
-
-private fun dominantLanguageBucket(lines: List<PipoLyricLine>): LyricLanguageBucket? {
-    return lines
-        .asSequence()
-        .mapNotNull { languageBucketForText(it.text) }
-        .groupingBy { it }
-        .eachCount()
-        .maxByOrNull { it.value }
-        ?.key
+    if (embedded.isEmpty()) return EmbeddedTranslationSplit(lines)
+    return EmbeddedTranslationSplit(lines.filterNot { it in embedded }, lines.filter { it in embedded })
 }
 
 private fun languageBucketForText(text: String): LyricLanguageBucket? {
@@ -810,76 +1046,24 @@ private fun attachTranslationLines(
     translationLines: List<PipoLyricLine>,
 ): List<PipoLyricLine> {
     if (primaryLines.isEmpty() || translationLines.isEmpty()) return primaryLines
-    val attached = List(primaryLines.size) { mutableListOf<PipoLyricLine>() }
-    var minHostIndex = 0
-    translationLines
-        .asSequence()
-        .filter { it.text.isNotBlank() }
-        .forEach { translation ->
-            val hostIndex = findTranslationHostIndex(translation, primaryLines, minHostIndex)
-            if (hostIndex >= 0) {
-                val normalizedTranslation = translation.copy(
-                    text = translation.text.trim(),
-                    chars = emptyList(),
-                    timing = PipoLyricTiming.Line,
-                    companionLines = emptyList(),
-                    role = PipoLyricRole.Translation,
-                )
-                if (attached[hostIndex].none { it.text == normalizedTranslation.text }) {
-                    attached[hostIndex].add(normalizedTranslation)
-                    minHostIndex = (hostIndex + 1).coerceAtMost(primaryLines.lastIndex)
-                }
-            }
-        }
-
-    return primaryLines.mapIndexed { index, line ->
-        val translations = attached[index].take(MAX_TRANSLATION_LINES_PER_PRIMARY)
-        if (translations.isEmpty()) line else line.copy(companionLines = line.companionLines + translations)
+    val translations = translationLines.distinctBy { it.startMs to it.text.trim() }
+    return primaryLines.map { line ->
+        if (OnlineLyricSupport.hasTranslation(line)) return@map line
+        val match = OnlineLyricSupport.nearestLine(translations, line.startMs, TRANSLATION_MAX_START_DISTANCE_MS)
+            ?: return@map line
+        if (OnlineLyricSupport.nearestLine(primaryLines, match.startMs, TRANSLATION_MAX_START_DISTANCE_MS) !== line ||
+            match.text.trim() == line.text.trim()
+        ) return@map line
+        val translated = PipoLyricLine(
+            line.startMs, line.durationMs, match.text.trim(), role = PipoLyricRole.Translation, alignment = line.alignment,
+        )
+        line.copy(companionLines = line.companionLines + translated)
     }
 }
 
-private fun findTranslationHostIndex(
-    translation: PipoLyricLine,
-    primaryLines: List<PipoLyricLine>,
-    minIndex: Int,
-): Int {
-    val translationStart = translation.startMs
-    var bestIndex = -1
-    var bestScore = Long.MIN_VALUE
-    primaryLines.forEachIndexed { index, primary ->
-        if (index < minIndex) return@forEachIndexed
-        val primaryStart = primary.startMs
-        val nextPrimaryStart = primaryLines.getOrNull(index + 1)?.startMs
-        val primaryEnd = nextPrimaryStart ?: (primaryStart + primary.durationMs.coerceAtLeast(1_200L))
-        val inHostWindow = translationStart >= primaryStart - TRANSLATION_HOST_LEAD_MS &&
-            translationStart < primaryEnd + TRANSLATION_HOST_TAIL_MS
-        val startDistance = kotlin.math.abs(translationStart - primaryStart)
-        if (!inHostWindow && startDistance > TRANSLATION_MAX_START_DISTANCE_MS) return@forEachIndexed
-
-        val score = if (inHostWindow) {
-            TRANSLATION_HOST_WINDOW_SCORE - startDistance
-        } else {
-            -startDistance
-        }
-        if (score > bestScore) {
-            bestScore = score
-            bestIndex = index
-        }
-    }
-    return bestIndex
-}
-
-private const val MAX_TRANSLATION_LINES_PER_PRIMARY = 1
-private const val TRANSLATION_HOST_LEAD_MS = 700L
-private const val TRANSLATION_HOST_TAIL_MS = 350L
 private const val TRANSLATION_MAX_START_DISTANCE_MS = 1_650L
-private const val TRANSLATION_HOST_WINDOW_SCORE = 10_000L
 private const val MIN_EMBEDDED_TRANSLATION_LINES = 4
 private const val MIN_LANGUAGE_BUCKET_CHARS = 2
-private const val MIN_EMBEDDED_TRANSLATION_COUNT_DELTA = 4
-private const val EMBEDDED_TRANSLATION_COUNT_DELTA_RATIO = 0.35f
-private const val EMBEDDED_TRANSLATION_MIN_RATIO = 0.25f
-private const val EMBEDDED_TRANSLATION_MAX_RATIO = 0.75f
 
 private fun jsonObject(vararg pairs: Pair<String, Any?>): JSONObject {
     val o = JSONObject()

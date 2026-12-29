@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -41,7 +41,7 @@ pub struct AudioSource {
 }
 
 /// 临时下载的文件在离开作用域时删除（含 `?` 提前返回与 panic 展开）；Kotlin 给的 path 不归这里删。
-struct AudioFile {
+pub(crate) struct AudioFile {
     path: PathBuf,
     temporary: bool,
 }
@@ -119,25 +119,30 @@ impl NativeAudioStore {
 
     pub async fn features_json(
         &self,
-        track_id: i64,
+        cache_track_id: Option<i64>,
         source: AudioSource,
         control: &analysis::AnalysisControl,
     ) -> Result<Value> {
         control.check("feature cache")?;
-        if let Some(features) = self.read_features(track_id)? {
-            return Ok(serde_json::to_value(features)?);
+        if let Some(track_id) = cache_track_id {
+            if let Some(features) = self.read_features(track_id)? {
+                return Ok(serde_json::to_value(features)?);
+            }
         }
         if source.cache_only {
             return Ok(Value::Null);
         }
 
+        let track_id = cache_track_id.unwrap_or_default();
         let audio_file = self.ensure_audio_file(track_id, &source, control).await?;
         let features_result = analysis::analyze_file_controlled(track_id, &audio_file.path, control)
             .with_context(|| format!("analyze audio features for track {track_id}"));
         drop(audio_file);
         let features = features_result?;
         control.check("feature cache write")?;
-        self.write_features(track_id, &features)?;
+        if let Some(track_id) = cache_track_id {
+            self.write_features(track_id, &features)?;
+        }
         Ok(serde_json::to_value(features)?)
     }
 
@@ -251,7 +256,7 @@ impl NativeAudioStore {
         Ok(serde_json::to_value(&result?)?)
     }
 
-    /// 解码一段 f32 LE 交错立体声窗口。显式指定分轨模型采样率时只返回实际解码到的帧。
+    /// 解码 f32 LE 交错立体声。分轨和 Studio 导出按实帧返回，其余保持定长窗口。
     pub async fn decode_window_json(
         &self,
         raw_args: Value,
@@ -264,6 +269,8 @@ impl NativeAudioStore {
             end_ms: f64,
             output_path: String,
             target_sample_rate: Option<u32>,
+            #[serde(default)]
+            actual_frames_only: bool,
         }
         let args: WindowArgs = serde_json::from_value(raw_args).context("parse window args")?;
         let file = self
@@ -277,31 +284,58 @@ impl NativeAudioStore {
         }
         let (samples, sample_rate) = match args.target_sample_rate {
             Some(target) => (
-                splice::decode_stem_window(
+                Some(splice::decode_stem_window(
                     &file.path, start_s, args.end_ms / 1000.0, args.deck.gapless, sample_rate, target, control,
-                )?,
+                )?),
                 target,
             ),
+            None if args.actual_frames_only => (None, sample_rate),
             None => (
-                render::decode_segment(&file.path, start_s, dur_s, args.deck.gapless, control)?,
+                Some(render::decode_segment(&file.path, start_s, dur_s, args.deck.gapless, control)?),
                 sample_rate,
             ),
         };
-        drop(file);
-        let output = std::path::Path::new(&args.output_path);
+        let output = Path::new(&args.output_path);
+        ensure_distinct_window_output(&file.path, output)?;
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for s in &samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(output, bytes).with_context(|| format!("write {}", output.display()))?;
+        use std::io::Write;
+        control.check("window write")?;
+        let path = output.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+        let handle = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context("create temporary window PCM")?;
+        let mut pending = AudioFile { path, temporary: true };
+        // Close the handle before replacing a previous window or dropping the cleanup guard.
+        let mut pcm = handle;
+        let frames = if let Some(samples) = samples {
+            let mut bytes = Vec::with_capacity(64 * 1024);
+            for block in samples.chunks(16 * 1024) {
+                control.check("window write")?;
+                bytes.clear();
+                for sample in block {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                pcm.write_all(&bytes).context("write window PCM")?;
+            }
+            samples.len() / 2
+        } else {
+            render::decode_pcm_window(&file.path, start_s, dur_s, args.deck.gapless, control, &mut pcm)?
+        };
+        pcm.flush().context("flush window PCM")?;
+        drop(pcm);
+        ensure_distinct_window_output(&file.path, output)?;
+        control.check("window publish")?;
+        std::fs::rename(&pending.path, output).context("publish window PCM")?;
+        pending.temporary = false;
         Ok(serde_json::json!({
             "path": args.output_path,
             "sampleRate": sample_rate,
             "channels": 2,
-            "frames": samples.len() / 2,
+            "frames": frames,
             "startMs": start_s * 1000.0,
         }))
     }
@@ -372,7 +406,16 @@ impl NativeAudioStore {
                 temporary: false,
             });
         }
-        let url = source.url.as_str();
+        self.download_audio_file(track_id, &source.url, None, control).await
+    }
+
+    pub(crate) async fn download_audio_file(
+        &self,
+        track_id: i64,
+        url: &str,
+        output: Option<PathBuf>,
+        control: &analysis::AnalysisControl,
+    ) -> Result<AudioFile> {
         if url.trim().is_empty() {
             return Err(anyhow!("missing audio source for track {track_id}"));
         }
@@ -387,27 +430,34 @@ impl NativeAudioStore {
             .with_context(|| format!("download audio {url}"))?
             .error_for_status()
             .with_context(|| format!("download audio status {url}"))?;
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let ext = infer_ext_from_url(url)
-            .or_else(|| content_type.as_deref().and_then(ext_from_content_type))
-            .unwrap_or_else(|| "bin".to_string());
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-        let tmp = self.tmp_dir.join(format!(
-            "{track_id}-{}.{ext}",
-            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        if let Err(error) = write_response_to_file(response, &tmp, control).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(error);
-        }
-        Ok(AudioFile {
-            path: tmp,
-            temporary: true,
-        })
+        let temporary = output.is_none();
+        let path = output.unwrap_or_else(|| {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let ext = infer_ext_from_url(url)
+                .or_else(|| content_type.and_then(ext_from_content_type))
+                .unwrap_or_else(|| "bin".to_string());
+            static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+            self.tmp_dir.join(format!(
+                "{track_id}-{}.{ext}",
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+            ))
+        });
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(temporary)
+            .truncate(temporary)
+            .create_new(!temporary)
+            .open(&path)
+            .await
+            .with_context(|| format!("create audio file {}", path.display()))?;
+        // Never remove an existing destination if the exclusive open failed.
+        let mut audio = AudioFile { path, temporary: true };
+        write_response_to_file(response, &mut file, &audio.path, control).await?;
+        audio.temporary = temporary;
+        Ok(audio)
     }
 
     fn read_features(&self, track_id: i64) -> Result<Option<analysis::Acoustics>> {
@@ -428,6 +478,25 @@ impl NativeAudioStore {
         std::fs::write(path, serde_json::to_vec_pretty(features)?)?;
         Ok(())
     }
+}
+
+fn ensure_distinct_window_output(input: &Path, output: &Path) -> Result<()> {
+    if !output.try_exists()? {
+        return Ok(());
+    }
+    if !output.is_file() || input.canonicalize()? == output.canonicalize()? {
+        return Err(anyhow!("window output must be a separate file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let source = input.metadata()?;
+        let target = output.metadata()?;
+        if source.dev() == target.dev() && source.ino() == target.ino() {
+            return Err(anyhow!("window output cannot replace input"));
+        }
+    }
+    Ok(())
 }
 
 fn clear_files(dir: &std::path::Path) -> std::io::Result<()> {
@@ -477,12 +546,10 @@ fn prune_renders(dir: &PathBuf, keep: usize) {
 
 async fn write_response_to_file(
     mut response: reqwest::Response,
+    file: &mut tokio::fs::File,
     path: &PathBuf,
     control: &analysis::AnalysisControl,
 ) -> Result<()> {
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .with_context(|| format!("create audio file {}", path.display()))?;
     loop {
         let Some(chunk) = await_cancellable(control, "download body", response.chunk())
             .await

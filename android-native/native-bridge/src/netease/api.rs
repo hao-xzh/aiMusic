@@ -159,19 +159,6 @@ impl NeteaseClient {
         }
     }
 
-    pub async fn user_playlists(&self, uid: i64, limit: i64) -> Result<Vec<PlaylistInfo>> {
-        let resp: UserPlaylistsResp = self
-            .weapi(
-                "user/playlist",
-                json!({ "uid": uid, "limit": limit, "offset": 0 }),
-            )
-            .await?;
-        if resp.code != 200 {
-            return Err(anyhow!("user_playlists code={}", resp.code));
-        }
-        Ok(resp.playlist)
-    }
-
     /// Android library consumers need the entire directory, not the first request-sized page.
     pub async fn user_playlists_complete(&self, uid: i64, page_size: i64) -> Result<Vec<PlaylistInfo>> {
         let page_size = page_size.clamp(1, 1000);
@@ -713,6 +700,7 @@ impl NeteaseClient {
         Ok(LyricData {
             lyric: resp.lrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             translation: resp.tlyric.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
+            ytlrc: resp.ytlrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             yrc: resp.yrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             instrumental: resp.nolyric,
             uncollected: resp.uncollected,
@@ -742,6 +730,7 @@ impl NeteaseClient {
         Ok(LyricData {
             lyric: resp.lrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             translation: resp.tlyric.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
+            ytlrc: resp.ytlrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             yrc: resp.yrc.and_then(|l| l.lyric).filter(|s| !s.is_empty()),
             instrumental: resp.nolyric,
             uncollected: resp.uncollected,

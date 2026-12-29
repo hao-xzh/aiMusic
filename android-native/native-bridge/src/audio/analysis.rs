@@ -52,13 +52,6 @@ impl AnalysisControl {
         }
     }
 
-    pub fn unbounded() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: None,
-        }
-    }
-
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -129,10 +122,6 @@ pub struct Acoustics {
 /// 主入口：从 cache 中取得的本地文件路径出发，跑完整分析。
 ///
 /// `path` 不需要符合特定扩展名；Symphonia 用 magic bytes + 扩展名混合 hint。
-pub fn analyze_file(track_id: i64, path: &Path) -> Result<Acoustics> {
-    analyze_file_controlled(track_id, path, &AnalysisControl::unbounded())
-}
-
 pub fn analyze_file_controlled(
     track_id: i64,
     path: &Path,

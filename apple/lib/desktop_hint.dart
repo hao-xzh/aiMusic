@@ -4,6 +4,45 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show PointerEnterEvent;
 import 'package:flutter/material.dart';
 
+import 'core.dart' show DesktopPalette, isDesktop;
+
+Widget desktopSettingsButton(
+  VoidCallback action, {
+  bool active = false,
+  double size = 40,
+}) => desktopDestination(
+  '设置',
+  Icons.settings_outlined,
+  action,
+  active: active,
+  size: size,
+);
+
+Widget desktopDestination(
+  String label,
+  IconData icon,
+  VoidCallback action, {
+  bool active = false,
+  double size = 40,
+}) => Semantics(
+  selected: active,
+  child: DesktopHint(
+    message: label,
+    excludeFromSemantics: true,
+    child: IconButton(
+      onPressed: action,
+      style: IconButton.styleFrom(
+        backgroundColor: active ? const Color(0xff3a4166) : null,
+        foregroundColor: active ? Colors.white : const Color(0xd9ffffff),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+        fixedSize: Size.square(size),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      icon: Icon(icon, size: 20, semanticLabel: label),
+    ),
+  ),
+);
+
 // A desktop tooltip can outlive the tab under the pointer. Keep the accessible
 // name on its button and paint only the floating label in the overlay, without
 // reparenting a semantics node across routes (flutter/flutter#187198).
@@ -50,6 +89,7 @@ class _DesktopHintState extends State<DesktopHint> {
         ancestor: overlay.context.findRenderObject(),
       );
       final message = widget.message;
+      final windows = defaultTargetPlatform == TargetPlatform.windows;
       _label = OverlayEntry(
         builder: (context) => IgnorePointer(
           child: ExcludeSemantics(
@@ -63,7 +103,12 @@ class _DesktopHintState extends State<DesktopHint> {
                 child: Container(
                   constraints: const BoxConstraints(maxWidth: 320),
                   decoration: BoxDecoration(
-                    color: const Color(0xeef7f7f7),
+                    color: windows
+                        ? DesktopPalette.panel
+                        : const Color(0xeef7f7f7),
+                    border: windows
+                        ? Border.all(color: DesktopPalette.line, width: .8)
+                        : null,
                     borderRadius: BorderRadius.circular(4),
                   ),
                   padding: const EdgeInsets.symmetric(
@@ -74,10 +119,13 @@ class _DesktopHintState extends State<DesktopHint> {
                     message,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       inherit: false,
-                      color: Color(0xff141414),
+                      color: windows
+                          ? DesktopPalette.paper
+                          : const Color(0xff141414),
                       fontSize: 12,
+                      fontWeight: windows ? FontWeight.w500 : null,
                     ),
                   ),
                 ),
@@ -104,7 +152,7 @@ class _DesktopHintState extends State<DesktopHint> {
 
   @override
   Widget build(BuildContext context) {
-    if (defaultTargetPlatform != TargetPlatform.macOS || kIsWeb) {
+    if (!isDesktop || kIsWeb) {
       return Tooltip(
         message: widget.message,
         excludeFromSemantics: widget.excludeFromSemantics,

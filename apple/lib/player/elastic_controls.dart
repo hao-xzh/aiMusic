@@ -178,7 +178,8 @@ class _ElasticProgressState extends State<_ElasticProgress>
       _pointer = null;
       _drag = null;
       _hover =
-          Rect.fromLTWH(0, 0, width, _elasticProgressHeight).contains(local)
+          event.kind != PointerDeviceKind.touch &&
+              Rect.fromLTWH(0, 0, width, _elasticProgressHeight).contains(local)
           ? fraction
           : null;
       _springAnchor = fraction;
@@ -224,8 +225,10 @@ class _ElasticProgressState extends State<_ElasticProgress>
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     return SizedBox(
       height: _elasticProgressHeight,
-      child: ValueListenableBuilder(
-        valueListenable: widget.app.clock,
+      child: ValueListenableBuilder<int>(
+        valueListenable: TickerMode.valuesOf(context).enabled
+            ? widget.app.clock
+            : AlwaysStoppedAnimation(widget.app.clock.value),
         builder: (context, position, _) {
           final duration = math.max(0, widget.app.durationMs);
           final enabled = duration > 0 && _timeline.track != null;

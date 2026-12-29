@@ -34,13 +34,15 @@ object YrcParser {
             val rest = line.substring(header.range.last + 1)
             val chars = mutableListOf<PipoLyricChar>()
             val tokenHeaders = tokenHeader.findAll(rest).toList()
+            val prefix = tokenHeaders.firstOrNull()?.let { rest.substring(0, it.range.first) }.orEmpty()
+                .takeIf { it.none(Char::isLetterOrDigit) || LyricSingerLabels.isSingerHeading(it) }.orEmpty()
             tokenHeaders.forEachIndexed { tokenIndex, m ->
                 val tokenStart = ((m.groupValues[1].toLongOrNull() ?: return@forEachIndexed) + offsetMs)
                     .coerceAtLeast(0L)
                 val tokenDur = m.groupValues[2].toLongOrNull() ?: return@forEachIndexed
                 val textStart = m.range.last + 1
                 val textEnd = tokenHeaders.getOrNull(tokenIndex + 1)?.range?.first ?: rest.length
-                val text = rest.substring(textStart, textEnd)
+                val text = (if (chars.isEmpty()) prefix else "") + rest.substring(textStart, textEnd)
                 if (text.isEmpty()) return@forEachIndexed
                 // 一个源时间头就是一个真实发音片段。中英混合或含空格的 token
                 // 也不能按字符组均分时间，否则会把估算时序误报为更细的逐字来源。
@@ -67,15 +69,10 @@ object YrcParser {
                 chars = mergedChars,
                 timing = PipoLyricTiming.Word,
             )
-            // 行尾括号和声（"主体 (oh baby)"）切成独立括号行，主体留在主行；
-            // 切出的括号行随后被 mergeSimultaneousYrcLines 当 ad-lib 归到主行的 companionLines。
-            val (mainLine, adlib) = splitTrailingAdlib(builtLine)
-            lines.add(mainLine)
-            if (adlib != null) lines.add(adlib)
+            lines.add(builtLine)
         }
-        lines.sortBy { it.startMs }
-
-        return mergeSimultaneousYrcLines(lines)
+        // 先让翻译按原始时间戳绑定，再与 QRC / KRC 一起处理歌手和和声。
+        return lines.sortedBy { it.startMs }
     }
 
     private fun parseOffsetMs(raw: String): Long {
@@ -85,63 +82,48 @@ object YrcParser {
     }
 }
 
-private fun mergeSimultaneousYrcLines(lines: List<PipoLyricLine>): List<PipoLyricLine> {
-    if (lines.size <= 1) return lines
-
-    val primaryLines = mutableListOf<PipoLyricLine>()
-    val duetLines = mutableListOf<PipoLyricLine>()
-    val companionCandidates = mutableListOf<PipoLyricLine>()
-    // YRC 没有 agent id，只能把同一时刻的不同文本视为多位演唱者。
-    // 记住每个 primary 后已经附加了几个同时歌手，让 2/3/4... 位依次右/左/右交替，
-    // 而不是三人及以上全部堆到右侧。
-    val simultaneousSingerCounts = mutableListOf<Int>()
-    for (line in lines) {
-        if (isParentheticalLine(line.text)) {
-            // 括号 ad-lib（"(yeah)" "(oh)"）= 和声，alignment 跟主行（默认 Start）。
-            companionCandidates.add(line)
-        } else {
-            val previousPrimary = primaryLines.lastOrNull()
-            if (
-                previousPrimary == null ||
-                kotlin.math.abs(line.startMs - previousPrimary.startMs) >= NEAR_SIMULTANEOUS_LINE_MS
-            ) {
-                primaryLines.add(line)
-                simultaneousSingerCounts.add(0)
-            } else if (!sameLyricText(line.text, previousPrimary.text)) {
-                // 同一时间戳附近出现第二条不同文本，网易 YRC 通常是在标副唱 / 对唱。
-                // 这类不是小号背景人声，而是第二演唱者主旋律：按 AMLL 的 duet line 处理，
-                // 保持完整字号并靠右；括号 ad-lib 才继续作为 Companion 小字显示。
-                val extraSingerIndex = simultaneousSingerCounts.lastOrNull() ?: 0
-                val alignment = if (extraSingerIndex % 2 == 0) {
-                    PipoLyricAlignment.End
-                } else {
-                    PipoLyricAlignment.Start
-                }
-                duetLines.add(line.copy(alignment = alignment))
-                simultaneousSingerCounts[simultaneousSingerCounts.lastIndex] = extraSingerIndex + 1
-            }
+/** 已绑定译文、已识别歌手的逐字歌词共用同一套声部规则。纯 LRC 不靠同时间戳猜测对唱。 */
+internal fun organizeTimedVocals(lines: List<PipoLyricLine>): List<PipoLyricLine> {
+    if (lines.none { it.chars.isNotEmpty() }) return lines
+    val primary = mutableListOf<PipoLyricLine>()
+    val backgrounds = mutableListOf<PipoLyricLine>()
+    var clusterStart = -1L
+    var nextSide = PipoLyricAlignment.Start
+    for (source in lines.sortedBy { it.startMs }) {
+        if (source.role != PipoLyricRole.Primary || source.chars.isEmpty()) {
+            primary += source
+            continue
         }
+        if (isParentheticalLine(source.text)) {
+            backgrounds += source
+            continue
+        }
+        // 源行内拆出的副唱有确定的归属，即使另一位主唱同时开唱也不再重新找宿主。
+        val (main, adlib) = splitTrailingAdlib(source)
+        var line = if (adlib == null) main else main.copy(companionLines = main.companionLines + adlib)
+        val first = clusterStart < 0 || line.startMs - clusterStart >= NEAR_SIMULTANEOUS_LINE_MS
+        if (first) {
+            clusterStart = line.startMs
+        } else if (!line.hasExplicitSinger && !sameLyricText(line.text, primary.last().text)) {
+            line = line.withAlignment(nextSide)
+        }
+        nextSide = if (line.alignment == PipoLyricAlignment.Start) PipoLyricAlignment.End else PipoLyricAlignment.Start
+        primary += line
     }
-    if (primaryLines.isEmpty()) return lines
-
-    val attached = List(primaryLines.size) { mutableListOf<PipoLyricLine>() }
+    if (primary.isEmpty()) return lines
     val orphans = mutableListOf<PipoLyricLine>()
-    for (companion in companionCandidates) {
-        val hostIndex = findCompanionHostIndex(companion, primaryLines)
-        if (hostIndex >= 0) {
-            attached[hostIndex].add(companion)
-        } else {
-            orphans.add(companion)
+    for (background in backgrounds) {
+        val index = findCompanionHostIndex(background, primary)
+        val host = primary.getOrNull(index)
+        if (host == null || host.companionLines.count { it.role == PipoLyricRole.Companion } >= MAX_COMPANION_LYRIC_LINES) {
+            orphans += background
+            continue
         }
+        val side = if (background.hasExplicitSinger) background.alignment else host.alignment
+        val companion = background.copy(role = PipoLyricRole.Companion).withAlignment(side)
+        primary[index] = host.copy(companionLines = host.companionLines + companion)
     }
-
-    return (primaryLines.mapIndexed { idx, line ->
-        val companions = attached[idx]
-            .sortedBy { audioStartMs(it) }
-            .take(MAX_COMPANION_LYRIC_LINES)
-            .map { it.copy(role = PipoLyricRole.Companion) }
-        if (companions.isEmpty()) line else line.copy(companionLines = line.companionLines + companions)
-    } + duetLines + orphans).sortedBy { it.startMs }
+    return (primary + orphans).sortedBy { it.startMs }
 }
 
 private fun findCompanionHostIndex(
@@ -155,18 +137,13 @@ private fun findCompanionHostIndex(
     primaryLines.forEachIndexed { idx, primary ->
         val primaryStart = audioStartMs(primary)
         val primaryEnd = audioEndMs(primary)
-        val nextPrimaryStart = primaryLines.getOrNull(idx + 1)?.let { audioStartMs(it) }
-        val hostWindowEnd = nextPrimaryStart?.let { nextStart ->
-            minOf(primaryEnd + COMPANION_HOST_SLOP_MS, nextStart - 1L)
-        } ?: (primaryEnd + COMPANION_HOST_SLOP_MS)
-        val overlap = minOf(companionEnd, hostWindowEnd) -
-            maxOf(companionStart, primaryStart - COMPANION_HOST_SLOP_MS)
+        val overlap = minOf(companionEnd, primaryEnd) - maxOf(companionStart, primaryStart)
+        // 不把停顿后单独唱的括号句压成上一行小字；有明确歌手时仍保留它的侧别。
         if (overlap <= 0L) return@forEachIndexed
-
-        val midpointDistance = kotlin.math.abs(
-            ((companionStart + companionEnd) / 2L) - ((primaryStart + hostWindowEnd) / 2L),
-        )
-        val score = overlap * 10L - midpointDistance
+        val sameSinger = companion.hasExplicitSinger && primary.hasExplicitSinger &&
+            companion.alignment == primary.alignment
+        val midpointDistance = kotlin.math.abs((companionStart + companionEnd - primaryStart - primaryEnd) / 2L)
+        val score = overlap * 10L - midpointDistance + if (sameSinger) 1_000L else 0L
         if (score > bestScore) {
             bestScore = score
             bestIndex = idx
@@ -191,16 +168,17 @@ private fun audioEndMs(line: PipoLyricLine): Long {
  *   - 整行括号（"(oh)"）→ open==0，不切，仍由 isParentheticalLine 当整行 ad-lib。
  *   - 行中括号（"la (la) la"）→ 右括号后还有内容，不切。
  * 只在原始时间片段边界拆分；同一片段横跨主体和和声时保留原行，不按文字比例估算时间。
- * 返回 companion 仍以 Primary 标记,
- * 由 mergeSimultaneousYrcLines 按括号识别后统一改成 Companion 并就近挂载。
  */
 private fun splitTrailingAdlib(line: PipoLyricLine): Pair<PipoLyricLine, PipoLyricLine?> {
-    val text = line.text
-    if (line.chars.isEmpty() || text.length < 4) return line to null
+    val tail = line.text.trimEnd()
+    if (line.chars.isEmpty() || tail.length < 4 || tail.last() !in "）)") {
+        return line to null
+    }
+    val text = line.chars.joinToString("") { it.text }
     val open = maxOf(text.lastIndexOf('('), text.lastIndexOf('（'))
     if (open <= 0) return line to null
     val close = maxOf(text.lastIndexOf(')'), text.lastIndexOf('）'))
-    if (close <= open) return line to null
+    if (close <= open || text.substring(open + 1, close).any { it in "（）()" }) return line to null
     // 右括号之后只允许空白，否则属于行中括号，不切。
     if (text.substring(close + 1).isNotBlank()) return line to null
     if (text.substring(0, open).isBlank()) return line to null
@@ -234,14 +212,18 @@ private fun splitTrailingAdlib(line: PipoLyricLine): Pair<PipoLyricLine, PipoLyr
 
     val compStart = compMerged.first().startMs
     val compEnd = compMerged.maxOf { it.startMs + it.durationMs }
-    val main = line.copy(text = mainText, chars = mainMerged)
+    val mainEnd = mainMerged.maxOf { it.startMs + it.durationMs }
+    val main = line.copy(
+        text = mainText.trim(), chars = mainMerged, durationMs = (mainEnd - line.startMs).coerceAtLeast(1L),
+    )
     val companion = PipoLyricLine(
         startMs = compStart,
         durationMs = (compEnd - compStart).coerceAtLeast(1L),
         text = compText,
         chars = compMerged,
         timing = PipoLyricTiming.Word,
-        role = PipoLyricRole.Primary,
+        role = PipoLyricRole.Companion,
+        alignment = line.alignment,
     )
     return main to companion
 }
@@ -569,6 +551,5 @@ fun PipoLyricChar.timingPartsOrSelf(): List<PipoLyricTimingPart> {
     }
 }
 
-private const val NEAR_SIMULTANEOUS_LINE_MS = 80L
+internal const val NEAR_SIMULTANEOUS_LINE_MS = 80L
 private const val MAX_COMPANION_LYRIC_LINES = 2
-private const val COMPANION_HOST_SLOP_MS = 650L

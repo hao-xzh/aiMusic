@@ -2,6 +2,7 @@ package app.pipo.nativeapp.data.agent.memory
 
 import android.content.Context
 import app.pipo.nativeapp.data.NativeTrack
+import app.pipo.nativeapp.data.NativeTrackJson
 import app.pipo.nativeapp.data.agent.domain.ActionExecutionResult
 import app.pipo.nativeapp.data.agent.domain.MusicTurnPlan
 import app.pipo.nativeapp.data.agent.domain.PlannedAction
@@ -12,47 +13,68 @@ import app.pipo.nativeapp.data.agent.runtime.AgentContextBuilder
 import org.json.JSONArray
 import org.json.JSONObject
 
-class AgentLedgerStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class AgentLedgerStore(context: Context, forMcp: Boolean = false) {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        if (forMcp) "${PREFS_NAME}_mcp" else PREFS_NAME, Context.MODE_PRIVATE,
+    )
 
     /** Only a failed, actually resolved favorite action may create this record. */
     data class PendingFavorite(
-        val originTurnId: String, val accountUserId: Long, val track: NativeTrack,
+        /** "provider:account" that owned [track]'s platform when the favorite failed. */
+        val originTurnId: String, val accountKey: String, val track: NativeTrack,
         val like: Boolean, val createdAtMs: Long,
     )
 
     @Synchronized
-    fun pendingFavorite(): PendingFavorite? = runCatching {
-        val obj = JSONObject(prefs.getString(KEY_PENDING_FAVORITE, null) ?: return@runCatching null)
-        val accountId = obj.getLong("accountUserId").takeIf { it > 0 } ?: return@runCatching null
-        val neteaseId = obj.getLong("neteaseId").takeIf { it > 0 } ?: return@runCatching null
+    fun pendingFavorite(conversationEpoch: Long? = null): PendingFavorite? = runCatching {
+        val obj = readPendingFavorite() ?: return@runCatching null
+        if (!belongsToConversation(obj, conversationEpoch)) return@runCatching null
         val turnId = obj.getString("originTurnId").takeIf { it.isNotBlank() } ?: return@runCatching null
-        PendingFavorite(turnId, accountId,
-            NativeTrack(obj.getString("trackId"), neteaseId, obj.getString("title"), obj.getString("artist"), "", ""),
-            obj.getBoolean("like"), obj.getLong("createdAtMs"))
+        // "track" keeps any provider's source; older records stored only a NetEase ID.
+        val track = obj.optJSONObject("track")?.let(NativeTrackJson::decode)?.takeIf { it.musicSource != null }
+            ?: obj.optLong("neteaseId").takeIf { it > 0 }?.let { neteaseId ->
+                NativeTrack(obj.getString("trackId"), neteaseId, obj.getString("title"), obj.getString("artist"), "", "")
+            }
+            ?: return@runCatching null
+        val accountKey = obj.optString("accountKey").takeIf { it.isNotBlank() }
+            ?: obj.optLong("accountUserId").takeIf { it > 0 }?.let { "netease:$it" }
+            ?: return@runCatching null
+        PendingFavorite(turnId, accountKey, track, obj.getBoolean("like"), obj.getLong("createdAtMs"))
     }.getOrNull()
 
-    @Synchronized
-    fun saveFailedFavorite(turnId: String, accountUserId: Long, track: NativeTrack, like: Boolean) {
-        val id = track.neteaseId?.takeIf { it > 0 } ?: return
-        if (accountUserId <= 0) return
-        val obj = JSONObject().put("originTurnId", turnId).put("accountUserId", accountUserId)
-            .put("trackId", track.id).put("neteaseId", id)
+    fun saveFailedFavorite(turnId: String, accountKey: String, track: NativeTrack, like: Boolean, conversationEpoch: Long? = null) {
+        if (track.musicSource == null || accountKey.isBlank()) return
+        val obj = JSONObject().put("originTurnId", turnId).put("accountKey", accountKey)
+            .put("trackId", track.id).put("track", NativeTrackJson.encode(track))
             .put("title", track.title.take(160)).put("artist", track.artist.take(160))
             .put("like", like).put("createdAtMs", System.currentTimeMillis())
-        prefs.edit().putString(KEY_PENDING_FAVORITE, obj.toString()).apply()
+            .put(KEY_CONVERSATION_EPOCH, conversationEpoch)
+        synchronized(favoriteLock) {
+            prefs.edit().putString(KEY_PENDING_FAVORITE, obj.toString()).apply()
+        }
     }
 
-    @Synchronized
-    fun clearFavoriteRetry() { prefs.edit().remove(KEY_PENDING_FAVORITE).apply() }
+    fun clearFavoriteRetry(conversationEpoch: Long? = null) {
+        synchronized(favoriteLock) {
+            if (conversationEpoch != null && readPendingFavorite()?.let { belongsToConversation(it, conversationEpoch) } != true) return
+            prefs.edit().remove(KEY_PENDING_FAVORITE).apply()
+        }
+    }
+
+    private fun readPendingFavorite(): JSONObject? =
+        prefs.getString(KEY_PENDING_FAVORITE, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    private fun belongsToConversation(obj: JSONObject, epoch: Long?): Boolean =
+        epoch == null || obj.optLong(KEY_CONVERSATION_EPOCH, 0L) == epoch
 
     @Synchronized
-    fun recent(limit: Int = 5): List<LedgerEntry> {
+    fun recent(limit: Int = 5, conversationEpoch: Long? = null): List<LedgerEntry> {
         val arr = readEntries()
         val out = ArrayList<LedgerEntry>()
         val start = (arr.length() - MAX_ENTRIES).coerceAtLeast(0)
         for (i in start until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
+            if (!belongsToConversation(obj, conversationEpoch)) continue
             val success = obj.optBoolean("success", false)
             out.add(
                 LedgerEntry(
@@ -78,6 +100,7 @@ class AgentLedgerStore(context: Context) {
         validation: QueueValidation,
         results: List<ActionExecutionResult>,
         finalReply: String,
+        conversationEpoch: Long? = null,
     ) {
         val arr = readEntries()
         val firstTracks = results.flatMap { it.tracks }.take(6)
@@ -93,6 +116,7 @@ class AgentLedgerStore(context: Context) {
             .put("execution", bounded(describeExecution(results), MAX_EXECUTION_CHARS))
             .put("firstTracks", writeTracks(firstTracks))
             .put("tsMs", System.currentTimeMillis())
+            .put(KEY_CONVERSATION_EPOCH, conversationEpoch)
         arr.put(obj)
         val trimmed = JSONArray()
         val start = (arr.length() - MAX_ENTRIES).coerceAtLeast(0)
@@ -102,23 +126,30 @@ class AgentLedgerStore(context: Context) {
 
     /** A canonical, goal-only request that can safely be carried to a later successful queue turn. */
     @Synchronized
-    fun activeListeningRequest(): String =
-        AgentListeningRequestCodec.canonicalize(prefs.getString(KEY_ACTIVE_LISTENING_REQUEST, "").orEmpty()).orEmpty()
+    fun activeListeningRequest(conversationEpoch: Long? = null): String {
+        val values = prefs.all
+        val storedEpoch = values[KEY_ACTIVE_LISTENING_EPOCH] as? Long ?: 0L
+        if (conversationEpoch != null && conversationEpoch != storedEpoch) return ""
+        return AgentListeningRequestCodec.canonicalize((values[KEY_ACTIVE_LISTENING_REQUEST] as? String).orEmpty()).orEmpty()
+    }
 
     /**
      * Stores only the codec's MusicGoal-shaped subset. Invalid, oversized, secret-like or
      * instruction-bearing data is rejected and never replaces the last valid request.
      */
     @Synchronized
-    fun saveListeningRequest(requestJson: String): Boolean {
+    fun saveListeningRequest(requestJson: String, conversationEpoch: Long? = null): Boolean {
         val canonical = AgentListeningRequestCodec.canonicalize(requestJson) ?: return false
-        prefs.edit().putString(KEY_ACTIVE_LISTENING_REQUEST, canonical).apply()
+        val edit = prefs.edit().putString(KEY_ACTIVE_LISTENING_REQUEST, canonical)
+        if (conversationEpoch == null) edit.remove(KEY_ACTIVE_LISTENING_EPOCH)
+        else edit.putLong(KEY_ACTIVE_LISTENING_EPOCH, conversationEpoch)
+        edit.apply()
         return true
     }
 
     @Synchronized
     fun clearListeningRequest() {
-        prefs.edit().remove(KEY_ACTIVE_LISTENING_REQUEST).apply()
+        prefs.edit().remove(KEY_ACTIVE_LISTENING_REQUEST).remove(KEY_ACTIVE_LISTENING_EPOCH).apply()
     }
 
     data class LedgerEntry(
@@ -233,7 +264,10 @@ class AgentLedgerStore(context: Context) {
         const val PREFS_NAME = "claudio_agent_ledger"
         const val KEY_ENTRIES = "entries"
         const val KEY_ACTIVE_LISTENING_REQUEST = "active_listening_request"
+        private const val KEY_ACTIVE_LISTENING_EPOCH = "active_listening_epoch"
+        private const val KEY_CONVERSATION_EPOCH = "conversationEpoch"
         private const val KEY_PENDING_FAVORITE = "pending_favorite_v1"
+        private val favoriteLock = Any()
         const val MAX_ENTRIES = 8
         private const val MAX_TURN_ID_CHARS = 100
         private const val MAX_USER_TEXT_CHARS = 240

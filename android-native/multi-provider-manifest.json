@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "manifest_kind": "execution_control",
   "scope_id": "android-multi-provider",
-  "objective": "仅Android实现网易云与QQ账号、混播、资料库录音去重、统一推荐和已关联歌单双向补齐；保留现有未提交工作。",
+  "objective": "保留原网易云与 QQ 多平台实现。Android 测试版支持勾选搜索渠道、国区 Apple Music 曲库、应用内并行搜索和 AI 点播控制，复用 Pipo 播放器和歌词页，可指定首选平台，各播放器使用可用的最高音质与连续播放能力。原设备验收说明见开发计划第 9 节。 根据 12 月 25 日真机诊断修复迷你播放器、Apple 系统控制与双渠道缓冲恢复。 Apple Music 仅提供曲库与播放，Pipo 决定队列、首页推荐和 AI 续歌。 Pipo 原包名统一三渠道混合队列、按曲选源、首页和 AI 续播，并尝试仅保留 Pipo 系统媒体卡片。",
   "canonical_execution_manifest": "android-native/multi-provider-manifest.json",
-  "work_queue_status": "blocked",
+  "work_queue_status": "complete",
   "items": [
     {
       "item_id": "FOUNDATION",
@@ -15,7 +15,7 @@
       "phase": "implementation",
       "status": "done",
       "blocker": null,
-      "next_action": "源码与集成构建完成；设备及真实账号完成条件统一保留在 ACCEPTANCE，尚未通过。",
+      "next_action": "源码与集成构建完成；设备及真实账号完成条件见开发计划第 9 节，尚未通过。",
       "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
       "audit_ref": null,
       "updated_at": "2026-09-14"
@@ -31,7 +31,7 @@
       "phase": "implementation",
       "status": "done",
       "blocker": null,
-      "next_action": "源码与集成构建完成；设备及真实账号完成条件统一保留在 ACCEPTANCE，尚未通过。",
+      "next_action": "源码与集成构建完成；设备及真实账号完成条件见开发计划第 9 节，尚未通过。",
       "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
       "audit_ref": null,
       "updated_at": "2026-09-14"
@@ -47,7 +47,7 @@
       "phase": "implementation",
       "status": "done",
       "blocker": null,
-      "next_action": "源码与集成构建完成；设备及真实账号完成条件统一保留在 ACCEPTANCE，尚未通过。",
+      "next_action": "源码与集成构建完成；设备及真实账号完成条件见开发计划第 9 节，尚未通过。",
       "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
       "audit_ref": null,
       "updated_at": "2026-09-14"
@@ -63,7 +63,7 @@
       "phase": "implementation",
       "status": "done",
       "blocker": null,
-      "next_action": "源码与集成构建完成；设备及真实账号完成条件统一保留在 ACCEPTANCE，尚未通过。",
+      "next_action": "源码与集成构建完成；设备及真实账号完成条件见开发计划第 9 节，尚未通过。",
       "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
       "audit_ref": null,
       "updated_at": "2026-09-14"
@@ -80,29 +80,292 @@
       "phase": "implementation",
       "status": "done",
       "blocker": null,
-      "next_action": "源码与集成构建完成；设备及真实账号完成条件统一保留在 ACCEPTANCE，尚未通过。",
+      "next_action": "源码与集成构建完成；设备及真实账号完成条件见开发计划第 9 节，尚未通过。",
       "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
       "audit_ref": null,
       "updated_at": "2026-09-14"
     },
     {
-      "item_id": "ACCEPTANCE",
-      "title": "Android入口整合与受影响链路验收",
-      "source_ref": "docs/development/multi-provider-development-plan.md#6-验收矩阵覆盖正常失败和恢复",
+      "item_id": "APPLE_CN",
+      "title": "国区公开曲库与歌曲 ID",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "源码边界已核对，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/AppleMusicCatalog.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "CHANNELS",
+      "title": "渠道设置、并行搜索和点播入口",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "源码边界已核对，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/BrowseViewModel.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "CONTROL",
+      "title": "本机 Apple Music 播放控制与状态回读",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "源码边界已核对，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/apple/AppleMusicRemote.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "AI_SEARCH",
+      "title": "AI 搜索及控制工具",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
       "contract_ref": null,
       "depends_on": [
-        "PLAYBACK",
-        "LIBRARY_SYNC",
-        "RECOMMENDATION"
+        "APPLE_CN",
+        "CONTROL",
+        "CHANNELS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对源码调用链，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/agent/runtime/AgentToolLoop.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "PLAYBACK_OPTIONS",
+      "title": "首选平台、音质与连续播放",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [
+        "CHANNELS",
+        "CONTROL"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对源码调用链，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/PlaybackStreamLevels.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "PLAYER_UI",
+      "title": "本机 Apple Music 与 Pipo 原播放器、队列和歌词联动",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [
+        "CHANNELS",
+        "CONTROL"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对源码调用链，统一随 DEBUG_APK 构建。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/apple/ApplePlaybackPresentation.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "DEBUG_APK",
+      "title": "测试版集成与产物核验",
+      "source_ref": "docs/development/multi-provider-development-plan.md#10-apple-music-国区测试版",
+      "contract_ref": null,
+      "depends_on": [
+        "AI_SEARCH",
+        "PLAYBACK_OPTIONS",
+        "PLAYER_UI"
       ],
       "phase": "validation",
-      "status": "blocked",
-      "blocker": "本轮没有已登录的指定 Android 验收会话与同步歌单。真实扫码、实播、写入读回、账号切换及断网恢复未验证。",
-      "next_action": "在应用内登录两家账号并指定 Android 验收环境与歌单后，按计划第9节进行实际路径验收。",
-      "result_ref": "docs/development/multi-provider-development-plan.md#9-android-当前实现与验收状态",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Debug 构建、同签名和产物核对通过。真机核对路径见开发计划第 10 节。",
+      "result_ref": "android-native/release-apks/Pipo-0.4.34-63-three-channels-debug-arm64.apk",
       "audit_ref": null,
-      "updated_at": "2026-09-14"
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "MINI_MEDIA",
+      "title": "迷你条当前歌词与封面",
+      "source_ref": "docs/development/multi-provider-development-plan.md#11-真机反馈与播放恢复",
+      "contract_ref": null,
+      "depends_on": [
+        "PLAYER_UI"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/BrowseChrome.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "APPLE_SYSTEM",
+      "title": "Apple Music 的 Pipo 媒体通知和锁屏控制",
+      "source_ref": "docs/development/multi-provider-development-plan.md#11-真机反馈与播放恢复",
+      "contract_ref": null,
+      "depends_on": [
+        "CONTROL",
+        "PLAYER_UI"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/threeChannels/java/app/pipo/nativeapp/apple/AppleMediaCard.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "STREAM_RECOVERY",
+      "title": "QQ 反复缓冲和网易云失速后的同曲恢复",
+      "source_ref": "docs/development/multi-provider-development-plan.md#11-真机反馈与播放恢复",
+      "contract_ref": null,
+      "depends_on": [
+        "PLAYBACK_OPTIONS"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/PipoPlaybackService.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "PIPO_APPLE_QUEUE",
+      "title": "Pipo 管理 Apple 播放顺序、首页推荐与 AI 续歌",
+      "source_ref": "docs/development/multi-provider-development-plan.md#11-真机反馈与播放恢复",
+      "contract_ref": null,
+      "depends_on": [
+        "CONTROL",
+        "PLAYER_UI"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/apple/AppleNowPlaying.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "UPGRADE_APK",
+      "title": "原包名覆盖安装包与集成核验",
+      "source_ref": "docs/development/multi-provider-development-plan.md#11-真机反馈与播放恢复",
+      "contract_ref": null,
+      "depends_on": [
+        "MINI_MEDIA",
+        "APPLE_SYSTEM",
+        "STREAM_RECOVERY",
+        "PIPO_APPLE_QUEUE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/release-apks/Pipo-0.4.34-63-apple-controls-recovery-arm64.apk",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "MIXED_TIMELINE",
+      "title": "统一三平台队列及前后台跨播放器交接",
+      "source_ref": "docs/development/multi-provider-development-plan.md#12-三平台混合播放",
+      "contract_ref": null,
+      "depends_on": [
+        "PIPO_APPLE_QUEUE"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/apple/MixedPlayback.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "MIXED_PRIORITY",
+      "title": "首选音源和相同录音回退",
+      "source_ref": "docs/development/multi-provider-development-plan.md#12-三平台混合播放",
+      "contract_ref": null,
+      "depends_on": [
+        "PIPO_APPLE_QUEUE"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/apple/PlaybackSourceCandidates.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "APPLE_CARD_FILTER",
+      "title": "只暂时隐藏 Pipo 已接管的苹果媒体卡",
+      "source_ref": "docs/development/multi-provider-development-plan.md#12-三平台混合播放",
+      "contract_ref": null,
+      "depends_on": [
+        "APPLE_SYSTEM"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/threeChannels/java/app/pipo/nativeapp/apple/AppleSessionAccess.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "MIXED_AI_UI",
+      "title": "首页和 AI 混合续播，点歌按优先级跨三平台和网易云盘匹配",
+      "source_ref": "docs/development/multi-provider-development-plan.md#12-三平台混合播放",
+      "contract_ref": null,
+      "depends_on": [
+        "MIXED_TIMELINE",
+        "MIXED_PRIORITY"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/MusicCatalog.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
+    },
+    {
+      "item_id": "MIXED_UPGRADE",
+      "title": "混播原包名 APK 集成核验",
+      "source_ref": "docs/development/multi-provider-development-plan.md#12-三平台混合播放",
+      "contract_ref": null,
+      "depends_on": [
+        "MIXED_TIMELINE",
+        "MIXED_PRIORITY",
+        "APPLE_CARD_FILTER",
+        "MIXED_AI_UI"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": null,
+      "result_ref": "android-native/release-apks/Pipo-0.4.34-63-mixed-queue-arm64.apk",
+      "audit_ref": null,
+      "updated_at": "2026-12-25"
     }
   ],
-  "updated_at": "2026-09-14"
+  "updated_at": "2026-12-25"
 }

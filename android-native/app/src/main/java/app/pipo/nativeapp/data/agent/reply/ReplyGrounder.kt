@@ -40,6 +40,8 @@ class ReplyGrounder(
         conversation: PetMemory.ConversationContext = PetMemory.ConversationContext(),
         currentTrackBeforeAction: NativeTrack? = null,
         earlierReplies: List<String> = emptyList(),
+        moment: String = "",
+        trackNotes: List<String> = emptyList(),
     ): String {
         if (plan.actions.size == 1 && plan.actions.first() is PlannedAction.Say) {
             return (plan.actions.first() as PlannedAction.Say).text.ifBlank { plan.replyHint }.ifBlank { "嗯。" }.take(420)
@@ -53,6 +55,8 @@ class ReplyGrounder(
             conversation = conversation,
             currentTrackBeforeAction = currentTrackBeforeAction,
             earlierReplies = earlierReplies,
+            moment = moment,
+            trackNotes = trackNotes,
         )
         if (!facts.success && facts.errorMessage.contains(NO_PLAYABLE_SOURCE_MESSAGE)) {
             logPersonaReply(persona, facts, NO_PLAYABLE_SOURCE_MESSAGE, ReplyDraftSource.FALLBACK, verified = true)

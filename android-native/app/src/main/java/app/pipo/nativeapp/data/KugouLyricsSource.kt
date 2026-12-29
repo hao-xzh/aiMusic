@@ -20,7 +20,8 @@ internal class KugouLyricsSource {
             return null
         }
 
-        val songs = searchSongs(track)
+        val searched = searchSongs(track)
+        val songs = searched
             .mapNotNull { song ->
                 OnlineLyricSupport.matchScore(
                     track = track,
@@ -35,36 +36,45 @@ internal class KugouLyricsSource {
             .distinctBy { "${it.id}:${it.hash}" }
             .take(MAX_SONG_CANDIDATES)
 
+        var rejectedDocumentCount = 0
+        var lineFallback: OnlineLyrics? = null
         for (song in songs) {
-            val lyricCandidate = searchLyricCandidate(track, song) ?: continue
-            val downloaded = kugouRequest(
-                url = DOWNLOAD_URL,
-                module = LYRIC_MODULE,
-                parameters = mapOf(
-                    "accesskey" to lyricCandidate.accessKey,
-                    "charset" to "utf8",
-                    "client" to "mobi",
-                    "fmt" to "krc",
-                    "id" to lyricCandidate.id,
-                    "ver" to "1",
-                ),
-            )
-            if (!downloaded.has("contenttype")) throw IOException("Malformed Kugou KRC response")
-            if (downloaded.optInt("contenttype", -1) != KRC_CONTENT_TYPE) continue
-            val encoded = downloaded.optString("content")
-            if (encoded.isBlank()) throw IOException("Empty Kugou KRC content")
-
-            val parsed = KrcLyricsParser.parse(decryptKrc(encoded))
-            if (parsed.hasUnparsedSungText) continue
-            val lines = LyricCredits.stripLeading(parsed.lines)
-            if (OnlineLyricSupport.usableWordLyrics(lines, track.durationMs)) {
-                return OnlineLyrics(
-                    source = SOURCE,
-                    sourceTrackId = song.id,
-                    lines = lines,
+            // 同一录音常挂多份 KRC 且同分；排第一的那份坏了（0 时长字、末行时长=全曲）不代表酷狗没有可用歌词。
+            for (lyricCandidate in searchLyricCandidates(track, song)) {
+                val downloaded = kugouRequest(
+                    url = DOWNLOAD_URL,
+                    module = LYRIC_MODULE,
+                    parameters = mapOf(
+                        "accesskey" to lyricCandidate.accessKey,
+                        "charset" to "utf8",
+                        "client" to "mobi",
+                        "fmt" to "krc",
+                        "id" to lyricCandidate.id,
+                        "ver" to "1",
+                    ),
                 )
+                if (!downloaded.has("contenttype")) throw IOException("Malformed Kugou KRC response")
+                if (downloaded.optInt("contenttype", -1) != KRC_CONTENT_TYPE) {
+                    rejectedDocumentCount++
+                    continue
+                }
+                val encoded = downloaded.optString("content")
+                if (encoded.isBlank()) throw IOException("Empty Kugou KRC content")
+
+                val parsed = KrcLyricsParser.parse(decryptKrc(encoded))
+                val lines = LyricCredits.stripLeading(parsed.lines)
+                if (!parsed.hasUnparsedSungText) {
+                    val document = OnlineLyrics(SOURCE, song.id, lines)
+                    if (OnlineLyricSupport.usableWordLyrics(lines, track.durationMs)) return document
+                    if (lineFallback == null && OnlineLyricSupport.usableLyricsDocument(lines, track.durationMs)) {
+                        lineFallback = document
+                    }
+                }
+                rejectedDocumentCount++
             }
         }
+        if (lineFallback != null) return lineFallback
+        OnlineLyricSupport.recordMiss(track, SOURCE, searched.size, songs.size, rejectedDocumentCount)
         return null
     }
 
@@ -95,10 +105,10 @@ internal class KugouLyricsSource {
         }
     }
 
-    private suspend fun searchLyricCandidate(
+    private suspend fun searchLyricCandidates(
         track: NativeTrack,
         song: SongCandidate,
-    ): LyricCandidate? {
+    ): List<LyricCandidate> {
         val result = kugouRequest(
             url = LYRIC_SEARCH_URL,
             module = LYRIC_MODULE,
@@ -111,7 +121,7 @@ internal class KugouLyricsSource {
                 "man" to "no",
             ),
         )
-        val candidates = result.optJSONArray("candidates") ?: return null
+        val candidates = result.optJSONArray("candidates") ?: return emptyList()
         return buildList {
             for (index in 0 until candidates.length()) {
                 val candidate = candidates.optJSONObject(index) ?: continue
@@ -122,7 +132,7 @@ internal class KugouLyricsSource {
                 if (id.isBlank() || accessKey.isBlank() || score == null) continue
                 add(LyricCandidate(id, accessKey, score))
             }
-        }.maxByOrNull { it.score }
+        }.sortedByDescending { it.score }.distinctBy { it.id }.take(MAX_LYRIC_CANDIDATES)
     }
 
     /** The search request binds hash and album-audio id; reject any returned metadata that contradicts it. */
@@ -260,6 +270,7 @@ internal class KugouLyricsSource {
         const val DOWNLOAD_URL = "https://lyrics.kugou.com/download"
         const val SONG_SEARCH_PAGE_SIZE = 20
         const val MAX_SONG_CANDIDATES = 2
+        const val MAX_LYRIC_CANDIDATES = 3
         const val MAX_DURATION_DIFFERENCE_MS = 2_000L
         const val MATCHED_HASH_BONUS = 10_000
         const val MATCHED_SONG_ID_BONUS = 10_000
@@ -344,9 +355,11 @@ private object KrcLyricsParser {
     private fun parseWords(lineStart: Long, content: String): ParsedWords {
         val headers = wordHeader.findAll(content).toList()
         if (headers.isEmpty()) return ParsedWords(emptyList(), hasHeaders = false, hasOriginalContent = false, hasUnparsedPrefix = false)
+        val prefix = content.substring(0, headers.first().range.first)
+        val decoration = prefix.isBlank() || prefix.isWhitespaceOrPunctuation() || LyricSingerLabels.isSingerHeading(prefix)
         var hasOriginalContent = false
         val chars = buildList<PipoLyricChar> {
-            var pendingDecoration = ""
+            var pendingDecoration = if (decoration) prefix else ""
             headers.forEachIndexed { index, header ->
                 val offset = header.groupValues[1].toLongOrNull() ?: return@forEachIndexed
                 val duration = header.groupValues[2].toLongOrNull() ?: return@forEachIndexed
@@ -387,7 +400,7 @@ private object KrcLyricsParser {
             chars = chars,
             hasHeaders = true,
             hasOriginalContent = hasOriginalContent,
-            hasUnparsedPrefix = content.substring(0, headers.first().range.first).isNotEmpty(),
+            hasUnparsedPrefix = !decoration,
         )
     }
 
@@ -417,14 +430,15 @@ private object KrcLyricsParser {
             val language = contents.optJSONObject(index) ?: continue
             val type = language.optInt("type", -1)
             val lyricContent = language.optJSONArray("lyricContent") ?: continue
-            val expectedCount = when (type) {
-                0 -> romajiLineCount
-                1 -> sourceLineCount
+            if (type != 0 && type != 1) continue
+            // 有的 language 段保留空行，有的只给有正文的行。仅接受能与原始索引完整对齐的长度。
+            val includesEmptyLines = when (lyricContent.length()) {
+                sourceLineCount -> true
+                romajiLineCount -> false
                 else -> continue
             }
-            if (lyricContent.length() != expectedCount) continue
             for (source in lines) {
-                val languageIndex = if (type == 0) source.romajiIndex else source.sourceIndex
+                val languageIndex = if (includesEmptyLines) source.sourceIndex else source.romajiIndex
                 val words = lyricContent.optJSONArray(languageIndex) ?: continue
                 when (type) {
                     0 -> romajiLine(source.line, words)?.let { supplements.getOrPut(source.sourceIndex, ::mutableListOf).add(it) }
@@ -471,7 +485,9 @@ private object KrcLyricsParser {
     }
 
     private fun translationLine(primary: PipoLyricLine, words: JSONArray): PipoLyricLine? {
-        val text = (words.opt(0) as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val text = buildString {
+            for (index in 0 until words.length()) append(words.opt(index) as? String ?: return null)
+        }.trim().takeIf { it.isNotEmpty() } ?: return null
         return PipoLyricLine(
             startMs = primary.startMs,
             durationMs = primary.durationMs,

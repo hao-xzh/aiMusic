@@ -1,14 +1,21 @@
 package app.pipo.nativeapp.playback
 
+import app.pipo.nativeapp.data.agent.lifecycle.launchWithAgentStorageLease
+import app.pipo.nativeapp.playback.listentogether.ListenTogetherHost
+import app.pipo.nativeapp.playback.listentogether.ListenTogetherPlayback
 import android.app.PendingIntent
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -16,7 +23,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -29,10 +35,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.LibraryResult
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaNotification
@@ -41,11 +49,30 @@ import androidx.media3.session.MediaLibraryService.LibraryParams
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaStyleNotificationHelper
+import app.pipo.nativeapp.BuildConfig
+import app.pipo.nativeapp.apple.AppleNowPlaying
+import app.pipo.nativeapp.apple.ApplePlaybackNotification
+import app.pipo.nativeapp.apple.AppleQueue
+import app.pipo.nativeapp.apple.MixedPlayback
+import app.pipo.nativeapp.apple.MixedNativePlayer
 import app.pipo.nativeapp.DiagnosticsLogStore
+import app.pipo.nativeapp.data.LastPlaybackStore
+import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.data.MusicSourceRef
 import app.pipo.nativeapp.R
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.PipoGraph
+import app.pipo.nativeapp.data.voice.LiveAudioFocus
+import app.pipo.nativeapp.data.dj.DjLyricRepeats
+import app.pipo.nativeapp.data.dj.DjMode
+import app.pipo.nativeapp.playback.splice.SpliceCoordinator
+import app.pipo.nativeapp.playback.splice.SpliceItems
+import app.pipo.nativeapp.playback.splice.SpliceMediaSourceFactory
+import app.pipo.nativeapp.playback.splice.SpliceRuntime
+import app.pipo.nativeapp.playback.splice.StreamTagAudioSink
+import app.pipo.nativeapp.playback.transition.StyleFeedbackStore
+import app.pipo.nativeapp.playback.transition.TransitionRenderer
+import app.pipo.nativeapp.playback.transition.TransitionStyleCatalog
 import app.pipo.nativeapp.runtime.AppForeground
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -60,9 +87,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 /**
@@ -76,14 +107,31 @@ import java.util.Locale
 class PipoPlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
     private var notificationPlayer: RecoveringNotificationPlayer? = null
+    private var manuallyPausedMediaId: String? = null
+    private var parkedNativeMediaId: String? = null
+    private var appleForegroundOwner: AppleQueue? = null
+    private val appleForeground get() = appleForegroundOwner != null
+    private var appleForegroundAttempted = false
+    private var appleForegroundExit: Job? = null
+    private var appleForegroundExitForNative = false
+    private var appleServiceStartId: Int? = null
+    private var appleForegroundStartRequest: AppleForegroundStart? = null
+    private var lastAppleForegroundWait: Pair<AppleQueue, String>? = null
+    private var nativeForegroundHandoff: Job? = null
+    private var nativeForegroundHandoffOwner: AppleQueue? = null
     private var smartAutoMixer: SmartAutoMixer? = null
+    @Volatile private var mainPcmEncoding = C.ENCODING_INVALID
     // 主 player 的响度对齐增益(衰减式 loudness normalization),挂在其 audio 链的 LoudnessGainProcessor 上
     private val playbackGain = PlaybackGain()
     // 辅助 player(实时 crossfade 的下一首淡入出声器)的独立响度增益
     private val auxPlaybackGain = PlaybackGain()
+    // 过渡扫频/低频交换的目标值，分别驱动主、辅 player 音频链末端的 TransitionFxProcessor
+    private val mainTransitionFx = TransitionFxState()
+    private val auxTransitionFx = TransitionFxState()
     private var crossfadeController: CrossfadeController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val planningLyricsAttempts = HashMap<String, Long>()
     private var lastKeepAlivePrepareAtMs: Long = 0L
     private var foregroundStartDeniedUntilMs: Long = 0L
     private var badSourceSkipToken: Long = 0L
@@ -105,134 +153,86 @@ class PipoPlaybackService : MediaLibraryService() {
     private var progressStallAttemptMediaId: String? = null
     private var progressStallAttempts: Int = 0
     private var progressWatchdogInternalSeekUntilMs: Long = 0L
+    private var progressWatchdogInternalSeekPositionMs: Long = -1L
+    private val bufferExhaustion = PlaybackBufferExhaustion()
+    private var lowerQualityRecoveryAttempts = 0
+    private var lastLowerQualityRecoveryKey: String? = null
+    private var lowerQualityRecoveryToken: Long? = null
     private var singleItemStallRetryAfterMs: Long = 0L
     private var lastTransientNetworkErrorAtMs: Long = 0L
     private var badSourceRefreshJob: Job? = null
-    private var audioFocusResumeJob: Job? = null
     private var audioFocusForegroundExpiryJob: Job? = null
     private var autoResumeForegroundUntilMs = 0L
     private var playbackResumptionJob: Job? = null
     private var playbackResumptionEpoch = 0L
+    private var pendingQueueRestore: PendingQueueRestore? = null
+    private var restoredQueue: RestoredPlaybackQueue? = null
+    private var restoredQueueJob: Job? = null
     private var resumptionForegroundStarted = false
     private var resumptionForegroundTimeoutJob: Job? = null
-    private var audioFocusPauseJob: Job? = null
-    private var resumeAfterAudioFocusLoss = false
-    private var autoResumeState: AutoResumeState? = null
-    private var nextAutoResumeEpoch = 0L
-    private var hasAudioFocus = false
-    private var allowConcurrentPlayback = false
-    private var waitingForAudioFocusGain = false
-    private var externalAudioObservedSincePause = false
-    private var externalAudioQuietSinceMs = 0L
-    private var lastExternalFocusInterruptionAtMs = 0L
-    private var lastExternalFocusChange: Int? = null
-    private var externalFocusEpoch = 0L
-    private var externalAudioPolicyKey: String? = null
-    private var externalAudioPolicyStartedAtMs = 0L
-    private var externalAudioPolicyEpoch = 0L
-    private var currentExternalDuckingGain = 1f
-    private var currentExternalDuckingRestoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS
-    private var currentExternalDuckingRestoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS
-    private var externalDuckingQuietSinceMs = 0L
-    private var audioDuckingJob: Job? = null
-    private var audioDuckingRestoreJob: Job? = null
-    private var externalAudioPolicyProbeJob: Job? = null
-    private var lastExternalPolicyLogKey: String? = null
-    private var lastExternalPolicyLogAtMs = 0L
-    private var lastExternalMisfireLogAtMs = 0L
-    // Android 15 的公开 AudioPlaybackConfiguration 会隐藏 UID/active state；先记录
-    // 当前播放会话启动时已经存在的无焦点 media 数，只把后续净增量视作外部声音。
-    private var unfocusedMediaBaselineCount: Int? = null
+
+    private data class PendingQueueRestore(
+        val epoch: Long,
+        val queue: RestoredPlaybackQueue,
+        val chatMix: Boolean,
+        val mixed: LastPlaybackStore.Snapshot? = null,
+    )
+    private enum class FocusState { None, Held, Ducked, TransientLoss }
+    private var focusState = FocusState.None
     private var audioFocusRequest: AudioFocusRequest? = null
-    private var lastAudioFocusRequestResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+    private var autoResumeState: AutoResumeState? = null
+    private val resumeAfterAudioFocusLoss get() = autoResumeState != null
+    private var noisyReceiverRegistered = false
+    private var allowConcurrentPlayback = false
     private var playbackCallbackRegistered = false
-    /** 外部已静默后重新请求焦点的次数，用于诊断 OEM 不派发 GAIN 的恢复链。 */
-    private var focusGainWaitProbes = 0
+    private var recordingCallbackRegistered = false
+    private var voiceInputActive = false
+    private var localInterruptionActive = false
+    private var localQuietUntilMs = 0L
     private var trackCacheWarmer: TrackCacheWarmer? = null
     // —— 网络恢复回调:兜底重试放弃 / 等网络期间注册,网络一回来立刻续播。
     // 没有它,后台弱网卡死只能等用户回前台(前台那套 20s 自愈是 UI 帧驱动的)。 ——
-    private var networkRecoveryArmed = false
+    private var networkRecoveryCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkRecoveryArmed get() = networkRecoveryCallback != null
     private var networkRecoveryArmAttempts = 0
     private var networkRecoveryArmRetryJob: Job? = null
-    private val networkRecoveryCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            mainHandler.post { onNetworkRecovered("available") }
-        }
-
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                mainHandler.post { onNetworkRecovered("validated") }
-            }
-        }
-    }
+    private var networkRecoveryDelayJob: Job? = null
+    private var lastRecoveryNetwork: Network? = null
+    private var lastNetworkRecoveryAtMs = 0L
+    private var waitingReadyPositionMs: Long? = null
     private val audioManager by lazy {
         getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
-    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            handleAudioFocusChange(focusChange)
-        } else {
-            mainHandler.post { handleAudioFocusChange(focusChange) }
-        }
-    }
+    // 录音开始直接处理。只有用户开启并播、应用不持有焦点时，才额外监听来电和闹钟。
+    private val interruptionProbe = Runnable { checkLocalInterruption() }
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
-            handleExternalAudioPolicy("playback-callback", configs)
+            if (playbackCallbackRegistered) checkLocalInterruption()
         }
     }
-    private data class AutoResumeState(
-        val epoch: Long,
-        val mediaId: String,
-        val cause: String,
-        val blocksExternalMedia: Boolean,
-        val blocksCommunicationMode: Boolean,
-        val pendingInternalPauseCommand: Boolean,
-    )
-
-    private enum class ExternalAudioAction {
-        Ignore,
-        Duck,
-        Pause,
+    private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+            if (recordingCallbackRegistered) checkLocalInterruption(voiceInput = configs.any(::isVoiceInput))
+        }
     }
-
-    private data class ExternalAudioProfile(
-        val activeUsages: String,
-        val rawActiveUsages: String,
-        val inactiveConfigCount: Int,
-        val ownUidConfigCount: Int,
-        val ownExpectedMediaCount: Int,
-        val observedExternalMediaOrGameCount: Int,
-        val unfocusedMediaBaselineCount: Int,
-        val externalMediaOrGameCount: Int,
-        val hasExternalMediaOrGame: Boolean,
-        val hasVoiceOrAssistant: Boolean,
-        val hasNavigation: Boolean,
-        val hasNotification: Boolean,
-        val hasAlarmOrRingtone: Boolean,
-    ) {
-        val hasAnyExternalAudio: Boolean
-            get() = hasExternalMediaOrGame ||
-                hasVoiceOrAssistant ||
-                hasNavigation ||
-                hasNotification ||
-                hasAlarmOrRingtone
+    // 自动暂停后播放器已不在播放，拔耳机未必还会产生 playWhenReady 回调。
+    private val pausedRouteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY || !resumeAfterAudioFocusLoss) return
+            clearAudioFocusAutoResume("audio-becoming-noisy")
+            abandonAudioFocus("audio-becoming-noisy")
+        }
     }
-
-    private data class ExternalAudioPolicy(
-        val action: ExternalAudioAction,
-        val decision: String,
-        val targetGain: Float = 1f,
-        val attackMs: Long = 0L,
-        val restoreQuietMs: Long = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-        val restoreMs: Long = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-        val nextProbeMs: Long = 0L,
-        val waitForAudioFocusGain: Boolean = false,
-    )
+    private data class AutoResumeState(val mediaId: String, val cause: String)
 
     private val serviceUrlRefreshTried = LinkedHashSet<String>()
     private var serviceUrlRefreshReplacementMediaId: String? = null
     private val urlResolver by lazy {
-        PlaybackUrlResolver(PipoGraph.repository, PipoGraph.music, STREAM_LEVEL_FALLBACKS, STREAM_URL_TIMEOUT_MS)
+        PlaybackUrlResolver(
+            PipoGraph.repository, PipoGraph.music, PlaybackStreamLevels::playback, STREAM_URL_TIMEOUT_MS,
+            verifiedTrack = ::verifiedMixtapeAudioTrack,
+            allowVerifiedTrackFallback = ::isPlayingChatWorkbench,
+        )
     }
     private val mediaFactory by lazy {
         PlayerMediaFactory(PipoGraph.audioFeaturesStore)
@@ -347,7 +347,13 @@ class PipoPlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> {
-            if (mediaItems.isEmpty()) return Futures.immediateFuture(mutableListOf())
+            if (ListenTogetherHost.isActive || mediaItems.isEmpty()) return Futures.immediateFuture(mutableListOf())
+            if (playbackResumptionJob?.isActive == true || pendingQueueRestore != null) {
+                playbackResumptionEpoch += 1L
+                playbackResumptionJob?.cancel()
+                pendingQueueRestore = null
+                finishResumptionForeground()
+            }
             val future = SettableFuture.create<MutableList<MediaItem>>()
             serviceScope.launch {
                 val resolved = runCatching {
@@ -387,7 +393,15 @@ class PipoPlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            if (ListenTogetherHost.isActive) return Futures.immediateFuture(currentPlaybackResumption(mediaSession.player))
+            if (playbackResumptionJob?.isActive == true || pendingQueueRestore != null) {
+                playbackResumptionEpoch += 1L
+                playbackResumptionJob?.cancel()
+                pendingQueueRestore = null
+                finishResumptionForeground()
+            }
             if (mediaItems.isEmpty()) {
+                clearRestoredQueue()
                 return Futures.immediateFuture(
                     MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs),
                 )
@@ -430,6 +444,7 @@ class PipoPlaybackService : MediaLibraryService() {
                         "resolvedItems" to resolved.mediaItemsSummary(),
                     ),
                 )
+                if (!future.isCancelled) clearRestoredQueue()
                 future.set(MediaSession.MediaItemsWithStartPosition(resolved, resolvedStartIndex, startPositionMs))
             }
             return future
@@ -440,65 +455,75 @@ class PipoPlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val player = mediaSession.player
-            if (player.mediaItemCount > 0) {
+            if (ListenTogetherHost.isActive || player.mediaItemCount > 0) {
                 return Futures.immediateFuture(currentPlaybackResumption(player))
             }
             val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             val resumptionEpoch = ++playbackResumptionEpoch
+            val selectionRevision = PlaybackSessionClock.currentSelectionRevision()
             playbackResumptionJob?.cancel()
-            val job = serviceScope.launch {
+            pendingQueueRestore = null
+            val job = serviceScope.launchWithAgentStorageLease {
                 try {
                     val restored = withContext(Dispatchers.IO) {
-                        withTimeout(PLAYBACK_RESUMPTION_TIMEOUT_MS) {
-                            val snapshot = PipoGraph.lastPlayback.load() ?: return@withTimeout null
-                            val resolved = urlResolver.resolvePlayableQueue(snapshot.queue)
-                                .mapIndexedNotNull { index, track ->
-                                    if (track.streamUrl.isBlank()) null else index to track
-                                }
-                            if (resolved.isEmpty()) return@withTimeout null
-                            val originalIndex = resolved.indexOfFirst { it.first == snapshot.currentIndex }
-                            val startIndex = originalIndex.takeIf { it >= 0 }
-                                ?: resolved.indexOfFirst { it.first >= snapshot.currentIndex }.coerceAtLeast(0)
-                            val positionMs = if (originalIndex >= 0) snapshot.positionMs else 0L
-                            Triple(resolved.map { it.second }, startIndex, positionMs)
+                        withTimeoutOrNull(PLAYBACK_RESUMPTION_TIMEOUT_MS) {
+                            val snapshot = PipoGraph.lastPlayback.load() ?: return@withTimeoutOrNull null
+                            val startIndex = snapshot.currentIndex
+                            val anchor = if (snapshot.mixed != null && MixedPlayback.eligible(snapshot.queue)) {
+                                val track = snapshot.queue[startIndex]
+                                if (track.musicSource?.providerId == MusicProviders.APPLE) startIndex to track
+                                else startIndex to (urlResolver.resolveSelectedSource(track) ?: return@withTimeoutOrNull null)
+                            } else urlResolver.resolveResumptionAnchor(snapshot.queue, startIndex) ?: return@withTimeoutOrNull null
+                            snapshot to anchor
                         }
                     }
-                    if (resumptionEpoch != playbackResumptionEpoch) {
+                    if (resumptionEpoch != playbackResumptionEpoch ||
+                        !PlaybackSessionClock.isSelectionCurrent(selectionRevision) ||
+                        ListenTogetherHost.isActive || mediaSession.player !== player
+                    ) {
                         future.cancel(false)
-                        return@launch
+                        if (resumptionEpoch == playbackResumptionEpoch) finishResumptionForeground()
+                        return@launchWithAgentStorageLease
                     }
                     // 网络解析期间 UI/其它控制器可能已经装上新队列，不能覆盖新选择。
                     if (player.mediaItemCount > 0 || restored == null) {
                         future.set(currentPlaybackResumption(player))
                         if (player.mediaItemCount == 0) finishResumptionForeground()
-                        return@launch
+                        return@launchWithAgentStorageLease
                     }
-                    val (tracks, startIndex, savedPositionMs) = restored
-                    val items = tracks.map { mediaFactory.toMediaItem(it) }
-                    val durationMs = tracks[startIndex].durationMs
-                    val positionMs = if (durationMs > 0L && savedPositionMs >= durationMs - 1_000L) {
-                        0L
-                    } else {
-                        savedPositionMs.coerceAtLeast(0L)
+                    val (snapshot, anchor) = restored
+                    val (startIndex, track) = anchor
+                    val mixed = snapshot.takeIf { it.mixed != null && MixedPlayback.eligible(it.queue) }
+                    if (mixed != null && track.musicSource?.providerId == MusicProviders.APPLE) {
+                        // A headset resume must not skip the Apple anchor and start a native neighbour.
+                        if (MixedPlayback.timeline?.appleUnavailable == true) MixedPlayback.resumeParked()
+                        else MixedPlayback.restore(this@PipoPlaybackService, mixed, selectionRevision,
+                            playRequested = { true }, valid = { resumptionEpoch == playbackResumptionEpoch })
+                        future.set(currentPlaybackResumption(player))
+                        finishResumptionForeground()
+                        return@launchWithAgentStorageLease
                     }
-                    val saved = PipoGraph.lastPlayback
-                    saved.restoreContinuation(PipoGraph.repository, tracks.getOrNull(startIndex), tracks)?.let { source ->
-                        BackgroundAgentContinuation.install(source, saved.continuationSnapshot()?.goal
-                            ?: app.pipo.nativeapp.data.agent.domain.MusicGoal())
-                        val mode = PlaybackQueueMode.entries.firstOrNull { it.name == saved.savedPlaybackMode() }
-                            ?: if (source.startsAutomatically()) PlaybackQueueMode.AiRadio else PlaybackQueueMode.OrderOnce
-                        BackgroundAgentContinuation.setEnabled(mode == PlaybackQueueMode.AiRadio)
-                        player.repeatMode = when (mode) {
-                            PlaybackQueueMode.SingleLoop -> Player.REPEAT_MODE_ONE
-                            PlaybackQueueMode.OrderOnce -> Player.REPEAT_MODE_OFF
-                            else -> Player.REPEAT_MODE_ALL
-                        }
+                    val chatStation = DjMode.current()?.stationId?.let(PipoGraph.djStations::byId)
+                    val frozenTail = chatStation?.takeIf { it.isChatMix }?.tracks?.takeLast(snapshot.queue.size)
+                    val restoreChatMix = frozenTail?.map { it.id } == snapshot.queue.map { it.id } &&
+                        (chatStation?.chatWorkbench == true || frozenTail?.getOrNull(startIndex)?.streamCacheKey?.let {
+                            it == track.streamCacheKey
+                        } == true)
+                    val savedPositionMs = snapshot.positionMs
+                    val positionMs = savedPositionMs.takeIf {
+                        startIndex == snapshot.currentIndex && (track.durationMs <= 0L || it < track.durationMs - 1_000L)
+                    }?.coerceAtLeast(0L) ?: 0L
+                    val queue = RestoredPlaybackQueue(snapshot.queue, startIndex, track, selectionRevision, player, ::trackForMediaItem)
+                    val item = queue.firstItem(mediaFactory.toMediaItem(track, restoreChatMix, restoreChatMix))
+                    pendingQueueRestore = PendingQueueRestore(resumptionEpoch, queue, restoreChatMix, mixed)
+                    if (!future.set(MediaSession.MediaItemsWithStartPosition(listOf(item), 0, positionMs))) {
+                        pendingQueueRestore = null
+                        return@launchWithAgentStorageLease
                     }
-                    future.set(MediaSession.MediaItemsWithStartPosition(items, startIndex, positionMs))
                     DiagnosticsLogStore.record(
                         area = "playback_service",
                         event = "playback_snapshot_restored",
-                        fields = mapOf("count" to items.size, "startIndex" to startIndex, "positionMs" to positionMs),
+                        fields = mapOf("count" to snapshot.queue.size, "startIndex" to startIndex, "positionMs" to positionMs),
                     )
                 } catch (error: CancellationException) {
                     future.cancel(false)
@@ -517,8 +542,88 @@ class PipoPlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun installRestoredQueue() {
+        val pending = pendingQueueRestore ?: return
+        val queue = pending.queue
+        if (queue.player.mediaItemCount == 0) return
+        pendingQueueRestore = null
+        if (pending.epoch != playbackResumptionEpoch || mediaSession?.player !== queue.player ||
+            ListenTogetherHost.isActive || !PlaybackSessionClock.isSelectionCurrent(queue.selectionRevision) ||
+            !queue.wasInstalled()) return
+
+        clearRestoredQueue()
+        pending.mixed?.let { snapshot ->
+            restoredQueueJob = serviceScope.launch {
+                MixedPlayback.restore(this@PipoPlaybackService, snapshot, queue.selectionRevision,
+                    nativeInstalled = true, valid = { pending.epoch == playbackResumptionEpoch &&
+                        mediaSession?.player === queue.player && queue.wasInstalled() })
+            }
+            return
+        }
+        restoredQueue = queue
+        queue.install()
+        PlaybackSessionClock.noteExternalPlayerMutation()
+        val saved = PipoGraph.lastPlayback
+        val source = if (pending.chatMix) null else saved.restoreContinuation(
+            PipoGraph.repository, queue.trackAt(queue.startIndex), queue.originalTracks(),
+        )
+        val mode = if (pending.chatMix) {
+            PlaybackQueueMode.OrderOnce
+        } else {
+            PlaybackQueueMode.entries.firstOrNull { it.name == saved.savedPlaybackMode() }
+                ?: when {
+                    source == null -> PlaybackQueueMode.PlaylistLoop
+                    source.repeatsCurrentTrack() -> PlaybackQueueMode.SingleLoop
+                    source.startsAutomatically() -> PlaybackQueueMode.AiRadio
+                    else -> PlaybackQueueMode.OrderOnce
+                }
+        }
+        saved.setPlaybackMode(mode.name)
+        // 保存的随机歌单已经按播放顺序排好，沿用 App 的实排顺序。
+        queue.player.shuffleModeEnabled = false
+        queue.player.repeatMode = when (mode) {
+            PlaybackQueueMode.SingleLoop -> Player.REPEAT_MODE_ONE
+            PlaybackQueueMode.OrderOnce -> Player.REPEAT_MODE_OFF
+            else -> Player.REPEAT_MODE_ALL
+        }
+        if (source != null) {
+            BackgroundAgentContinuation.install(source, saved.continuationSnapshot()?.goal
+                ?: app.pipo.nativeapp.data.agent.domain.MusicGoal())
+            BackgroundAgentContinuation.setEnabled(mode == PlaybackQueueMode.AiRadio)
+        }
+        RestoredPlaybackQueue.saveIfCurrent(force = true)
+        restoredQueueJob = serviceScope.launchWithAgentStorageLease {
+            for (indices in queue.remainingIndices().chunked(RESUMPTION_BATCH_SIZE)) {
+                if (!queue.isCurrent() || mediaSession?.player !== queue.player) return@launchWithAgentStorageLease
+                val tracks = indices.map(queue::trackAt)
+                val batch = withContext(Dispatchers.IO) {
+                    try {
+                        urlResolver.resolvePlayableQueue(tracks)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // A failed batch stays in the snapshot. Later batches can still be loaded.
+                        emptyList()
+                    }
+                }
+                if (!queue.isCurrent() || mediaSession?.player !== queue.player) return@launchWithAgentStorageLease
+                val resolved = indices.zip(batch).filter { (_, track) -> track.streamUrl.isNotBlank() }
+                queue.addBatch(resolved) { mediaFactory.toMediaItem(it, pending.chatMix, pending.chatMix) }
+            }
+            RestoredPlaybackQueue.saveIfCurrent(force = true)
+        }
+    }
+
+    private fun clearRestoredQueue() {
+        restoredQueueJob?.cancel()
+        restoredQueueJob = null
+        restoredQueue?.clear()
+        restoredQueue = null
+    }
+
     override fun onCreate() {
         super.onCreate()
+        PlaybackLoudness.initialize(this)
         installMediaNotificationProvider()
         val cacheDataSourceFactory = PipoMediaDataSources.cacheFactory(this)
 
@@ -526,21 +631,6 @@ class PipoPlaybackService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .setUsage(C.USAGE_MEDIA)
             .build()
-        val platformMusicAttrs = android.media.AudioAttributes.Builder()
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .build()
-        // 接管 duck 回调:通知/导航/语音/短视频要走 Pipo 自己的分级避让策略,
-        // 但实际音量变化仍在 PCM gain 层做,不碰 crossfade 使用的 player.volume。
-        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(platformMusicAttrs)
-            // 外部 app 正占用焦点时让系统把请求排队；失败/延迟都进入同一自动恢复状态机，
-            // 不再把一次 focus failed 当成用户主动暂停而丢掉后台续播意图。
-            .setAcceptsDelayedFocusGain(true)
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
-            .build()
-
         // gapless 接歌的 buffer 调小一些（默认 50s 太大，next track 切到时机会拖）。
         // 给 min/max 留更多余量是为了网络抖动时不至于秒空 —— 之前 minBufferMs=15s 在
         // 4G 弱信号下,刚补满就被消耗,反复 rebuffer 触发 ERROR_CODE_IO_NETWORK_*。
@@ -557,27 +647,50 @@ class PipoPlaybackService : MediaLibraryService() {
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        // 自定义 RenderersFactory：在 audio 渲染链里挂 AmpAudioProcessor
-        // 让真实 PCM 经过 AmpAudioProcessor 算 RMS 写到全局 Amp.flow
-        val renderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: android.content.Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean,
-            ): androidx.media3.exoplayer.audio.AudioSink {
-                return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(
-                        arrayOf<AudioProcessor>(AmpAudioProcessor(), LoudnessGainProcessor(playbackGain)),
-                    )
-                    .build()
-            }
+        val originalOutput = OriginalAudioOutputProvider(this) {
+            !DjMode.isActive() && (SeamlessRuntimeFlags.current.singlePlayerSpliceEnabled ||
+                !PipoGraph.repository.settings.value.smartSeamlessPlayback)
         }
+        fun audioRenderers(main: Boolean, gain: PlaybackGain, effects: TransitionFxState): DefaultRenderersFactory {
+            return object : DefaultRenderersFactory(this) {
+                override fun buildAudioSink(
+                    context: Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioTrackPlaybackParams: Boolean,
+                ): androidx.media3.exoplayer.audio.AudioSink {
+                    val provider = if (main) {
+                        originalOutput
+                    } else AudioTrackAudioOutputProvider.Builder(context).build()
+                    val processors = buildList<AudioProcessor> {
+                        if (main) add(AmpAudioProcessor())
+                        add(LoudnessGainProcessor(gain))
+                        add(TransitionFxProcessor(effects))
+                    }
+                    val sink = DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
+                        .setAudioProcessors(processors.toTypedArray())
+                        .setAudioOutputProvider(FloatPcmOutputProvider(provider, gain, effects, main))
+                        .build()
+                    return if (main && SeamlessRuntimeFlags.current.singlePlayerSpliceEnabled) {
+                        StreamTagAudioSink(sink, gain) { mainPcmEncoding = it }
+                    } else sink
+                }
+            }.setEnableAudioFloatOutput(true)
+        }
+        val renderersFactory = audioRenderers(true, playbackGain, mainTransitionFx)
 
+        val spliceEnabled = SeamlessRuntimeFlags.current.singlePlayerSpliceEnabled
+        val spliceSourceFactory = if (spliceEnabled) {
+            SpliceMediaSourceFactory(this, cacheDataSourceFactory) { item ->
+                SpliceRuntime.coordinator?.committedEndUsFor(item)
+            }
+        } else {
+            null
+        }
         val player = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
+            .setMediaSourceFactory(spliceSourceFactory ?: DefaultMediaSourceFactory(cacheDataSourceFactory))
             .setAudioAttributes(musicAttrs, /* handleAudioFocus = */ false)
             .setHandleAudioBecomingNoisy(true)
             .setLoadControl(loadControl)
@@ -590,6 +703,7 @@ class PipoPlaybackService : MediaLibraryService() {
                 // 屏幕熄灭 ~30s 后 doze/idle，CPU 睡 → 网络 socket 关 →
                 // 当前缓冲耗尽就停（"放着放着自动停止"的根因）
                 setWakeMode(C.WAKE_MODE_NETWORK)
+                addAnalyticsListener(PlayerAudioDiagnostics())
                 DiagnosticsLogStore.record(
                     area = "playback_service",
                     event = "service_player_created",
@@ -610,8 +724,13 @@ class PipoPlaybackService : MediaLibraryService() {
                     override fun onEvents(player: Player, events: Player.Events) {
                         publishPreparationGate(player)
                         smartAutoMixer?.onMainPlayerEvent()
+                        if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
+                            if (restoredQueue?.isCurrent() == false) clearRestoredQueue()
+                            installRestoredQueue()
+                        }
                         BackgroundAgentContinuation.onPlayerEvent()
-                        if (BackgroundAgentContinuation.isActive() && player.mediaItemCount > 0) {
+                        val savedRestoredQueue = MixedPlayback.active || RestoredPlaybackQueue.saveIfCurrent()
+                        if (!savedRestoredQueue && BackgroundAgentContinuation.isActive() && player.mediaItemCount > 0) {
                             val queue = List(player.mediaItemCount) { trackForMediaItem(player.getMediaItemAt(it)) }
                             PipoGraph.lastPlayback.saveThrottled(queue, player.currentMediaItemIndex, player.currentPosition)
                         }
@@ -621,6 +740,11 @@ class PipoPlaybackService : MediaLibraryService() {
                         mediaItem: androidx.media3.common.MediaItem?,
                         reason: Int,
                     ) {
+                        if (BuildConfig.THREE_CHANNELS) MixedNativePlayer.onServiceTransition(mediaItem?.mediaId)
+                        if (BuildConfig.THREE_CHANNELS && !this@apply.playWhenReady && AppleNowPlaying.active.value != null) {
+                            parkedNativeMediaId = mediaItem?.mediaId
+                        }
+                        if (mediaItem?.mediaId != manuallyPausedMediaId) manuallyPausedMediaId = null
                         DiagnosticsLogStore.record(
                             area = "playback_service",
                             event = "media_transition",
@@ -636,12 +760,22 @@ class PipoPlaybackService : MediaLibraryService() {
                             reason,
                         )
                         if (!isUrlRefreshReplacement) {
+                            if (BuildConfig.THREE_CHANNELS) {
+                                cancelPendingSourceRefresh(this@apply, "media-transition")
+                                bufferExhaustion.reset()
+                                lowerQualityRecoveryAttempts = 0
+                                lastLowerQualityRecoveryKey = null
+                            }
+                            disarmNetworkRecovery()
+                            lastRecoveryNetwork = null
+                            lastTransientNetworkErrorAtMs = 0L
                             clearBadSourceRecovery()
                         }
                         if (autoResumeState?.mediaId != null &&
                             autoResumeState?.mediaId != mediaItem?.mediaId
                         ) {
                             clearAudioFocusAutoResume("media-transition")
+                            if (!this@apply.playWhenReady) abandonAudioFocus("media-transition")
                         }
                         // 换曲 = 旧的卡顿观察作废,新曲重置重踢预算
                         cancelBufferStallCheck()
@@ -652,11 +786,7 @@ class PipoPlaybackService : MediaLibraryService() {
                         if (this@apply.playWhenReady) {
                             trackCacheWarmer?.maybeWarmCurrent(this@apply)
                         }
-                        // 响度对齐:按新当前轨的整曲 rmsDb 设主 player 衰减增益。clip 的 mediaId
-                        // ("automix:…")查不到 features → null → 中性(clip 已在 Rust 内部对齐)。
-                        playbackGain.applyForRms(
-                            mediaItem?.mediaId?.let { PipoGraph.audioFeaturesStore.get(it)?.rmsDb },
-                        )
+                        applyTrackLoudness(mediaItem)
                         // 新曲:重置看门狗的进度基线(别拿上一首的 position 误判)
                         if (this@apply.playWhenReady) armProgressWatchdog(this@apply)
                         smartAutoMixer?.onMediaItemTransition(mediaItem, reason)
@@ -675,7 +805,14 @@ class PipoPlaybackService : MediaLibraryService() {
                         if (reason == Player.DISCONTINUITY_REASON_SEEK ||
                             reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
                         ) {
-                            if (isProgressWatchdogInternalSeek()) return
+                            if (isProgressWatchdogInternalSeek(newPosition.positionMs)) return
+                            if (BuildConfig.THREE_CHANNELS) {
+                                cancelPendingSourceRefresh(this@apply, "seek")
+                                bufferExhaustion.reset()
+                            }
+                            if (newPosition.mediaItemIndex == oldPosition.mediaItemIndex &&
+                                newPosition.positionMs < oldPosition.positionMs
+                            ) smartAutoMixer?.onBackwardSeek()
                             if (this@apply.playWhenReady) armProgressWatchdog(this@apply)
                         }
                     }
@@ -689,11 +826,18 @@ class PipoPlaybackService : MediaLibraryService() {
                             fields = playerFields(this@apply) + mapOf(
                                 "code" to error.errorCodeName,
                                 "message" to error.message,
+                                // “Unexpected runtime error”只有看根因和栈顶才知道是哪一层抛的。
+                                "cause" to error.cause?.let { "${it::class.java.name}: ${it.message?.take(160)}" },
+                                "stack" to (error.cause ?: error).stackTrace.take(6)
+                                    .joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" },
                             ),
                         )
+                        // A paused preload is disposable. Recovery must not skip or start the live Apple queue.
+                        if (BuildConfig.THREE_CHANNELS && !this@apply.playWhenReady &&
+                            AppleNowPlaying.active.value != null && !ListenTogetherHost.isActive) return
                         smartAutoMixer?.onMainPlayerError()
                         notificationPlayer?.armRecoveryWindow()
-                        if (isLikelyTransientNetworkError(error)) {
+                        if (this@apply.playWhenReady && isLikelyTransientNetworkError(error)) {
                             lastTransientNetworkErrorAtMs = SystemClock.elapsedRealtime()
                             // 网络类错误:挂上网络恢复回调,网络一回来立刻重踢续播
                             armNetworkRecovery("transient-error")
@@ -706,7 +850,11 @@ class PipoPlaybackService : MediaLibraryService() {
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_ENDED &&
+                            (this@apply.currentMediaItem?.mediaId?.startsWith("studio-mixtape:") == true || DjMode.current()?.stationId != null)
+                        ) PipoMediaCache.requestGeneratedTrim(this@PipoPlaybackService)
                         publishPreparationGate(this@apply)
+                        if (BuildConfig.THREE_CHANNELS) observeBufferExhaustion(this@apply, SystemClock.elapsedRealtime())
                         DiagnosticsLogStore.record(
                             area = "playback_service",
                             event = "state_changed",
@@ -715,6 +863,10 @@ class PipoPlaybackService : MediaLibraryService() {
                                 "playWhenReady" to this@apply.playWhenReady,
                                 "mediaItemCount" to this@apply.mediaItemCount,
                                 "mediaId" to this@apply.currentMediaItem?.mediaId,
+                                "positionMs" to this@apply.currentPosition.coerceAtLeast(0L),
+                                "bufferedPositionMs" to this@apply.bufferedPosition,
+                                "totalBufferedMs" to this@apply.totalBufferedDuration,
+                                "isLoading" to this@apply.isLoading,
                             ),
                         )
                         smartAutoMixer?.onMainPlayerEvent()
@@ -737,7 +889,9 @@ class PipoPlaybackService : MediaLibraryService() {
                                     }
                                 }
                                 if (playbackState == Player.STATE_READY) {
-                                    clearBadSourceRecovery(this@apply.currentMediaItem?.mediaId)
+                                    if (lowerQualityRecoveryToken == null) {
+                                        clearBadSourceRecovery(this@apply.currentMediaItem?.mediaId)
+                                    }
                                     // 到 READY = 这一刻加载是通的:撤掉待检查、重置该首的重踢预算。
                                     cancelBufferStallCheck()
                                     resetBufferStallAttempts()
@@ -761,6 +915,15 @@ class PipoPlaybackService : MediaLibraryService() {
 
                     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                         publishPreparationGate(this@apply)
+                        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
+                            smartAutoMixer?.isMixtapeWaitingForSplice() == true
+                        ) {
+                            DiagnosticsLogStore.record(
+                                area = "dj",
+                                event = "mixtape_stopped_before_unmixed_boundary",
+                                fields = playerFields(this@apply),
+                            )
+                        }
                         DiagnosticsLogStore.record(
                             area = "playback_service",
                             event = "play_when_ready_changed",
@@ -771,9 +934,11 @@ class PipoPlaybackService : MediaLibraryService() {
                         )
                         // 进度看门狗随"想播"开关:想播就盯,暂停就歇(playWhenReady 不受 buffering/ready 抖动影响)
                         if (playWhenReady) {
+                            manuallyPausedMediaId = null
                             armProgressWatchdog(this@apply)
                         } else {
                             cancelPendingSourceRefresh(this@apply, "play-when-ready-$reason")
+                            if (BuildConfig.THREE_CHANNELS) bufferExhaustion.reset()
                             cancelProgressWatchdog()
                             trackCacheWarmer?.cancel()
                             disarmNetworkRecovery()
@@ -784,67 +949,34 @@ class PipoPlaybackService : MediaLibraryService() {
                             mediaSession?.let { session ->
                                 updateNotificationSafely(session, true, "play-when-ready")
                             }
+                            // 会话命令在转发前申请焦点。内部恢复、切歌等直接操作 ExoPlayer 的路径在此兜底。
                             if (!requestAudioFocusForPlayback("play-when-ready")) {
-                                pauseForAudioFocusRequestDenial(this@apply)
-                                updatePlaybackCallbackRegistration(this@apply)
+                                pauseWithoutResume("focus-request-denied")
                                 return
                             }
+                            clearAudioFocusAutoResume("playing")
                             if (this@apply.playbackState == Player.STATE_READY) {
                                 trackCacheWarmer?.maybeWarmCurrent(this@apply)
                             }
+                        } else if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ||
+                            autoResumeStateFor(this@apply) == null
+                        ) {
+                            // 内部自动暂停直接操作底层播放器。显式暂停已由会话入口清空续播意图。
+                            val cause = "play-when-ready-${playWhenReadyReason(reason)}"
+                            clearAudioFocusAutoResume(cause)
+                            abandonAudioFocus(cause)
                         }
-                        when (reason) {
-                            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> {
-                                if (!playWhenReady && !allowConcurrentPlayback) {
-                                    if (autoResumeStateFor(this@apply) == null) {
-                                        armAudioFocusAutoResume(
-                                            player = this@apply,
-                                            reason = "audio-focus-loss",
-                                            observedExternalAudio = true,
-                                            waitForAudioFocusGain = true,
-                                            blocksExternalMedia = true,
-                                            blocksCommunicationMode = isInCommunicationMode(),
-                                        )
-                                    } else {
-                                        confirmPendingAutoPauseCallback(this@apply, "audio-focus-loss")
-                                    }
-                                }
-                            }
-                            Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> {
-                                if (!playWhenReady && !confirmPendingAutoPauseCallback(
-                                        this@apply,
-                                        "user-request-callback",
-                                    )
-                                ) {
-                                    clearAudioFocusAutoResume("play-when-ready-${playWhenReadyReason(reason)}")
-                                    abandonAudioFocus("play-when-ready-${playWhenReadyReason(reason)}")
-                                } else {
-                                    if (playWhenReady) {
-                                        clearAudioFocusAutoResume("play-when-ready-${playWhenReadyReason(reason)}")
-                                    }
-                                }
-                            }
-                            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> {
-                                if (!playWhenReady) {
-                                    clearAudioFocusAutoResume("audio-becoming-noisy")
-                                    abandonAudioFocus("audio-becoming-noisy")
-                                }
-                            }
-                            Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> {
-                                if (!playWhenReady) {
-                                    clearAudioFocusAutoResume("play-when-ready-${playWhenReadyReason(reason)}")
-                                    abandonAudioFocus("play-when-ready-${playWhenReadyReason(reason)}")
-                                }
+                        updateInterruptionMonitoring()
+                        if (!playWhenReady && BuildConfig.THREE_CHANNELS) {
+                            AppleNowPlaying.active.value?.let { owner ->
+                                retainNativeForegroundForApple(owner)
+                                updateAppleForeground(ApplePlaybackNotification.card.value, AppForeground.isForeground.value)
                             }
                         }
-                        updatePlaybackCallbackRegistration(this@apply)
                     }
 
                     override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
-                        if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
-                            maybeResumeAfterExternalAudioStops("suppression-cleared")
-                            return
-                        }
+                        if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE) return
                         DiagnosticsLogStore.record(
                             area = "playback_service",
                             event = "playback_suppressed",
@@ -852,23 +984,18 @@ class PipoPlaybackService : MediaLibraryService() {
                                 "reason" to playbackSuppressionReasonName(playbackSuppressionReason),
                             ),
                         )
-                        if (!allowConcurrentPlayback &&
-                            playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
-                        ) {
-                            if (this@apply.playWhenReady || this@apply.isPlaying) {
-                                armAudioFocusAutoResume(
-                                    player = this@apply,
-                                    reason = "transient-audio-focus-loss",
-                                    observedExternalAudio = true,
-                                    waitForAudioFocusGain = true,
-                                    blocksExternalMedia = true,
-                                    blocksCommunicationMode = isInCommunicationMode(),
-                                )
-                            }
-                        }
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying && BuildConfig.THREE_CHANNELS && AppleNowPlaying.active.value != null) {
+                            // A focus callback can resume the native item that was parked for Apple playback.
+                            if (!ListenTogetherHost.isActive && parkedNativeMediaId != null &&
+                                this@apply.currentMediaItem?.mediaId == parkedNativeMediaId) {
+                                pauseWithoutResume("apple_parked_native_item")
+                                return
+                            }
+                            AppleNowPlaying.clear(pause = true)
+                        }
                         publishPreparationGate(this@apply)
                         smartAutoMixer?.onMainPlayerEvent()
                         DiagnosticsLogStore.record(
@@ -877,64 +1004,91 @@ class PipoPlaybackService : MediaLibraryService() {
                             fields = playerFields(this@apply) + mapOf("isPlaying" to isPlaying),
                         )
                         if (isPlaying) {
-                            requestAudioFocusForPlayback("is-playing")
-                            clearAudioFocusAutoResume("playing")
+                            // 重缓冲或交接也会触发 isPlaying，不在此抢回焦点或重置降音。
                             disarmNetworkRecovery()
                             notificationPlayer?.clearRecoveryWindow()
                             mediaSession?.let { session ->
                                 updateNotificationSafely(session, true, "playing")
                             }
                         }
-                        updatePlaybackCallbackRegistration(this@apply)
-                        if (isPlaying) {
-                            handleExternalAudioPolicy("is-playing")
-                        }
+                        updateInterruptionMonitoring()
                     }
                 })
             }
-        // —— 实时 crossfade 的辅助 player(B):只在 crossfade 期间播下一首头段做淡入 ——
-        // handleAudioFocus=false(蹭主 player 的 focus,同 app 出声);只挂响度增益、不挂
-        // AmpAudioProcessor(Amp 是全局视觉 RMS,辅助 player 不应干扰主视觉)。
-        val auxRenderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: android.content.Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean,
-            ): androidx.media3.exoplayer.audio.AudioSink {
-                return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(arrayOf<AudioProcessor>(LoudnessGainProcessor(auxPlaybackGain)))
-                    .build()
-            }
+        // 普通单播放器接歌不分配辅助播放器。双播放器仅按对应过渡策略延迟创建。
+        val auxRenderersFactory = audioRenderers(false, auxPlaybackGain, auxTransitionFx)
+        val auxiliary = lazy(LazyThreadSafetyMode.NONE) {
+            ExoPlayer.Builder(this)
+                .setRenderersFactory(auxRenderersFactory)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
+                .setAudioAttributes(musicAttrs, /* handleAudioFocus = */ false)
+                .setLoadControl(
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(12_000, 20_000, 500, 1_000)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .build(),
+                )
+                .build()
+                .apply { setWakeMode(C.WAKE_MODE_NETWORK) }
         }
-        val auxPlayer = ExoPlayer.Builder(this)
-            .setRenderersFactory(auxRenderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
-            .setAudioAttributes(musicAttrs, /* handleAudioFocus = */ false)
-            .setLoadControl(
-                DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(12_000, 20_000, 500, 1_000)
-                    .setPrioritizeTimeOverSizeThresholds(true)
-                    .build(),
-            )
-            .build()
-            .apply { setWakeMode(C.WAKE_MODE_NETWORK) }
         crossfadeController = CrossfadeController(
             mainPlayer = player,
-            auxPlayer = auxPlayer,
+            auxiliary = auxiliary,
             auxGain = auxPlaybackGain,
+            mainFx = mainTransitionFx,
+            auxFx = auxTransitionFx,
             onResult = { result -> smartAutoMixer?.onRealtimeCrossfadeResult(result) },
+            seekLagPrefs = getSharedPreferences("pipo-crossfade", MODE_PRIVATE),
         )
+
+        val spliceCoordinator = spliceSourceFactory?.let { factory ->
+            SpliceCoordinator(this, player, factory, serviceScope, { mainPcmEncoding }) { pairKey, args ->
+                withContext(Dispatchers.IO) { PipoGraph.repository.audioRenderSplice(pairKey, args) }
+            }.also { coordinator ->
+                player.addListener(coordinator)
+                SpliceRuntime.coordinator = coordinator
+            }
+        }
 
         smartAutoMixer = SmartAutoMixer(
             mainPlayer = player,
             featuresStore = PipoGraph.audioFeaturesStore,
+            structureStore = PipoGraph.trackStructureStore,
+            // 风格目录缺失/损坏时退化为无风格：真重叠不可用，只剩去静音与自然 gapless。
+            styles = runCatching { TransitionStyleCatalog.styles(this) }
+                .onFailure {
+                    DiagnosticsLogStore.record(
+                        area = "automix",
+                        event = "transition_styles_load_failed",
+                        fields = mapOf("errorType" to it::class.java.simpleName, "message" to it.message),
+                    )
+                }
+                .getOrDefault(emptyList()),
+            styleFeedback = StyleFeedbackStore(this),
+            // 渲染桥接片段是 CPU 密集的整段解码 + 变速 + 效果，放到 IO 线程，结果回主线程。
+            renderer = TransitionRenderer { pairKey, args, onResult ->
+                serviceScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { PipoGraph.repository.audioRenderTransition(pairKey, args) }
+                            .onFailure {
+                                DiagnosticsLogStore.record(
+                                    area = "automix",
+                                    event = "smart_transition_render_error",
+                                    fields = mapOf("errorType" to it::class.java.simpleName, "message" to it.message),
+                                )
+                            }
+                            .getOrNull()
+                    }
+                    onResult(result)
+                }
+            },
             crossfadeController = crossfadeController,
+            spliceCoordinator = spliceCoordinator,
+            lyricsLoader = ::loadLyricsForPlanning,
         )
 
         trackCacheWarmer = TrackCacheWarmer(this, serviceScope)
-        BackgroundAgentContinuation.bind(serviceScope, player, urlResolver, mediaFactory)
+        BackgroundAgentContinuation.bind(applicationContext, serviceScope, player, urlResolver, mediaFactory, ::trackForMediaItem)
 
         // 通知栏 / 锁屏的"点击区"指回主 Activity —— 没有这条，状态栏播放卡片被
         // 点击后系统找不到目标，整个通知体验不通畅。
@@ -949,24 +1103,98 @@ class PipoPlaybackService : MediaLibraryService() {
         )
 
         val sessionPlayer = RecoveringNotificationPlayer(
-            player = player,
+            playerForRecovery = player,
             onPlayWhenReadyCommand = ::handleSessionPlayWhenReadyCommand,
+            canResumeAtCurrentPosition = {
+                smartAutoMixer?.canResumeAtCurrentPosition() != false &&
+                    (player.playWhenReady || requestAudioFocusForPlayback("session-play"))
+            },
+            shouldPlayOnSkip = {
+                manuallyPausedMediaId != null && manuallyPausedMediaId == player.currentMediaItem?.mediaId &&
+                    autoResumeState == null && !isInCommunicationMode() && !ListenTogetherHost.isActive
+            },
             onStopCommand = ::handleSessionStopCommand,
         ).also {
             notificationPlayer = it
+            it.splice = spliceCoordinator
         }
-        mediaSession = MediaLibrarySession.Builder(this, sessionPlayer, libraryCallback)
+        val session = MediaLibrarySession.Builder(this, sessionPlayer, libraryCallback)
             .setSessionActivity(sessionActivity)
             .build()
+        mediaSession = session
+        if (BuildConfig.THREE_CHANNELS) serviceScope.launch {
+            AppleNowPlaying.active.collect { active ->
+                parkedNativeMediaId = if (active == null) null else player.currentMediaItem?.mediaId
+                if (active == null || ListenTogetherHost.isActive) {
+                    val wasHoldingNativeForeground = nativeForegroundHandoffOwner != null
+                    clearNativeForegroundHandoff()
+                    lastAppleForegroundWait = null
+                    if (wasHoldingNativeForeground && !player.playWhenReady && !ListenTogetherHost.isActive) {
+                        updateNotificationSafely(session, false, "apple-handoff-cancelled")
+                    }
+                    return@collect
+                }
+                retainNativeForegroundForApple(active)
+                pauseWithoutResume("apple_music")
+                updateAppleForeground(ApplePlaybackNotification.card.value, AppForeground.isForeground.value)
+                if (!appleForeground && nativeForegroundHandoffOwner !== active) removeDisplacedNativeNotification()
+            }
+        }
+        if (BuildConfig.THREE_CHANNELS) serviceScope.launch {
+            var wasForeground = AppForeground.isForeground.value
+            combine(ApplePlaybackNotification.card, AppForeground.isForeground) { card, foreground ->
+                card to foreground
+            }.collect { (card, foreground) ->
+                if (foreground && !wasForeground && !appleForeground) appleForegroundAttempted = false
+                wasForeground = foreground
+                updateAppleForeground(card, foreground)
+            }
+        }
+        LocalLyricClock.attach(sessionPlayer)
+        ListenTogetherHost.attach(ListenTogetherPlayback(sessionPlayer, ::trackForMediaItem) { activePlayer ->
+            session.setPlayer(activePlayer)
+        })
+        serviceScope.launch {
+            LiveAudioFocus.active.collect { active ->
+                updateDuckingGain()
+                if (!active && !ListenTogetherHost.isActive && player.playWhenReady &&
+                    focusState == FocusState.None && !requestAudioFocusForPlayback("live-call-ended")
+                ) {
+                    pauseWithoutResume("live-call-focus-denied")
+                }
+                updateInterruptionMonitoring()
+            }
+        }
         serviceScope.launch {
             PipoGraph.repository.settings.collect { settings ->
                 updateConcurrentPlayback(settings.allowConcurrentPlayback)
+                originalOutput.onPlaybackModeChanged()
+            }
+        }
+        serviceScope.launch {
+            DjMode.session.map { it != null }.distinctUntilChanged().drop(1).collect {
+                originalOutput.onPlaybackModeChanged()
+                applyTrackLoudness(player.currentMediaItem)
             }
         }
         monitorForegroundPromotionRetry()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_SHOW_APPLE_CARD && BuildConfig.THREE_CHANNELS) {
+            appleServiceStartId = startId
+            val request = pendingAppleForegroundStart?.takeIf {
+                it.requestedAtMs == intent.getLongExtra(EXTRA_APPLE_FOREGROUND_REQUEST_TIME, -1L)
+            }
+            if (request != null) pendingAppleForegroundStart = null
+            val card = ApplePlaybackNotification.card.value
+            if (request != null) appleForegroundStartRequest = request.takeIf {
+                card?.playing == true && it.isValidFor(card.owner)
+            }
+            updateAppleForeground(card, AppForeground.isForeground.value)
+            if (!appleForeground && nativeForegroundHandoffOwner == null) stopAppleOnlyService()
+            return START_NOT_STICKY
+        }
         // 耳机按键可通过 startForegroundService 冷启动。先展示真实的恢复中媒体通知，
         // 再异步解析已保存队列，不能把系统的前台启动时限耗在网络请求上。
         if (intent?.action == Intent.ACTION_MEDIA_BUTTON &&
@@ -985,6 +1213,174 @@ class PipoPlaybackService : MediaLibraryService() {
             }
         }
         return super.onStartCommand(intent, flags, startId)
+    }
+
+    private fun updateAppleForeground(card: ApplePlaybackNotification.Card?, appInForeground: Boolean) {
+        val active = AppleNowPlaying.active.value
+        val player = mediaSession?.player
+        val nativeWantsPlayback = player?.let { it.playWhenReady && it.mediaItemCount > 0 } == true
+        if (card?.playing == true && card.owner === active && !ListenTogetherHost.isActive &&
+            !nativeWantsPlayback) {
+            appleForegroundExit?.cancel()
+            appleForegroundExit = null
+            if (appleForeground) {
+                appleForegroundOwner = card.owner
+                appleForegroundStartRequest = null
+                return
+            }
+            val requestedInForeground = appleForegroundStartRequest?.isValidFor(card.owner) == true
+            appleForegroundStartRequest = null
+            if (appleForegroundAttempted) return
+            if (!(appInForeground || requestedInForeground || isPlaybackOngoing || resumptionForegroundStarted ||
+                    nativeForegroundHandoffOwner === card.owner)) {
+                logAppleForegroundWait(card.owner, "background_start_not_eligible")
+                return
+            }
+            appleForegroundAttempted = true
+            try {
+                startForeground(ApplePlaybackNotification.ID, card.notification)
+            } catch (error: RuntimeException) {
+                // The ordinary Apple card is already posted. Do not retry on progress or artwork updates.
+                DiagnosticsLogStore.record("playback_service", "apple_foreground_failed",
+                    mapOf("errorType" to error.javaClass.simpleName, "appForeground" to appInForeground,
+                        "foregroundRequest" to requestedInForeground))
+                stopAppleOnlyService()
+                return
+            }
+            appleForegroundOwner = card.owner
+            lastAppleForegroundWait = null
+            clearNativeForegroundHandoff()
+            removeDisplacedNativeNotification()
+            finishResumptionForeground()
+            DiagnosticsLogStore.record("playback_service", "apple_foreground_started",
+                mapOf("appForeground" to appInForeground, "foregroundRequest" to requestedInForeground))
+            return
+        }
+
+        if (!appleForeground && active != null && !ListenTogetherHost.isActive) {
+            if (card == null || card.owner !== active) logAppleForegroundWait(active, "waiting_for_card")
+            else if (card.playing && nativeWantsPlayback) logAppleForegroundWait(active, "waiting_for_native_pause")
+        }
+
+        val owner = appleForegroundOwner
+        val nativeHandoff = owner != null && shouldKeepForegroundForNative(owner)
+        if (owner != null && (nativeHandoff || shouldKeepAppleHandoff(owner))) {
+            if (appleForegroundExit?.isActive != true || nativeHandoff != appleForegroundExitForNative) {
+                appleForegroundExit?.cancel()
+                appleForegroundExitForNative = nativeHandoff
+                val timeout = if (nativeHandoff) APPLE_TO_NATIVE_FOREGROUND_TIMEOUT_MS else APPLE_FOREGROUND_TRANSITION_TIMEOUT_MS
+                DiagnosticsLogStore.record("playback_service", "apple_foreground_handoff_held",
+                    mapOf("toNative" to nativeHandoff))
+                appleForegroundExit = serviceScope.launch {
+                    if (nativeHandoff) {
+                        delay(timeout)
+                    } else {
+                        withTimeoutOrNull(timeout) {
+                            while (shouldKeepAppleHandoff(owner)) delay(100L)
+                        }
+                    }
+                    appleForegroundExit = null
+                    if (appleForegroundOwner === owner) {
+                        val latest = ApplePlaybackNotification.card.value
+                        if (latest == null || latest.owner !== owner || !latest.playing || AppleNowPlaying.active.value !== owner ||
+                            mediaSession?.player?.playWhenReady == true || ListenTogetherHost.isActive) {
+                            finishAppleForeground("handoff_ended")
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (card != null && card.owner === active && !card.playing && nativeForegroundHandoffOwner === active &&
+            !shouldKeepAppleHandoff(card.owner)) {
+            clearNativeForegroundHandoff()
+            removeDisplacedNativeNotification()
+        }
+        val reason = if (card?.owner === owner) "paused_or_native" else "projection_lost"
+        finishAppleForeground(reason)
+    }
+
+    private fun logAppleForegroundWait(owner: AppleQueue, reason: String) {
+        val wait = owner to reason
+        if (lastAppleForegroundWait == wait) return
+        lastAppleForegroundWait = wait
+        DiagnosticsLogStore.record("playback_service", "apple_foreground_wait", mapOf("reason" to reason))
+    }
+
+    private fun shouldKeepAppleHandoff(owner: AppleQueue): Boolean {
+        if (AppleNowPlaying.active.value !== owner || ListenTogetherHost.isActive || resumptionForegroundStarted ||
+            mediaSession?.player?.playWhenReady == true) return false
+        val card = ApplePlaybackNotification.card.value
+        if (card != null && (card.owner !== owner || card.playing)) return false
+        return owner.handoffPending || (!owner.remote.recentlyControlled() &&
+            (MixedPlayback.switching || AppleNowPlaying.selecting))
+    }
+
+    private fun shouldKeepForegroundForNative(owner: AppleQueue): Boolean {
+        val card = ApplePlaybackNotification.card.value
+        val alreadyWaiting = appleForegroundExitForNative && appleForegroundExit?.isActive == true
+        return AppleNowPlaying.active.value == null && (card == null || card.owner === owner) &&
+            !ListenTogetherHost.isActive && !resumptionForegroundStarted &&
+            (alreadyWaiting || MixedPlayback.switching || MixedPlayback.nativeActive)
+    }
+
+    private fun retainNativeForegroundForApple(owner: AppleQueue) {
+        if (appleForeground || !isPlaybackOngoing || resumptionForegroundStarted || ListenTogetherHost.isActive ||
+            nativeForegroundHandoffOwner === owner) return
+        clearNativeForegroundHandoff()
+        nativeForegroundHandoffOwner = owner
+        nativeForegroundHandoff = serviceScope.launch {
+            delay(NATIVE_TO_APPLE_FOREGROUND_TIMEOUT_MS)
+            nativeForegroundHandoff = null
+            nativeForegroundHandoffOwner = null
+            if (AppleNowPlaying.active.value === owner) {
+                removeDisplacedNativeNotification()
+                DiagnosticsLogStore.record("playback_service", "native_to_apple_foreground_timeout")
+            }
+        }
+    }
+
+    private fun clearNativeForegroundHandoff() {
+        nativeForegroundHandoff?.cancel()
+        nativeForegroundHandoff = null
+        nativeForegroundHandoffOwner = null
+    }
+
+    private fun removeDisplacedNativeNotification() {
+        if (mediaSession?.player?.playWhenReady != false || ListenTogetherHost.isActive || resumptionForegroundStarted) return
+        if (!appleForeground) stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java).cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID)
+    }
+
+    private fun suppressIdleNativeNotification(session: MediaSession): Boolean {
+        val waitingForApple = nativeForegroundHandoffOwner?.let { it === AppleNowPlaying.active.value } == true
+        val player = session.player
+        return (appleForeground || waitingForApple) && (!player.playWhenReady || player.mediaItemCount == 0) &&
+            !ListenTogetherHost.isActive
+    }
+
+    private fun finishAppleForeground(reason: String) {
+        appleForegroundExit?.cancel()
+        appleForegroundExit = null
+        appleForegroundAttempted = false
+        if (appleForeground) {
+            appleForegroundOwner = null
+            // Keep the existing projection notification on pause. A released card must disappear.
+            stopForeground(STOP_FOREGROUND_DETACH)
+            if (ApplePlaybackNotification.card.value == null) {
+                getSystemService(NotificationManager::class.java).cancel(ApplePlaybackNotification.ID)
+            }
+            DiagnosticsLogStore.record("playback_service", "apple_foreground_stopped", mapOf("reason" to reason))
+        }
+        stopAppleOnlyService()
+    }
+
+    private fun stopAppleOnlyService() {
+        if (resumptionForegroundStarted || nativeForegroundHandoffOwner != null ||
+            mediaSession?.player?.let { it.playWhenReady || it.mediaItemCount > 0 } == true) return
+        val startId = appleServiceStartId ?: return
+        appleServiceStartId = null
+        stopSelfResult(startId)
     }
 
     private fun startResumptionForeground() {
@@ -1026,9 +1422,10 @@ class PipoPlaybackService : MediaLibraryService() {
         resumptionForegroundTimeoutJob?.cancel()
         resumptionForegroundTimeoutJob = null
         // Media3 接管后仅移除启动通知，不能停止它刚刚建立的前台身份。
-        if (!isPlaybackOngoing) stopForeground(STOP_FOREGROUND_REMOVE)
+        if (!isPlaybackOngoing && !appleForeground) stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(RESUMPTION_NOTIFICATION_ID)
-        if (!isPlaybackOngoing && mediaSession?.player?.mediaItemCount == 0) stopSelf()
+        if (!isPlaybackOngoing && !appleForeground && AppleNowPlaying.active.value == null &&
+            mediaSession?.player?.mediaItemCount == 0) stopSelf()
     }
 
     private fun retainForegroundForAutoResume(player: Player): Boolean {
@@ -1048,7 +1445,8 @@ class PipoPlaybackService : MediaLibraryService() {
             ): MediaNotification {
                 val expectedGeneration = ++generation
                 return delegate.createNotification(session, mediaButtonPreferences, actionFactory) { notification ->
-                    if (generation == expectedGeneration && mediaSession === session) {
+                    if (generation == expectedGeneration && mediaSession === session &&
+                        !suppressIdleNativeNotification(session)) {
                         if (retainForegroundForAutoResume(session.player)) {
                             // Media3 1.5.1 的异步封面回调绕过 service override，会按暂停态降级。
                             // 宽限期间只更新通知内容，不改变已存在的前台服务身份。
@@ -1085,7 +1483,7 @@ class PipoPlaybackService : MediaLibraryService() {
 
     private fun currentQueueFolder(player: Player): MediaItem {
         val count = player.mediaItemCount
-        val title = if (count > 0) "当前播放列表" else "Pipo 音乐"
+        val title = if (count > 0) "播放队列" else "Pipo"
         return browserFolder(
             mediaId = CURRENT_QUEUE_ID,
             title = title,
@@ -1341,7 +1739,42 @@ class PipoPlaybackService : MediaLibraryService() {
     }
 
     /** MediaItem survives service ownership changes; preserve provider identity for URL refresh. */
-    private fun trackForMediaItem(item: MediaItem): NativeTrack {
+    /**
+     * 切歌规划要靠歌词判断“唱没唱完 / 第一句在哪”，而界面层只在 App 前台时取歌词；后台听歌时由这里补上。
+     * 没有歌词的歌隔一段时间才重试，不随每次重新规划打接口。
+     */
+    private fun loadLyricsForPlanning(track: NativeTrack) {
+        val now = SystemClock.elapsedRealtime()
+        val lastAttemptMs = planningLyricsAttempts[track.id]
+        if (lastAttemptMs != null && now - lastAttemptMs < PLANNING_LYRICS_RETRY_MS) return
+        planningLyricsAttempts[track.id] = now
+        serviceScope.launch(Dispatchers.IO) {
+            val lines = try {
+                PipoGraph.repository.lyricsForTrack(track)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (lines.isNotEmpty()) {
+                DjLyricRepeats.put(track.id, lines)
+                PipoGraph.trackStructureStore.putLyrics(track.id, lines)
+            }
+            DiagnosticsLogStore.record(
+                area = "automix",
+                event = "planning_lyrics_loaded",
+                fields = mapOf(
+                    "trackId" to track.id,
+                    "lineCount" to lines.size,
+                    "elapsedMs" to SystemClock.elapsedRealtime() - now,
+                ),
+            )
+        }
+    }
+
+    private fun trackForMediaItem(spliceOrOriginal: MediaItem): NativeTrack {
+        // 拼接条目是本地 WAV：持久化/续播一律用原始条目（地址、缓存键）。
+        val item = SpliceRuntime.coordinator?.originalItem(spliceOrOriginal) ?: spliceOrOriginal
         val source: MusicSourceRef? = PlayerMediaFactory.sourceRefFrom(item.mediaMetadata)
         return NativeTrack(
             id = item.mediaId,
@@ -1350,12 +1783,13 @@ class PipoPlaybackService : MediaLibraryService() {
             artist = item.mediaMetadata.artist?.toString().orEmpty(),
             album = item.mediaMetadata.albumTitle?.toString().orEmpty(),
             artworkUrl = item.mediaMetadata.artworkUri?.toString(),
-            streamUrl = item.localConfiguration?.uri?.toString().orEmpty(),
+            streamUrl = item.localConfiguration?.uri?.toString() ?: PlayerMediaFactory.studioFileUriFrom(item.mediaMetadata).orEmpty(),
             streamCacheKey = item.localConfiguration?.customCacheKey,
             durationMs = item.mediaMetadata.extras
                 ?.getLong(PlayerMediaFactory.SOURCE_DURATION_MS_EXTRA, 0L)
                 ?: 0L,
             sourceRef = source,
+            studioPlayback = PlayerMediaFactory.studioSliceFrom(item.mediaMetadata),
         )
     }
 
@@ -1436,142 +1870,73 @@ class PipoPlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun armAudioFocusAutoResume(
-        player: Player,
-        reason: String,
-        observedExternalAudio: Boolean = false,
-        waitForAudioFocusGain: Boolean = false,
-        blocksExternalMedia: Boolean = false,
-        blocksCommunicationMode: Boolean = false,
-        pendingInternalPauseCommand: Boolean = false,
-    ) {
-        if (player.mediaItemCount == 0 || player.currentMediaItem == null) return
-        val epoch = ++nextAutoResumeEpoch
-        autoResumeState = AutoResumeState(
-            epoch = epoch,
-            mediaId = player.currentMediaItem?.mediaId.orEmpty(),
-            cause = reason,
-            blocksExternalMedia = blocksExternalMedia,
-            blocksCommunicationMode = blocksCommunicationMode,
-            pendingInternalPauseCommand = pendingInternalPauseCommand,
-        )
-        resumeAfterAudioFocusLoss = true
+    private fun armAudioFocusAutoResume(player: Player, reason: String) {
+        val mediaId = player.currentMediaItem?.mediaId ?: return
+        val state = AutoResumeState(mediaId, reason)
+        autoResumeState = state
+        if (!noisyReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    pausedRouteReceiver,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                noisyReceiverRegistered = true
+            }.onFailure { err ->
+                DiagnosticsLogStore.record(
+                    area = "playback_service",
+                    event = "paused_route_receiver_register_failed",
+                    fields = mapOf("errorType" to err::class.java.simpleName),
+                )
+            }
+        }
         autoResumeForegroundUntilMs = SystemClock.elapsedRealtime() + AUDIO_FOCUS_FOREGROUND_GRACE_MS
         audioFocusForegroundExpiryJob?.cancel()
         audioFocusForegroundExpiryJob = serviceScope.launch {
             delay(AUDIO_FOCUS_FOREGROUND_GRACE_MS)
-            if (autoResumeState?.epoch != epoch) return@launch
+            if (autoResumeState !== state) return@launch
             autoResumeForegroundUntilMs = 0L
             mediaSession?.let { session ->
                 updateNotificationSafely(session, session.player.playWhenReady, "focus-grace-expired")
             }
         }
-        waitingForAudioFocusGain = waitForAudioFocusGain
-        focusGainWaitProbes = 0
-        externalAudioObservedSincePause = observedExternalAudio
-        externalAudioQuietSinceMs = 0L
-        registerPlaybackCallback()
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_auto_resume_armed",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "epoch" to epoch,
-                "observedExternalAudio" to externalAudioObservedSincePause,
-                "waitForAudioFocusGain" to waitingForAudioFocusGain,
-                "blocksExternalMedia" to blocksExternalMedia,
-                "blocksCommunicationMode" to blocksCommunicationMode,
-                "pendingInternalPauseCommand" to pendingInternalPauseCommand,
-            ),
+            fields = playerFields(player) + mapOf("reason" to reason),
         )
-        audioFocusResumeJob?.cancel()
-        scheduleAudioFocusResumeProbe(AUDIO_FOCUS_RESUME_PROBE_MS, "delayed-probe", epoch)
     }
 
-    private fun scheduleAudioFocusResumeProbe(
-        delayMs: Long,
-        reason: String,
-        epoch: Long? = autoResumeState?.epoch,
-    ) {
-        val expectedEpoch = epoch ?: return
-        audioFocusResumeJob?.cancel()
-        audioFocusResumeJob = serviceScope.launch {
-            delay(delayMs)
-            if (autoResumeState?.epoch != expectedEpoch) return@launch
-            maybeResumeAfterExternalAudioStops(reason)
-        }
-    }
-
-    private fun scheduleAudioFocusPauseProbe(reason: String, epoch: Long = externalFocusEpoch) {
-        audioFocusPauseJob?.cancel()
-        audioFocusPauseJob = serviceScope.launch {
-            delay(AUDIO_FOCUS_POLICY_CONFIRM_MS)
-            if (externalFocusEpoch != epoch || lastExternalFocusChange == null) return@launch
-            handleExternalAudioPolicy("audio-focus-$reason")
-        }
-    }
-
-    private fun autoResumeStateFor(player: Player): AutoResumeState? {
-        val state = autoResumeState ?: return null
-        return state.takeIf { it.mediaId == player.currentMediaItem?.mediaId }
-    }
-
-    private fun confirmPendingAutoPauseCallback(player: Player, reason: String): Boolean {
-        val state = autoResumeStateFor(player) ?: return false
-        if (state.pendingInternalPauseCommand) {
-            autoResumeState = state.copy(pendingInternalPauseCommand = false)
-        }
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "external_audio_auto_pause_confirmed",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "cause" to state.cause,
-                "epoch" to state.epoch,
-            ),
-        )
-        return true
-    }
+    private fun autoResumeStateFor(player: Player): AutoResumeState? =
+        autoResumeState?.takeIf { it.mediaId == player.currentMediaItem?.mediaId }
 
     /** MediaSession/锁屏/智能代理发来的显式控制命令优先级高于自动恢复。 */
     private fun handleSessionPlayWhenReadyCommand(playWhenReady: Boolean) {
         val player = mediaSession?.player ?: return
         if (playWhenReady) {
-            // 用户/控制器明确重启播放时重新学习当前无焦点基线；这样一次自动暂停后
-            // 的手动播放也是显式覆盖，不会被同一条匿名配置再次立刻暂停。
-            unfocusedMediaBaselineCount = null
-            if (autoResumeState != null) {
-                clearAudioFocusAutoResume("session-play-command")
-            }
+            manuallyPausedMediaId = null
+            clearAudioFocusAutoResume("session-play-command")
             return
         }
-        val state = autoResumeStateFor(player)
-        if (state?.pendingInternalPauseCommand == true) {
-            autoResumeState = state.copy(pendingInternalPauseCommand = false)
-            DiagnosticsLogStore.record(
-                area = "playback_service",
-                event = "external_audio_internal_pause_command",
-                fields = playerFields(player) + mapOf(
-                    "cause" to state.cause,
-                    "epoch" to state.epoch,
-                ),
-            )
-            return
-        }
+        manuallyPausedMediaId = player.currentMediaItem?.mediaId
         playbackResumptionEpoch += 1L
         playbackResumptionJob?.cancel()
         finishResumptionForeground()
+        disarmNetworkRecovery()
         cancelPendingSourceRefresh(player, "session-pause-command")
         // 即使 player 已处于暂停、不会再产生状态回调，也能在这里识别用户/智能控制器
-        // 的明确 pause，保证之后绝不被旧的 quiet probe 自动拉起。
+        // 的明确 pause，保证之后不会被迟到的焦点回调自动拉起。
         clearAudioFocusAutoResume("session-pause-command")
         abandonAudioFocus("session-pause-command")
         trackCacheWarmer?.cancel()
     }
 
     private fun handleSessionStopCommand() {
+        manuallyPausedMediaId = null
         playbackResumptionEpoch += 1L
         playbackResumptionJob?.cancel()
+        restoredQueueJob?.cancel()
         finishResumptionForeground()
         mediaSession?.player?.let { cancelPendingSourceRefresh(it, "session-stop-command") }
         clearAudioFocusAutoResume("session-stop-command")
@@ -1588,168 +1953,230 @@ class PipoPlaybackService : MediaLibraryService() {
         )
     }
 
-    private fun pauseForAudioFocusRequestDenial(player: Player) {
-        val commandPlayer = mediaSession?.player ?: player
-        val profile = externalAudioProfile(audioManager.activePlaybackConfigurations)
-        armAudioFocusAutoResume(
-            player = commandPlayer,
-            reason = "focus-request-denied",
-            observedExternalAudio = true,
-            waitForAudioFocusGain = true,
-            blocksExternalMedia = true,
-            blocksCommunicationMode = isInCommunicationMode(),
-            pendingInternalPauseCommand = true,
-        )
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "audio_focus_request_deferred_pause",
-            fields = playerFields(commandPlayer) + mapOf(
-                "activeUsages" to profile.activeUsages,
-                "blocksExternalMedia" to profile.hasExternalMediaOrGame,
-                "communicationMode" to isInCommunicationMode(),
-            ),
-        )
-        runCatching { commandPlayer.pause() }
-            .onFailure { err ->
-                clearAudioFocusAutoResume("focus-request-pause-failed")
+    private fun updateInterruptionMonitoring() {
+        val player = notificationPlayer
+        if (ListenTogetherHost.isActive || player == null ||
+            (!player.playWhenReady && autoResumeStateFor(player) == null)
+        ) {
+            stopInterruptionMonitoring()
+            return
+        }
+        if (!recordingCallbackRegistered) {
+            runCatching {
+                audioManager.registerAudioRecordingCallback(recordingCallback, mainHandler)
+                recordingCallbackRegistered = true
+            }.onFailure { err ->
                 DiagnosticsLogStore.record(
                     area = "playback_service",
-                    event = "audio_focus_request_deferred_pause_failed",
-                    fields = playerFields(commandPlayer) + mapOf(
-                        "errorType" to err::class.java.simpleName,
-                        "message" to err.message,
-                    ),
+                    event = "audio_recording_callback_register_failed",
+                    fields = mapOf("errorType" to err::class.java.simpleName),
                 )
             }
+        }
+        if (allowConcurrentPlayback && !playbackCallbackRegistered) {
+            runCatching {
+                audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
+                playbackCallbackRegistered = true
+            }.onFailure { err ->
+                DiagnosticsLogStore.record(
+                    area = "playback_service",
+                    event = "audio_playback_callback_register_failed",
+                    fields = mapOf("errorType" to err::class.java.simpleName),
+                )
+            }
+        }
+        checkLocalInterruption()
     }
 
-    private fun updatePlaybackCallbackRegistration(player: Player? = mediaSession?.player) {
-        val shouldMonitor = resumeAfterAudioFocusLoss ||
-            currentExternalDuckingGain < 0.999f ||
-            player?.playWhenReady == true ||
-            player?.isPlaying == true
-        if (shouldMonitor) {
-            registerPlaybackCallback()
-        } else {
-            unregisterPlaybackCallback()
+    private fun stopInterruptionMonitoring() {
+        mainHandler.removeCallbacks(interruptionProbe)
+        voiceInputActive = false
+        localInterruptionActive = false
+        localQuietUntilMs = 0L
+        if (recordingCallbackRegistered) {
+            recordingCallbackRegistered = false
+            runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
+        }
+        if (playbackCallbackRegistered) {
+            playbackCallbackRegistered = false
+            runCatching { audioManager.unregisterAudioPlaybackCallback(playbackCallback) }
         }
     }
 
-    private fun registerPlaybackCallback() {
-        if (playbackCallbackRegistered) return
-        runCatching {
-            audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
-            playbackCallbackRegistered = true
-        }.onFailure { err ->
+    private fun checkLocalInterruption(
+        reason: String = "local-interruption-ended",
+        voiceInput: Boolean? = null,
+    ) {
+        mainHandler.removeCallbacks(interruptionProbe)
+        val player = notificationPlayer ?: return
+        val pending = autoResumeStateFor(player) != null
+        if (ListenTogetherHost.isActive || (!player.playWhenReady && !pending)) {
+            stopInterruptionMonitoring()
+            return
+        }
+        val recording = !LiveAudioFocus.active.value && (voiceInput ?: runCatching {
+            audioManager.activeRecordingConfigurations.any(::isVoiceInput)
+        }.getOrDefault(voiceInputActive))
+        if (voiceInputActive != recording) {
+            voiceInputActive = recording
             DiagnosticsLogStore.record(
                 area = "playback_service",
-                event = "audio_playback_callback_register_failed",
-                fields = mapOf(
-                    "errorType" to err::class.java.simpleName,
-                    "message" to err.message,
-                ),
+                event = "voice_input_changed",
+                fields = mapOf("active" to recording, "focus" to focusState.name, "resumePending" to pending),
             )
+        }
+        val wasBlocked = localInterruptionActive
+        localInterruptionActive = recording || (allowConcurrentPlayback &&
+            (isInCommunicationMode() || audioManager.mode == AudioManager.MODE_RINGTONE ||
+                audioManager.activePlaybackConfigurations.any {
+                    it.audioAttributes.usage == android.media.AudioAttributes.USAGE_ALARM ||
+                        it.audioAttributes.usage == android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                }))
+        if (localInterruptionActive) {
+            localQuietUntilMs = 0L
+            if (player.playWhenReady && !pending && player.currentMediaItem != null) {
+                pauseForInterruption(if (recording) "voice-input" else "concurrent-call-or-alarm")
+                return
+            }
+            // 仅在打断期间复核遗漏的结束回调，不轮询其他应用的媒体播放状态。
+            mainHandler.postDelayed(interruptionProbe, INTERRUPTION_RECHECK_MS)
+            return
+        }
+        if (pending) {
+            val now = SystemClock.elapsedRealtime()
+            if (wasBlocked) localQuietUntilMs = now + LOCAL_QUIET_BEFORE_RESUME_MS
+            if (localQuietUntilMs > now) {
+                mainHandler.postDelayed(interruptionProbe, localQuietUntilMs - now)
+                return
+            }
+            // 录音和暂时失焦可能以任意顺序结束，不能提前抢回焦点。
+            if (allowConcurrentPlayback || focusState == FocusState.Held || focusState == FocusState.None) {
+                resumeInterruptedPlayback(reason)
+                return
+            }
+        }
+        if (allowConcurrentPlayback) mainHandler.postDelayed(interruptionProbe, INTERRUPTION_RECHECK_MS)
+    }
+
+    // 仅观察系统提供的录音配置，不读取音频。普通应用拿不到录音方的包名。
+    private fun isVoiceInput(config: AudioRecordingConfiguration): Boolean {
+        if (Build.VERSION.SDK_INT >= 29 && config.isClientSilenced) return false
+        return when (config.clientAudioSource) {
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> true
+            else -> false
         }
     }
 
-    private fun unregisterPlaybackCallback() {
-        if (!playbackCallbackRegistered) return
-        runCatching {
-            audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+    private fun unregisterPausedRouteReceiver() {
+        if (!noisyReceiverRegistered) return
+        unregisterReceiver(pausedRouteReceiver)
+        noisyReceiverRegistered = false
+    }
+
+    /**
+     * 普通播放保留原始增益。DJ 根据整曲 LUFS 与峰值对齐，已渲染条目使用单位增益。
+     * 缓存测量不会改动正在播放的选择，seek、接缝及辅主交权都沿用同一个值。
+     */
+    private fun applyTrackLoudness(mediaItem: MediaItem?) {
+        val mediaId = mediaItem?.mediaId
+        val isClip = mediaItem == null || mediaId == null || mediaId.startsWith("automix:") ||
+            mediaId.startsWith("studio-mixtape:") || SpliceItems.isSplice(mediaItem)
+        val djActive = DjMode.isActive()
+        val rmsDb = if (djActive) mediaId?.let { PipoGraph.audioFeaturesStore.get(it)?.rmsDb } else null
+        val player = mediaSession?.player
+        val next = player?.let { live ->
+            live.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET }?.let(live::getMediaItemAt)
         }
-        playbackCallbackRegistered = false
+        PlaybackLoudness.retain(mediaItem, next)
+        val selected = when {
+            !djActive -> PlaybackLoudness.Gain(1f, "original")
+            isClip -> PlaybackLoudness.Gain(1f, "neutral")
+            else -> PlaybackLoudness.gainFor(mediaItem, rmsDb)
+        }
+        playbackGain.setLinear(selected.linear)
+        if (djActive) {
+            PlaybackLoudness.requestAnalysis(this, mediaItem)
+            PlaybackLoudness.requestAnalysis(this, next)
+        }
+        DiagnosticsLogStore.record(
+            area = "playback",
+            event = "loudness_gain_mode",
+            fields = mapOf(
+                "mediaId" to mediaId, "mode" to selected.mode, "rmsDb" to rmsDb,
+                "gainLinear" to selected.linear, "integratedLufs" to selected.lufs,
+                "referenceLufs" to selected.referenceLufs,
+            ),
+        )
     }
 
     private fun updateConcurrentPlayback(enabled: Boolean) {
         if (allowConcurrentPlayback == enabled) return
-        val player = mediaSession?.player ?: return
-        // 只有仍有效的自动暂停意图可以随策略切换恢复；显式暂停已在 session 命令中清除。
-        val pendingResume = autoResumeStateFor(player)
+        val player = notificationPlayer ?: return
+        stopInterruptionMonitoring()
         allowConcurrentPlayback = enabled
-        clearAudioFocusAutoResume("concurrent-playback-$enabled")
         abandonAudioFocus("concurrent-playback-$enabled")
-        audioDuckingJob?.cancel()
-        audioDuckingJob = null
-        audioDuckingRestoreJob?.cancel()
-        audioDuckingRestoreJob = null
-        externalDuckingQuietSinceMs = 0L
-        setExternalAudioDuckingGain(1f)
-        unfocusedMediaBaselineCount = null
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "concurrent_playback_changed",
             fields = playerFields(player) + mapOf("enabled" to enabled),
         )
-        if (pendingResume != null && !player.playWhenReady && !player.isPlaying) {
-            armAudioFocusAutoResume(
-                player = player,
-                reason = "playback-policy-changed-${pendingResume.cause}",
-                observedExternalAudio = true,
-                waitForAudioFocusGain = !enabled,
-                blocksExternalMedia = pendingResume.blocksExternalMedia,
-                blocksCommunicationMode = pendingResume.blocksCommunicationMode,
-            )
+        if (!enabled && player.playWhenReady && !requestAudioFocusForPlayback("concurrent-playback-disabled")) {
+            pauseWithoutResume("focus-request-denied")
         }
-        if ((player.playWhenReady || player.isPlaying) &&
-            !requestAudioFocusForPlayback("concurrent-playback-disabled")
-        ) {
-            pauseForAudioFocusRequestDenial(player)
-        }
-        handleExternalAudioPolicy("concurrent-playback-$enabled")
-        updatePlaybackCallbackRegistration(player)
+        updateInterruptionMonitoring()
     }
 
     private fun requestAudioFocusForPlayback(reason: String): Boolean {
-        // 并播不申请焦点，避免抢停其他应用，也不触发系统的焦点淡出/降音量。
-        if (allowConcurrentPlayback) return true
+        // 并播不抢焦点，本应用语音通话由 LiveAudioFocus 持有焦点。
+        if (allowConcurrentPlayback || LiveAudioFocus.active.value) return true
+        if (focusState == FocusState.Held || focusState == FocusState.Ducked) return true
         if (Build.VERSION.SDK_INT >= 35 && !AppForeground.isForeground.value &&
             !isPlaybackOngoing && !resumptionForegroundStarted
         ) {
             val session = mediaSession ?: return false
             if (session.player.mediaItemCount == 0) return false
-            if (session.player.playbackState == Player.STATE_IDLE) {
-                session.player.prepare()
-            }
-            if (!updateNotificationSafely(session, true, "before-audio-focus-$reason")) {
-                lastAudioFocusRequestResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
-                return false
-            }
+            if (session.player.playbackState == Player.STATE_IDLE) session.player.prepare()
+            if (!updateNotificationSafely(session, true, "before-audio-focus-$reason")) return false
         }
-        if (hasAudioFocus) {
-            lastAudioFocusRequestResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            return true
-        }
-        val request = audioFocusRequest ?: return true
+        // 主动重播时换用新监听器，避免上一轮排队的 GAIN 恢复已经取消的播放。
+        if (audioFocusRequest != null) abandonAudioFocus("new-play-command")
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener({ change ->
+                if (audioFocusRequest === request) handleAudioFocusChange(change)
+            }, mainHandler)
+            .build()
         val result = audioManager.requestAudioFocus(request)
-        lastAudioFocusRequestResult = result
         val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        hasAudioFocus = granted
-        waitingForAudioFocusGain = result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
         if (granted) {
-            lastExternalFocusChange = null
-            resetExternalAudioPolicyWindow()
+            audioFocusRequest = request
+            focusState = FocusState.Held
+            updateDuckingGain()
         }
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_request",
-            fields = mapOf(
-                "reason" to reason,
-                "result" to audioFocusRequestResultName(result),
-            ),
+            fields = mapOf("reason" to reason, "result" to audioFocusRequestResultName(result)),
         )
         return granted
     }
 
     private fun abandonAudioFocus(reason: String) {
         val request = audioFocusRequest ?: return
+        audioFocusRequest = null
+        focusState = FocusState.None
         runCatching { audioManager.abandonAudioFocusRequest(request) }
-        hasAudioFocus = false
-        waitingForAudioFocusGain = false
-        lastExternalFocusChange = null
-        externalFocusEpoch += 1L
-        audioFocusPauseJob?.cancel()
-        audioFocusPauseJob = null
-        resetExternalAudioPolicyWindow()
+        updateDuckingGain()
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_abandoned",
@@ -1757,913 +2184,144 @@ class PipoPlaybackService : MediaLibraryService() {
         )
     }
 
+    // 其他应用播放时直接响应系统焦点，不根据匿名音轨数量或页面状态推断播放。
     private fun handleAudioFocusChange(focusChange: Int) {
-        // abandon 后主线程队列中仍可能残留旧焦点回调。
-        if (allowConcurrentPlayback) return
-        val player = mediaSession?.player
+        if (allowConcurrentPlayback || ListenTogetherHost.isActive) return
+        val player = notificationPlayer ?: return
+        val wasPlaying = player.isPlaying || crossfadeController?.hasActiveAuxPlayback == true
+        val pending = autoResumeStateFor(player) != null
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_changed",
-            fields = player?.let(::playerFields).orEmpty() + mapOf(
+            fields = playerFields(player) + mapOf(
                 "focusChange" to audioFocusChangeName(focusChange),
+                "resumePending" to pending,
             ),
         )
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                hasAudioFocus = true
-                lastAudioFocusRequestResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-                waitingForAudioFocusGain = false
-                focusGainWaitProbes = 0
-                lastExternalFocusChange = null
-                externalFocusEpoch += 1L
-                audioFocusPauseJob?.cancel()
-                audioFocusPauseJob = null
-                resetExternalAudioPolicyWindow()
-                handleExternalAudioPolicy("audio-focus-gain")
-            }
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                hasAudioFocus = false
-                waitingForAudioFocusGain = false
-                externalFocusEpoch += 1L
-                lastExternalFocusChange = focusChange
-                lastExternalFocusInterruptionAtMs = SystemClock.elapsedRealtime()
-                if (player?.isPlaying == true || player?.playWhenReady == true) {
-                    handleExternalAudioPolicy("audio-focus-loss")
-                }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusState = FocusState.Ducked
+                updateDuckingGain()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                hasAudioFocus = false
-                waitingForAudioFocusGain = true
-                externalFocusEpoch += 1L
-                lastExternalFocusChange = focusChange
-                lastExternalFocusInterruptionAtMs = SystemClock.elapsedRealtime()
-                if (player?.isPlaying == true || player?.playWhenReady == true) {
-                    handleExternalAudioPolicy("audio-focus-loss-transient")
-                    scheduleAudioFocusPauseProbe("loss-transient")
+                focusState = FocusState.TransientLoss
+                if (wasPlaying || pending) {
+                    pauseForInterruption("transient-focus-loss")
+                } else if (player.playWhenReady) {
+                    pauseWithoutResume("focus-loss-before-playback")
                 }
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                hasAudioFocus = false
-                waitingForAudioFocusGain = true
-                externalFocusEpoch += 1L
-                lastExternalFocusChange = focusChange
-                lastExternalFocusInterruptionAtMs = SystemClock.elapsedRealtime()
-                if (player?.isPlaying == true || player?.playWhenReady == true) {
-                    handleExternalAudioPolicy("audio-focus-duck")
-                    scheduleAudioFocusPauseProbe("duck")
-                }
+            AudioManager.AUDIOFOCUS_LOSS -> pauseWithoutResume("permanent-focus-loss")
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                focusState = FocusState.Held
+                updateDuckingGain()
+                if (pending) checkLocalInterruption("audio-focus-gain")
             }
         }
     }
 
-    private fun maybeResumeAfterExternalAudioStops(
-        reason: String,
-        configs: List<AudioPlaybackConfiguration> = audioManager.activePlaybackConfigurations,
-    ) {
-        if (!resumeAfterAudioFocusLoss) return
-        val player = mediaSession?.player ?: return
+    private fun updateDuckingGain() {
+        // 在主辅两条音频链的末端统一乘增益，避免覆盖交叉淡化或响度归一的音量。
+        val gain = if (focusState == FocusState.Ducked || LiveAudioFocus.active.value) DUCK_GAIN else 1f
+        playbackGain.setDuckingLinear(gain)
+        auxPlaybackGain.setDuckingLinear(gain)
+    }
+
+    private fun pauseForInterruption(reason: String) {
+        val player = notificationPlayer ?: return
+        if (autoResumeStateFor(player) == null) {
+            if (!player.playWhenReady || player.currentMediaItem == null) return
+            armAudioFocusAutoResume(player, reason)
+        }
+        // 服务内部暂停不经过 MediaSession 的用户指令入口，避免把自动暂停识别为手动暂停。
+        if (player.playWhenReady) player.playerForRecovery.pause()
+    }
+
+    private fun pauseWithoutResume(reason: String) {
+        val player = notificationPlayer ?: return
+        clearAudioFocusAutoResume(reason)
+        if (player.playWhenReady) player.playerForRecovery.pause()
+        abandonAudioFocus(reason)
+    }
+
+    private fun resumeInterruptedPlayback(reason: String) {
+        val player = notificationPlayer ?: return
         val state = autoResumeStateFor(player)
-        if (state == null) {
-            clearAudioFocusAutoResume("missing-or-stale-state-$reason")
-            return
-        }
-        if (player.isPlaying || player.mediaItemCount == 0 || player.currentMediaItem == null) {
-            clearAudioFocusAutoResume("not-needed-$reason")
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        val focusChange = lastExternalFocusChange
-        val hasRecentFocusSignal = focusChange != null &&
-            now - lastExternalFocusInterruptionAtMs <= EXTERNAL_FOCUS_FALLBACK_WINDOW_MS
-        val profile = externalAudioProfileForPolicy(configs, hasRecentFocusSignal, reason)
-        if (hasExternalPauseBlockingAudio(profile)) {
-            externalAudioObservedSincePause = true
-            externalAudioQuietSinceMs = 0L
-            scheduleAudioFocusResumeProbe(AUDIO_FOCUS_RESUME_PROBE_MS, "external-still-active")
-            return
-        }
-        if (!externalAudioObservedSincePause) {
-            DiagnosticsLogStore.record(
-                area = "playback_service",
-                event = "audio_focus_auto_resume_waiting",
-                fields = playerFields(player) + mapOf(
-                    "reason" to reason,
-                    "wait" to "no-external-audio-observed",
-                    "epoch" to state.epoch,
-                    "cause" to state.cause,
-                ),
-            )
-            scheduleAudioFocusResumeProbe(AUDIO_FOCUS_RESUME_PROBE_MS, "wait-external-observed")
-            return
-        }
-        if (externalAudioQuietSinceMs == 0L) {
-            externalAudioQuietSinceMs = now
-            scheduleAudioFocusResumeProbe(EXTERNAL_AUDIO_QUIET_BEFORE_RESUME_MS, "quiet-window")
-            return
-        }
-        val quietForMs = now - externalAudioQuietSinceMs
-        if (quietForMs < EXTERNAL_AUDIO_QUIET_BEFORE_RESUME_MS) {
-            scheduleAudioFocusResumeProbe(
-                EXTERNAL_AUDIO_QUIET_BEFORE_RESUME_MS - quietForMs,
-                "quiet-window",
-            )
-            return
-        }
-        if (!requestAudioFocusForPlayback("auto-resume-$reason")) {
-            focusGainWaitProbes += 1
-            val retryBaseMs = if (
-                lastAudioFocusRequestResult == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
-            ) {
-                AUDIO_FOCUS_RESUME_PROBE_MS
-            } else {
-                AUDIO_FOCUS_FAILED_RETRY_BASE_MS
-            }
-            val retryMultiplier = 1L shl (focusGainWaitProbes - 1).coerceIn(0, 3)
-            val retryDelayMs = (retryBaseMs * retryMultiplier)
-                .coerceAtMost(AUDIO_FOCUS_RETRY_MAX_DELAY_MS)
-            DiagnosticsLogStore.record(
-                area = "playback_service",
-                event = "audio_focus_auto_resume_focus_pending",
-                fields = playerFields(player) + mapOf(
-                    "epoch" to state.epoch,
-                    "attempt" to focusGainWaitProbes,
-                    "requestResult" to audioFocusRequestResultName(lastAudioFocusRequestResult),
-                    "retryDelayMs" to retryDelayMs,
-                ),
-            )
-            scheduleAudioFocusResumeProbe(retryDelayMs, "focus-not-ready")
-            return
-        }
-        focusGainWaitProbes = 0
-        if (autoResumeState?.epoch != state.epoch) return
+        clearAudioFocusAutoResume(reason)
+        if (state == null || player.playWhenReady || player.playbackState == Player.STATE_ENDED ||
+            ListenTogetherHost.isActive || mediaSession?.player !== player
+        ) return
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_auto_resume",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "quietForMs" to quietForMs,
-                "epoch" to state.epoch,
-                "cause" to state.cause,
-            ),
+            fields = playerFields(player) + mapOf("reason" to reason, "cause" to state.cause),
         )
-        restoreExternalAudioDucking("auto-resume-$reason", quietMs = 0L)
-        player.prepare()
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.play()
     }
 
-    private fun handleExternalAudioPolicy(
-        reason: String,
-        configs: List<AudioPlaybackConfiguration> = audioManager.activePlaybackConfigurations,
-    ) {
-        val player = mediaSession?.player ?: return
-        val now = SystemClock.elapsedRealtime()
-        val focusChange = lastExternalFocusChange
-        val hasRecentFocusSignal = focusChange != null &&
-            now - lastExternalFocusInterruptionAtMs <= EXTERNAL_FOCUS_FALLBACK_WINDOW_MS
-        val profile = externalAudioProfileForPolicy(configs, hasRecentFocusSignal, reason)
-        // 并播只保留通话/闹钟保护，不把媒体数量或普通焦点变化作为暂停依据。
-        if (allowConcurrentPlayback) {
-            resetExternalAudioPolicyWindow()
-            if (hasConcurrentPlaybackInterruption(profile)) {
-                pauseForExternalAudioPolicy(
-                    player = player,
-                    reason = reason,
-                    profile = profile,
-                    policy = ExternalAudioPolicy(
-                        action = ExternalAudioAction.Pause,
-                        decision = "pause_concurrent_call_or_alarm",
-                    ),
-                    focusChange = null,
-                    durationMs = 0L,
-                )
-            } else {
-                maybeResumeAfterExternalAudioStops(reason, configs)
-            }
-            // 不持有焦点时仍观察通信模式；部分设备切换 mode 不会发播放配置回调。
-            // 暂停后改由已有的同曲恢复 probe 接管，手动暂停则不再调度。
-            if (player.playWhenReady || player.isPlaying) {
-                scheduleExternalAudioPolicyProbe(CONCURRENT_CALL_PROBE_MS, "concurrent-call")
-            }
-            return
-        }
-        // Focus 回调通常先于 playback configuration 回调到达。若 transient/duck
-        // 之后配置已经明确为空，不要再被“最近有过焦点丢失”挡住恢复；只有永久
-        // LOSS 且还没有建立自动恢复状态时，才保留无配置也暂停的兜底。
-        val holdUnobservedPermanentLoss = focusChange == AudioManager.AUDIOFOCUS_LOSS &&
-            !resumeAfterAudioFocusLoss
-        if (!profile.hasAnyExternalAudio && !holdUnobservedPermanentLoss) {
-            resetExternalAudioPolicyWindow()
-            maybeRestoreExternalAudioDucking(reason)
-            maybeResumeAfterExternalAudioStops(reason, configs)
-            return
-        }
-
-        val policyKey = externalAudioPolicyKey(profile, focusChange)
-        if (externalAudioPolicyKey != policyKey) {
-            externalAudioPolicyKey = policyKey
-            externalAudioPolicyStartedAtMs = now
-            externalAudioPolicyEpoch += 1L
-            externalAudioPolicyProbeJob?.cancel()
-            externalAudioPolicyProbeJob = null
-        } else if (externalAudioPolicyStartedAtMs == 0L) {
-            externalAudioPolicyStartedAtMs = now
-        }
-        val durationMs = now - externalAudioPolicyStartedAtMs
-        val policy = decideExternalAudioPolicy(
-            profile = profile,
-            focusChange = focusChange,
-            durationMs = durationMs,
-            hasRecentFocusSignal = hasRecentFocusSignal,
-        )
-        recordExternalAudioPolicyDecision(
-            player = player,
-            reason = reason,
-            profile = profile,
-            policy = policy,
-            focusChange = focusChange,
-            durationMs = durationMs,
-        )
-
-        when (policy.action) {
-            ExternalAudioAction.Ignore -> {
-                recordExternalAudioMisfireIgnored(player, reason, profile, policy, focusChange, durationMs)
-                restoreExternalAudioDucking("ignore-${policy.decision}-$reason", quietMs = 0L)
-                if (policy.nextProbeMs > 0L) {
-                    scheduleExternalAudioPolicyProbe(policy.nextProbeMs, "ignore-${policy.decision}")
-                }
-            }
-            ExternalAudioAction.Duck -> {
-                applyExternalAudioDucking(player, reason, profile, policy, focusChange, durationMs)
-                scheduleExternalAudioPolicyProbe(
-                    policy.nextProbeMs.takeIf { it > 0L } ?: AUDIO_DUCKING_STATE_PROBE_MS,
-                    "duck-${policy.decision}",
-                )
-            }
-            ExternalAudioAction.Pause -> {
-                pauseForExternalAudioPolicy(player, reason, profile, policy, focusChange, durationMs)
-            }
-        }
-    }
-
-    private fun scheduleExternalAudioPolicyProbe(
-        delayMs: Long,
-        reason: String,
-        epoch: Long = externalAudioPolicyEpoch,
-    ) {
-        externalAudioPolicyProbeJob?.cancel()
-        externalAudioPolicyProbeJob = serviceScope.launch {
-            delay(delayMs.coerceAtLeast(1L))
-            if (externalAudioPolicyEpoch != epoch) return@launch
-            handleExternalAudioPolicy("policy-probe-$reason")
-        }
-    }
-
-    private fun resetExternalAudioPolicyWindow() {
-        externalAudioPolicyEpoch += 1L
-        externalAudioPolicyKey = null
-        externalAudioPolicyStartedAtMs = 0L
-        externalAudioPolicyProbeJob?.cancel()
-        externalAudioPolicyProbeJob = null
-        lastExternalPolicyLogKey = null
-    }
-
-    private fun externalAudioProfile(configs: List<AudioPlaybackConfiguration>): ExternalAudioProfile {
-        val activeConfigs = configs.filter(::isPlaybackConfigActiveForPolicy)
-        val ownUidConfigs = activeConfigs.filter(::isOwnPlaybackConfig)
-        val policyConfigs = if (ownUidConfigs.isNotEmpty()) {
-            activeConfigs.filterNot(::isOwnPlaybackConfig)
-        } else {
-            activeConfigs
-        }
-        val usages = policyConfigs.map { it.audioAttributes.usage }
-        val ownExpectedCount = if (ownUidConfigs.isNotEmpty()) 0 else expectedOwnMediaPlaybackCount()
-        val externalMediaCount = (usages.count(::isMediaPlaybackUsage) - ownExpectedCount)
-            .coerceAtLeast(0)
-        return ExternalAudioProfile(
-            activeUsages = activeUsageSummary(policyConfigs),
-            rawActiveUsages = activeUsageSummary(activeConfigs),
-            inactiveConfigCount = configs.size - activeConfigs.size,
-            ownUidConfigCount = ownUidConfigs.size,
-            ownExpectedMediaCount = ownExpectedCount,
-            observedExternalMediaOrGameCount = externalMediaCount,
-            unfocusedMediaBaselineCount = 0,
-            externalMediaOrGameCount = externalMediaCount,
-            hasExternalMediaOrGame = externalMediaCount > 0,
-            hasVoiceOrAssistant = usages.any(::isVoiceOrAssistantUsage),
-            hasNavigation = usages.any(::isNavigationUsage),
-            hasNotification = usages.any(::isNotificationOrSonificationUsage),
-            hasAlarmOrRingtone = usages.any(::isAlarmOrRingtoneUsage),
-        )
-    }
-
-    private fun externalAudioProfileForPolicy(
-        configs: List<AudioPlaybackConfiguration>,
-        hasRecentFocusSignal: Boolean,
-        reason: String,
-    ): ExternalAudioProfile {
-        val profile = externalAudioProfile(configs)
-        if (hasRecentFocusSignal) {
-            return profile.copy(
-                unfocusedMediaBaselineCount = unfocusedMediaBaselineCount ?: 0,
-            )
-        }
-        // 能识别本进程 UID 时，externalMediaOrGameCount 已经是真实外部数量，不需要基线。
-        if (profile.ownUidConfigCount > 0) {
-            unfocusedMediaBaselineCount = null
-            return profile
-        }
-
-        val observedCount = profile.externalMediaOrGameCount
-        val previousBaseline = unfocusedMediaBaselineCount
-        val baseline = when {
-            previousBaseline == null -> observedCount
-            observedCount < previousBaseline -> observedCount
-            else -> previousBaseline
-        }
-        if (baseline != previousBaseline) {
-            unfocusedMediaBaselineCount = baseline
-            DiagnosticsLogStore.record(
-                area = "playback_service",
-                event = "external_audio_unfocused_media_baseline",
-                fields = mediaSession?.player?.let(::playerFields).orEmpty() + mapOf(
-                    "reason" to reason,
-                    "previousBaselineCount" to previousBaseline,
-                    "baselineCount" to baseline,
-                    "observedExternalMediaOrGameCount" to observedCount,
-                ),
-            )
-        }
-        val effectiveCount = (observedCount - baseline).coerceAtLeast(0)
-        return profile.copy(
-            observedExternalMediaOrGameCount = observedCount,
-            unfocusedMediaBaselineCount = baseline,
-            externalMediaOrGameCount = effectiveCount,
-            hasExternalMediaOrGame = effectiveCount > 0,
-        )
-    }
-
-    private fun isPlaybackConfigActiveForPolicy(config: AudioPlaybackConfiguration): Boolean {
-        return invokeBooleanPlaybackConfigMethod(config, "isActive") ?: true
-    }
-
-    private fun isOwnPlaybackConfig(config: AudioPlaybackConfiguration): Boolean {
-        val uid = invokeIntPlaybackConfigMethod(config, "getClientUid") ?: return false
-        return uid == Process.myUid()
-    }
-
-    private fun invokeBooleanPlaybackConfigMethod(
-        config: AudioPlaybackConfiguration,
-        methodName: String,
-    ): Boolean? {
-        return runCatching {
-            val method = config.javaClass.methods.firstOrNull { method ->
-                method.name == methodName && method.parameterTypes.isEmpty()
-            } ?: return null
-            method.invoke(config) as? Boolean
-        }.getOrNull()
-    }
-
-    private fun invokeIntPlaybackConfigMethod(
-        config: AudioPlaybackConfiguration,
-        methodName: String,
-    ): Int? {
-        return runCatching {
-            val method = config.javaClass.methods.firstOrNull { method ->
-                method.name == methodName && method.parameterTypes.isEmpty()
-            } ?: return null
-            method.invoke(config) as? Int
-        }.getOrNull()
-    }
-
-    private fun externalAudioPolicyKey(profile: ExternalAudioProfile, focusChange: Int?): String {
-        val category = when {
-            profile.hasAlarmOrRingtone -> "alarm"
-            isInCommunicationMode() -> "communication-mode"
-            profile.hasVoiceOrAssistant -> "voice"
-            profile.hasNavigation -> "navigation"
-            profile.hasExternalMediaOrGame -> "media"
-            profile.hasNotification -> "notification"
-            focusChange == AudioManager.AUDIOFOCUS_LOSS -> "focus-loss"
-            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> "focus-transient"
-            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "focus-duck"
-            else -> "none"
-        }
-        return if (focusChange == null) category else "$category:focus-$externalFocusEpoch"
-    }
-
-    private fun decideExternalAudioPolicy(
-        profile: ExternalAudioProfile,
-        focusChange: Int?,
-        durationMs: Long,
-        hasRecentFocusSignal: Boolean,
-    ): ExternalAudioPolicy {
-        val waitForGain = waitingForAudioFocusGain && !hasAudioFocus
-        if (profile.hasAlarmOrRingtone) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Pause,
-                decision = "pause_alarm_or_ringtone",
-                waitForAudioFocusGain = waitForGain,
-            )
-        }
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS && !profile.hasAnyExternalAudio) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Pause,
-                decision = "pause_focus_loss",
-                waitForAudioFocusGain = waitForGain,
-            )
-        }
-        if (isInCommunicationMode()) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Pause,
-                decision = "pause_communication_mode",
-                waitForAudioFocusGain = waitForGain,
-            )
-        }
-        if (profile.hasVoiceOrAssistant) {
-            if (durationMs >= EXTERNAL_VOICE_PAUSE_AFTER_MS) {
-                return ExternalAudioPolicy(
-                    action = ExternalAudioAction.Pause,
-                    decision = "pause_long_voice",
-                    waitForAudioFocusGain = waitForGain,
-                )
-            }
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Duck,
-                decision = "duck_voice",
-                targetGain = VOICE_DUCK_GAIN,
-                attackMs = EXTERNAL_AUDIO_DUCK_FAST_ATTACK_MS,
-                restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-            )
-        }
-        if (profile.hasNavigation) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Duck,
-                decision = "duck_navigation",
-                targetGain = NAVIGATION_DUCK_GAIN,
-                attackMs = EXTERNAL_AUDIO_DUCK_FAST_ATTACK_MS,
-                restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-            )
-        }
-        if (profile.hasExternalMediaOrGame) {
-            // 部分短视频/游戏只更新 AudioPlaybackConfiguration，并不规范地申请
-            // AudioFocus。只有其数量相对当前播放会话的匿名 media 基线确实增加，
-            // 才会走到这里；保留一个很短的误触发确认窗后再 duck -> pause。
-            if (!hasRecentFocusSignal && durationMs < EXTERNAL_MEDIA_MISFIRE_IGNORE_MS) {
-                return ExternalAudioPolicy(
-                    action = ExternalAudioAction.Ignore,
-                    decision = "ignore_media_confirming_without_focus",
-                    nextProbeMs = EXTERNAL_MEDIA_MISFIRE_IGNORE_MS - durationMs,
-                )
-            }
-            if (durationMs < EXTERNAL_MEDIA_MISFIRE_IGNORE_MS) {
-                return ExternalAudioPolicy(
-                    action = ExternalAudioAction.Ignore,
-                    decision = "ignore_media_misfire",
-                    nextProbeMs = EXTERNAL_MEDIA_MISFIRE_IGNORE_MS - durationMs,
-                )
-            }
-            if (durationMs < EXTERNAL_MEDIA_PAUSE_AFTER_MS) {
-                return ExternalAudioPolicy(
-                    action = ExternalAudioAction.Duck,
-                    decision = if (
-                        focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
-                        focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
-                    ) {
-                        "duck_external_media_transient"
-                    } else {
-                        "duck_external_media_confirming"
-                    },
-                    targetGain = MEDIA_TRANSIENT_DUCK_GAIN,
-                    attackMs = EXTERNAL_AUDIO_DUCK_FAST_ATTACK_MS,
-                    restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                    restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-                    nextProbeMs = minOf(
-                        AUDIO_DUCKING_STATE_PROBE_MS,
-                        EXTERNAL_MEDIA_PAUSE_AFTER_MS - durationMs,
-                    ),
-                )
-            }
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Pause,
-                decision = "pause_external_media",
-                waitForAudioFocusGain = waitForGain,
-            )
-        }
-        if (profile.hasNotification) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Duck,
-                decision = "duck_notification",
-                targetGain = NOTIFICATION_DUCK_GAIN,
-                attackMs = EXTERNAL_AUDIO_DUCK_NOTIFICATION_ATTACK_MS,
-                restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-            )
-        }
-        if (hasRecentFocusSignal && focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Duck,
-                decision = "duck_focus_can_duck",
-                targetGain = NOTIFICATION_DUCK_GAIN,
-                attackMs = EXTERNAL_AUDIO_DUCK_NOTIFICATION_ATTACK_MS,
-                restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-            )
-        }
-        if (hasRecentFocusSignal && focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            return ExternalAudioPolicy(
-                action = ExternalAudioAction.Duck,
-                decision = "duck_focus_transient",
-                targetGain = VOICE_DUCK_GAIN,
-                attackMs = EXTERNAL_AUDIO_DUCK_FAST_ATTACK_MS,
-                restoreQuietMs = EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS,
-                restoreMs = EXTERNAL_AUDIO_DUCK_RESTORE_MS,
-            )
-        }
-        return ExternalAudioPolicy(action = ExternalAudioAction.Ignore, decision = "ignore_no_policy_audio")
-    }
-
-    private fun applyExternalAudioDucking(
-        player: Player,
-        reason: String,
-        profile: ExternalAudioProfile,
-        policy: ExternalAudioPolicy,
-        focusChange: Int?,
-        durationMs: Long,
-    ) {
-        currentExternalDuckingRestoreQuietMs = policy.restoreQuietMs
-        currentExternalDuckingRestoreMs = policy.restoreMs
-        externalDuckingQuietSinceMs = 0L
-        audioDuckingRestoreJob?.cancel()
-        audioDuckingRestoreJob = null
-        val target = policy.targetGain.coerceIn(EXTERNAL_AUDIO_DUCK_MIN_GAIN, 1f)
-        if (kotlin.math.abs(currentExternalDuckingGain - target) < 0.01f) return
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "external_audio_duck_applied",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "decision" to policy.decision,
-                "focusChange" to audioFocusChangeNameOrNone(focusChange),
-                "activeUsages" to profile.activeUsages,
-                "rawActiveUsages" to profile.rawActiveUsages,
-                "inactiveConfigCount" to profile.inactiveConfigCount,
-                "ownUidConfigCount" to profile.ownUidConfigCount,
-                "ownExpectedMediaCount" to profile.ownExpectedMediaCount,
-                "observedExternalMediaOrGameCount" to profile.observedExternalMediaOrGameCount,
-                "unfocusedMediaBaselineCount" to profile.unfocusedMediaBaselineCount,
-                "externalMediaOrGameCount" to profile.externalMediaOrGameCount,
-                "targetGain" to target,
-                "durationMs" to durationMs,
-                "quietForMs" to 0L,
-            ),
-        )
-        animateExternalAudioDucking(target, policy.attackMs)
-        updatePlaybackCallbackRegistration(player)
-    }
-
-    private fun pauseForExternalAudioPolicy(
-        player: Player,
-        reason: String,
-        profile: ExternalAudioProfile,
-        policy: ExternalAudioPolicy,
-        focusChange: Int?,
-        durationMs: Long,
-    ) {
-        if (player.mediaItemCount == 0 || player.currentMediaItem == null) return
-        if (!player.playWhenReady && !player.isPlaying) return
-        if (!resumeAfterAudioFocusLoss) {
-            DiagnosticsLogStore.record(
-                area = "playback_service",
-                event = "external_audio_pause_escalated",
-                fields = playerFields(player) + mapOf(
-                    "reason" to reason,
-                    "decision" to policy.decision,
-                    "focusChange" to audioFocusChangeNameOrNone(focusChange),
-                    "activeUsages" to profile.activeUsages,
-                    "rawActiveUsages" to profile.rawActiveUsages,
-                    "inactiveConfigCount" to profile.inactiveConfigCount,
-                    "ownUidConfigCount" to profile.ownUidConfigCount,
-                    "ownExpectedMediaCount" to profile.ownExpectedMediaCount,
-                    "observedExternalMediaOrGameCount" to profile.observedExternalMediaOrGameCount,
-                    "unfocusedMediaBaselineCount" to profile.unfocusedMediaBaselineCount,
-                    "externalMediaOrGameCount" to profile.externalMediaOrGameCount,
-                    "targetGain" to policy.targetGain,
-                    "durationMs" to durationMs,
-                    "quietForMs" to 0L,
-                ),
-            )
-        }
-        restoreExternalAudioDucking("pause-${policy.decision}-$reason", quietMs = 0L)
-        val commandPlayer = mediaSession?.player ?: player
-        armAudioFocusAutoResume(
-            player = commandPlayer,
-            reason = "external-audio-${policy.decision}-$reason",
-            observedExternalAudio = profile.hasAnyExternalAudio || focusChange != null ||
-                isInCommunicationMode() || (allowConcurrentPlayback && hasConcurrentPlaybackInterruption(profile)),
-            waitForAudioFocusGain = policy.waitForAudioFocusGain || !hasAudioFocus,
-            blocksExternalMedia = profile.hasExternalMediaOrGame ||
-                focusChange == AudioManager.AUDIOFOCUS_LOSS,
-            blocksCommunicationMode = isInCommunicationMode(),
-            pendingInternalPauseCommand = true,
-        )
-        runCatching { commandPlayer.pause() }
-            .onFailure { err ->
-                clearAudioFocusAutoResume("external-audio-pause-failed")
-                DiagnosticsLogStore.record(
-                    area = "playback_service",
-                    event = "external_audio_auto_pause_failed",
-                    fields = playerFields(commandPlayer) + mapOf(
-                        "reason" to reason,
-                        "decision" to policy.decision,
-                        "errorType" to err::class.java.simpleName,
-                        "message" to err.message,
-                    ),
-                )
-            }
-    }
-
-    private fun hasExternalPauseBlockingAudio(profile: ExternalAudioProfile): Boolean {
-        if (allowConcurrentPlayback) return hasConcurrentPlaybackInterruption(profile)
-        if (profile.hasAlarmOrRingtone || profile.hasVoiceOrAssistant || profile.hasNavigation) return true
-        val state = autoResumeState ?: return false
-        if (state.blocksExternalMedia && profile.hasExternalMediaOrGame) return true
-        if (state.blocksCommunicationMode && isInCommunicationMode()) return true
-        return false
-    }
-
-    private fun hasConcurrentPlaybackInterruption(profile: ExternalAudioProfile): Boolean {
-        return isInCommunicationMode() || audioManager.mode == AudioManager.MODE_RINGTONE ||
-            profile.hasAlarmOrRingtone
-    }
-
-    private fun expectedOwnMediaPlaybackCount(): Int {
-        val player = mediaSession?.player
-        val mainExpected = if (player?.isPlaying == true) 1 else 0
-        val auxExpected = if (crossfadeController?.hasActiveAuxPlayback == true) 1 else 0
-        return mainExpected + auxExpected
-    }
-
-    private fun isMediaPlaybackUsage(usage: Int): Boolean {
-        return usage == android.media.AudioAttributes.USAGE_MEDIA ||
-            usage == android.media.AudioAttributes.USAGE_GAME
-    }
-
-    private fun isVoiceOrAssistantUsage(usage: Int): Boolean {
-        return usage == android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION ||
-            usage == android.media.AudioAttributes.USAGE_ASSISTANT ||
-            usage == android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
-    }
-
-    private fun isNavigationUsage(usage: Int): Boolean {
-        return usage == android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-    }
-
-    @Suppress("DEPRECATION")
-    private fun isNotificationOrSonificationUsage(usage: Int): Boolean {
-        return usage == android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_DELAYED ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_REQUEST ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION_EVENT
-    }
-
-    private fun isAlarmOrRingtoneUsage(usage: Int): Boolean {
-        return usage == android.media.AudioAttributes.USAGE_ALARM ||
-            usage == android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-    }
-
-    private fun isInCommunicationMode(): Boolean {
-        val mode = audioManager.mode
-        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
-    }
-
-    private fun activeUsageSummary(configs: List<AudioPlaybackConfiguration>): String {
-        return configs
-            .map { playbackUsageName(it.audioAttributes.usage) }
-            .groupingBy { it }
-            .eachCount()
-            .entries
-            .sortedBy { it.key }
-            .joinToString(",") { "${it.key}:${it.value}" }
-    }
-
-    private fun recordExternalAudioPolicyDecision(
-        player: Player,
-        reason: String,
-        profile: ExternalAudioProfile,
-        policy: ExternalAudioPolicy,
-        focusChange: Int?,
-        durationMs: Long,
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        val key = "${policy.action}:${policy.decision}:${profile.activeUsages}:${audioFocusChangeNameOrNone(focusChange)}"
-        if (lastExternalPolicyLogKey == key && now - lastExternalPolicyLogAtMs < EXTERNAL_AUDIO_POLICY_LOG_THROTTLE_MS) {
-            return
-        }
-        lastExternalPolicyLogKey = key
-        lastExternalPolicyLogAtMs = now
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "external_audio_policy_decision",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "decision" to policy.decision,
-                "action" to policy.action.name.lowercase(Locale.US),
-                "focusChange" to audioFocusChangeNameOrNone(focusChange),
-                "activeUsages" to profile.activeUsages,
-                "rawActiveUsages" to profile.rawActiveUsages,
-                "inactiveConfigCount" to profile.inactiveConfigCount,
-                "ownUidConfigCount" to profile.ownUidConfigCount,
-                "ownExpectedMediaCount" to profile.ownExpectedMediaCount,
-                "observedExternalMediaOrGameCount" to profile.observedExternalMediaOrGameCount,
-                "unfocusedMediaBaselineCount" to profile.unfocusedMediaBaselineCount,
-                "externalMediaOrGameCount" to profile.externalMediaOrGameCount,
-                "targetGain" to policy.targetGain,
-                "durationMs" to durationMs,
-                "quietForMs" to currentExternalDuckingQuietForMs(),
-            ),
-        )
-    }
-
-    private fun recordExternalAudioMisfireIgnored(
-        player: Player,
-        reason: String,
-        profile: ExternalAudioProfile,
-        policy: ExternalAudioPolicy,
-        focusChange: Int?,
-        durationMs: Long,
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastExternalMisfireLogAtMs < EXTERNAL_AUDIO_MISFIRE_LOG_THROTTLE_MS) return
-        lastExternalMisfireLogAtMs = now
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "external_audio_misfire_ignored",
-            fields = playerFields(player) + mapOf(
-                "reason" to reason,
-                "decision" to policy.decision,
-                "focusChange" to audioFocusChangeNameOrNone(focusChange),
-                "activeUsages" to profile.activeUsages,
-                "rawActiveUsages" to profile.rawActiveUsages,
-                "inactiveConfigCount" to profile.inactiveConfigCount,
-                "ownUidConfigCount" to profile.ownUidConfigCount,
-                "ownExpectedMediaCount" to profile.ownExpectedMediaCount,
-                "observedExternalMediaOrGameCount" to profile.observedExternalMediaOrGameCount,
-                "unfocusedMediaBaselineCount" to profile.unfocusedMediaBaselineCount,
-                "externalMediaOrGameCount" to profile.externalMediaOrGameCount,
-                "targetGain" to policy.targetGain,
-                "durationMs" to durationMs,
-                "quietForMs" to currentExternalDuckingQuietForMs(),
-            ),
-        )
-    }
-
-    private fun maybeRestoreExternalAudioDucking(reason: String) {
-        restoreExternalAudioDucking(reason, quietMs = currentExternalDuckingRestoreQuietMs)
-    }
-
-    private fun restoreExternalAudioDucking(reason: String, quietMs: Long) {
-        if (currentExternalDuckingGain >= 0.999f) {
-            externalDuckingQuietSinceMs = 0L
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        if (quietMs > 0L) {
-            if (externalDuckingQuietSinceMs == 0L) {
-                externalDuckingQuietSinceMs = now
-                scheduleExternalAudioDuckingRestoreProbe(quietMs, reason)
-                return
-            }
-            val quietForMs = now - externalDuckingQuietSinceMs
-            if (quietForMs < quietMs) {
-                scheduleExternalAudioDuckingRestoreProbe(quietMs - quietForMs, reason)
-                return
-            }
-        }
-        val quietForMs = currentExternalDuckingQuietForMs()
-        externalDuckingQuietSinceMs = 0L
-        audioDuckingRestoreJob?.cancel()
-        audioDuckingRestoreJob = null
-        DiagnosticsLogStore.record(
-            area = "playback_service",
-            event = "external_audio_duck_restored",
-            fields = mediaSession?.player?.let(::playerFields).orEmpty() + mapOf(
-                "reason" to reason,
-                "decision" to "restore",
-                "focusChange" to audioFocusChangeNameOrNone(lastExternalFocusChange),
-                "activeUsages" to activeUsageSummary(audioManager.activePlaybackConfigurations),
-                "targetGain" to 1f,
-                "durationMs" to 0L,
-                "quietForMs" to quietForMs,
-            ),
-        )
-        animateExternalAudioDucking(1f, currentExternalDuckingRestoreMs)
-        updatePlaybackCallbackRegistration()
-    }
-
-    private fun scheduleExternalAudioDuckingRestoreProbe(delayMs: Long, reason: String) {
-        audioDuckingRestoreJob?.cancel()
-        audioDuckingRestoreJob = serviceScope.launch {
-            delay(delayMs.coerceAtLeast(1L))
-            handleExternalAudioPolicy("duck-restore-$reason")
-        }
-    }
-
-    private fun animateExternalAudioDucking(targetGain: Float, durationMs: Long) {
-        val target = targetGain.coerceIn(EXTERNAL_AUDIO_DUCK_MIN_GAIN, 1f)
-        val start = currentExternalDuckingGain
-        audioDuckingJob?.cancel()
-        if (durationMs <= 0L || kotlin.math.abs(start - target) < 0.001f) {
-            setExternalAudioDuckingGain(target)
-            return
-        }
-        val startedAtMs = SystemClock.elapsedRealtime()
-        audioDuckingJob = serviceScope.launch {
-            while (true) {
-                val elapsed = SystemClock.elapsedRealtime() - startedAtMs
-                val p = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                val eased = audioDuckingSmoothStep(p)
-                setExternalAudioDuckingGain(start + (target - start) * eased)
-                if (p >= 1f) break
-                delay(EXTERNAL_AUDIO_DUCK_FRAME_MS)
-            }
-        }
-    }
-
-    private fun setExternalAudioDuckingGain(gain: Float) {
-        val clamped = gain.coerceIn(EXTERNAL_AUDIO_DUCK_MIN_GAIN, 1f)
-        currentExternalDuckingGain = clamped
-        playbackGain.setDuckingLinear(clamped)
-        auxPlaybackGain.setDuckingLinear(clamped)
-    }
-
-    private fun currentExternalDuckingQuietForMs(): Long {
-        return if (externalDuckingQuietSinceMs == 0L) {
-            0L
-        } else {
-            SystemClock.elapsedRealtime() - externalDuckingQuietSinceMs
-        }
-    }
-
-    private fun audioDuckingSmoothStep(p: Float): Float {
-        val x = p.coerceIn(0f, 1f)
-        return x * x * (3f - 2f * x)
-    }
-
     private fun clearAudioFocusAutoResume(reason: String) {
+        if (autoResumeState == null) return
+        autoResumeState = null
+        unregisterPausedRouteReceiver()
+        stopInterruptionMonitoring()
         val hadForegroundGrace = autoResumeForegroundUntilMs > 0L
         autoResumeForegroundUntilMs = 0L
         audioFocusForegroundExpiryJob?.cancel()
         audioFocusForegroundExpiryJob = null
-        autoResumeState = null
         if (hadForegroundGrace) {
-            // 显式暂停也可能发生在已暂停状态，必须主动结束前台宽限而不依赖 Player 回调。
+            // 已暂停时再点暂停不会产生新的 Player 回调，也需要结束前台宽限。
             mainHandler.post {
                 mediaSession?.let { session ->
                     updateNotificationSafely(session, session.player.playWhenReady, "focus-cleared-$reason")
                 }
             }
         }
-        audioFocusPauseJob?.cancel()
-        audioFocusPauseJob = null
-        if (!resumeAfterAudioFocusLoss) {
-            audioFocusResumeJob?.cancel()
-            audioFocusResumeJob = null
-            externalAudioPolicyProbeJob?.cancel()
-            externalAudioPolicyProbeJob = null
-            externalAudioObservedSincePause = false
-            externalAudioQuietSinceMs = 0L
-            waitingForAudioFocusGain = false
-            resetExternalAudioPolicyWindow()
-            restoreExternalAudioDucking("clear-auto-resume-$reason", quietMs = 0L)
-            updatePlaybackCallbackRegistration()
-            return
-        }
-        resumeAfterAudioFocusLoss = false
-        audioFocusResumeJob?.cancel()
-        audioFocusResumeJob = null
-        externalAudioPolicyProbeJob?.cancel()
-        externalAudioPolicyProbeJob = null
-        externalAudioObservedSincePause = false
-        externalAudioQuietSinceMs = 0L
-        waitingForAudioFocusGain = false
-        resetExternalAudioPolicyWindow()
-        restoreExternalAudioDucking("clear-auto-resume-$reason", quietMs = 0L)
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "audio_focus_auto_resume_cleared",
             fields = mapOf("reason" to reason),
         )
-        updatePlaybackCallbackRegistration()
+    }
+
+    private fun isInCommunicationMode(): Boolean {
+        val mode = audioManager.mode
+        return mode == AudioManager.MODE_IN_CALL ||
+            (mode == AudioManager.MODE_IN_COMMUNICATION && !LiveAudioFocus.active.value)
     }
 
     private fun recoverBadSourceOrSkip(player: Player, error: PlaybackException) {
+        if (BuildConfig.THREE_CHANNELS) {
+            val track = player.currentMediaItem?.let(::trackForMediaItem)
+            if (track != null && player.playWhenReady && canRecoverCurrentRendition(track)) {
+                if (!isActiveNetworkReady()) {
+                    holdStalledTrackForNetwork(player, "bad-source-offline", player.currentPosition.coerceAtLeast(0L))
+                    return
+                }
+                if (track.id in serviceUrlRefreshTried && canTryLowerQuality(track)) {
+                    // 已经重签过，让进度看门狗确认持续耗尽，再为同一首尝试更低档。
+                    return
+                }
+            }
+        }
         if (startServiceUrlRefresh(player, error)) return
         scheduleBadSourceSkip(player, error)
     }
+
+    private fun canRecoverCurrentRendition(track: NativeTrack): Boolean =
+        DjMode.current()?.stationId == null && urlResolver.canResolveRecoveryRendition(track, lower = false)
+
+    private fun canTryLowerQuality(track: NativeTrack): Boolean =
+        bufferExhaustion.hasPlayed && lowerQualityRecoveryAttempts < MAX_LOWER_QUALITY_RECOVERIES &&
+            track.streamCacheKey != lastLowerQualityRecoveryKey && canRecoverCurrentRendition(track) &&
+            urlResolver.canResolveRecoveryRendition(track, lower = true)
+
+    private suspend fun refreshPlaybackSource(track: NativeTrack): PlaybackUrlResolver.ResolvedPlaybackUrl? =
+        if (BuildConfig.THREE_CHANNELS && canRecoverCurrentRendition(track)) {
+            urlResolver.fetchRecoveryRendition(track, lower = false)
+        } else {
+            urlResolver.fetchPlayable(track)
+        }
 
     private fun markServiceUrlRefreshReplacement(mediaId: String) {
         serviceUrlRefreshReplacementMediaId = mediaId
@@ -2714,6 +2372,7 @@ class PipoPlaybackService : MediaLibraryService() {
         }
 
         val token = ++badSourceSkipToken
+        val selectionRevision = PlaybackSessionClock.currentSelectionRevision()
         val startPositionMs = maxOf(
             player.currentPosition.coerceAtLeast(0L),
             crossfadeController?.resumePositionMsFor(mediaId) ?: 0L,
@@ -2737,10 +2396,13 @@ class PipoPlaybackService : MediaLibraryService() {
         badSourceRefreshJob?.cancel()
         badSourceRefreshJob = serviceScope.launch {
             val fresh = withContext(Dispatchers.IO) {
-                urlResolver.fetchPlayable(track)
+                refreshPlaybackSource(track)
             }
             if (token != badSourceSkipToken) return@launch
-            if (!player.playWhenReady || player.currentMediaItem?.mediaId != mediaId) {
+            if (!player.playWhenReady || player.currentMediaItem?.mediaId != mediaId ||
+                (BuildConfig.THREE_CHANNELS && (!PlaybackSessionClock.isSelectionCurrent(selectionRevision) ||
+                    player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE))
+            ) {
                 clearBadSourceRecovery(mediaId)
                 recordBadSourceSkipAbort(player, error, "changed-or-paused")
                 return@launch
@@ -2760,18 +2422,23 @@ class PipoPlaybackService : MediaLibraryService() {
                 if (shouldWaitForNetworkBeforeSkipping()) {
                     // 重签拿不到 URL 多半是没网,这时跳下一首同样是死的 —— 原地等网络回来续播
                     holdStalledTrackForNetwork(player, "bad-source-refresh-empty", startPositionMs)
-                } else {
+                } else if (!BuildConfig.THREE_CHANNELS || !canTryLowerQuality(track)) {
                     scheduleBadSourceSkip(player, error)
                 }
                 return@launch
             }
 
             runCatching {
-                val liveItem = player.currentMediaItem ?: return@runCatching
+                val currentLiveItem = player.currentMediaItem ?: return@runCatching
                 val itemIndex = player.currentMediaItemIndex
                 if (itemIndex !in 0 until player.mediaItemCount) return@runCatching
                 if (player.getMediaItemAt(itemIndex).mediaId != mediaId) return@runCatching
-                val resumePositionMs = maxOf(startPositionMs, player.currentPosition.coerceAtLeast(0L))
+                // 拼接条目换签：换回原始条目，续播位置换算到原条目坐标。
+                val splice = SpliceRuntime.coordinator
+                val liveItem = splice?.replacementBase(currentLiveItem) ?: currentLiveItem
+                val resumePositionMs = maxOf(startPositionMs, player.currentPosition.coerceAtLeast(0L)).let {
+                    splice?.originalItemPositionFromItem(currentLiveItem, it) ?: it
+                }
                 notificationPlayer?.armRecoveryWindow()
                 DiagnosticsLogStore.record(
                     area = "playback_service",
@@ -2782,6 +2449,7 @@ class PipoPlaybackService : MediaLibraryService() {
                         "resumePositionMs" to resumePositionMs,
                     ),
                 )
+                if (BuildConfig.THREE_CHANNELS) markProgressWatchdogInternalSeek(resumePositionMs)
                 markServiceUrlRefreshReplacement(mediaId)
                 player.replaceMediaItem(
                     itemIndex,
@@ -2812,13 +2480,14 @@ class PipoPlaybackService : MediaLibraryService() {
                         "message" to err.message,
                     ),
                 )
-                scheduleBadSourceSkip(player, error)
+                if (!BuildConfig.THREE_CHANNELS || !canTryLowerQuality(track)) scheduleBadSourceSkip(player, error)
             }
         }
         return true
     }
 
     private fun scheduleBadSourceSkip(player: Player, error: PlaybackException) {
+        if (stopAtUnmixedMixtapeBoundary(player, "source-error")) return
         if (!player.playWhenReady || player.mediaItemCount <= 1) {
             DiagnosticsLogStore.record(
                 area = "playback_service",
@@ -2844,6 +2513,7 @@ class PipoPlaybackService : MediaLibraryService() {
         )
         mainHandler.postDelayed({
             if (token != badSourceSkipToken) return@postDelayed
+            if (stopAtUnmixedMixtapeBoundary(player, "source-error")) return@postDelayed
             if (!player.playWhenReady || player.currentMediaItem?.mediaId != mediaId) {
                 clearBadSourceRecovery(mediaId)
                 recordBadSourceSkipAbort(player, error, "changed-or-paused")
@@ -2854,6 +2524,17 @@ class PipoPlaybackService : MediaLibraryService() {
             if (!stuckState) {
                 clearBadSourceRecovery(mediaId)
                 recordBadSourceSkipAbort(player, error, "recovered")
+                return@postDelayed
+            }
+            if (BuildConfig.THREE_CHANNELS && !isActiveNetworkReady() &&
+                player.currentMediaItem?.let(::trackForMediaItem)?.let(::canRecoverCurrentRendition) == true
+            ) {
+                clearBadSourceRecovery(mediaId)
+                holdStalledTrackForNetwork(player, "bad-source-offline", player.currentPosition.coerceAtLeast(0L))
+                return@postDelayed
+            }
+            if (MixedPlayback.advanceAfterFailure(mediaId)) {
+                clearBadSourceRecovery(mediaId)
                 return@postDelayed
             }
             val nextIndex = player.nextMediaItemIndex
@@ -2943,8 +2624,8 @@ class PipoPlaybackService : MediaLibraryService() {
         val bufferedAtSchedule = player.bufferedPosition
         val positionAtSchedule = player.currentPosition
         mainHandler.postDelayed({
-            if (bufferStallScheduledForMediaId == mediaId) bufferStallScheduledForMediaId = null
             if (token != bufferStallToken) return@postDelayed
+            if (bufferStallScheduledForMediaId == mediaId) bufferStallScheduledForMediaId = null
             evaluateBufferStall(player, mediaId, bufferedAtSchedule, positionAtSchedule)
         }, BUFFER_STALL_CHECK_DELAY_MS)
     }
@@ -3019,7 +2700,7 @@ class PipoPlaybackService : MediaLibraryService() {
         runCatching {
             // 与 monitorPlaybackProgress 的自愈一致:seek 回原位 + prepare,逼它重新拉流。
             // 若网络真没了,这一步会转成 ERROR_CODE_IO_NETWORK_* → 走既有报错恢复,也强过静默卡死。
-            markProgressWatchdogInternalSeek()
+            markProgressWatchdogInternalSeek(positionNow.coerceAtLeast(0L))
             player.seekTo(positionNow.coerceAtLeast(0L))
             player.prepare()
         }.onFailure { err ->
@@ -3071,13 +2752,31 @@ class PipoPlaybackService : MediaLibraryService() {
         progressWatchdogToken += 1L
     }
 
-    private fun markProgressWatchdogInternalSeek() {
+    private fun markProgressWatchdogInternalSeek(positionMs: Long) {
+        progressWatchdogInternalSeekPositionMs = positionMs
         progressWatchdogInternalSeekUntilMs =
             SystemClock.elapsedRealtime() + PROGRESS_WATCHDOG_INTERNAL_SEEK_GRACE_MS
     }
 
-    private fun isProgressWatchdogInternalSeek(): Boolean {
-        return SystemClock.elapsedRealtime() <= progressWatchdogInternalSeekUntilMs
+    private fun isProgressWatchdogInternalSeek(positionMs: Long): Boolean {
+        return SystemClock.elapsedRealtime() <= progressWatchdogInternalSeekUntilMs &&
+            (!BuildConfig.THREE_CHANNELS ||
+                kotlin.math.abs(positionMs - progressWatchdogInternalSeekPositionMs) <= BUFFER_STALL_PROGRESS_TOLERANCE_MS)
+    }
+
+    private fun isPlaybackBufferExhausted(player: Player): Boolean =
+        player.playbackState == Player.STATE_BUFFERING &&
+            player.totalBufferedDuration <= BUFFER_STALL_PROGRESS_TOLERANCE_MS
+
+    private fun observeBufferExhaustion(player: Player, now: Long) {
+        if (!player.playWhenReady || player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+            bufferExhaustion.reset()
+            return
+        }
+        trackCacheWarmer?.yieldForPlayback(player)
+        bufferExhaustion.observe(
+            now, player.isPlaying, player.playbackState == Player.STATE_BUFFERING, isPlaybackBufferExhausted(player),
+        )
     }
 
     /**
@@ -3090,6 +2789,9 @@ class PipoPlaybackService : MediaLibraryService() {
         if (player.playbackState == Player.STATE_ENDED) return
         val mediaId = player.currentMediaItem?.mediaId ?: return
         val now = SystemClock.elapsedRealtime()
+        if (BuildConfig.THREE_CHANNELS && player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+            bufferExhaustion.reset()
+        }
         if (isWaitingForBadSourceController(player, now) ||
             player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
         ) {
@@ -3097,6 +2799,10 @@ class PipoPlaybackService : MediaLibraryService() {
             lastBufferProgressAtMs = now
             scheduleProgressWatchdog(player)
             return
+        }
+        if (BuildConfig.THREE_CHANNELS) {
+            observeBufferExhaustion(player, now)
+            if (bufferExhaustion.isRepeated(now)) recoverSilentStall(player, repeatedExhaustion = true)
         }
         val positionNow = player.currentPosition.coerceAtLeast(0L)
         if (player.bufferedPosition > maxBufferedPositionMs + BUFFER_STALL_PROGRESS_TOLERANCE_MS) {
@@ -3140,21 +2846,29 @@ class PipoPlaybackService : MediaLibraryService() {
     }
 
     /**
-     * 静默卡死(无 PlaybackException,逃过 onPlayerError)的升级恢复:重签 URL → 换 URI 续播;
-     * 拿不到新 URL / 这首已重签过还卡 → 跳到下一首。复用坏源恢复的字段与节流,不依赖 error。
+     * 缓冲耗尽或静默卡死时，在原位尝试同曲低档或刷新地址。复用坏源恢复的取消和并发保护。
      */
-    private fun recoverSilentStall(player: Player) {
+    private fun recoverSilentStall(player: Player, repeatedExhaustion: Boolean = false) {
         if (!player.playWhenReady || player.mediaItemCount == 0) return
         val mediaItem = player.currentMediaItem ?: return
         val mediaId = mediaItem.mediaId.takeIf { it.isNotBlank() } ?: return
         val startPositionMs = player.currentPosition.coerceAtLeast(0L)
         val track = trackForMediaItem(mediaItem)
+        if (badSourceRecoveryMediaId == mediaId && badSourceRefreshJob?.isActive == true) return
+        val activeSourceFailed = player.playbackState == Player.STATE_IDLE && player.playerError != null
+        val duration = player.duration
+        val awayFromEnd = duration <= 0L || duration - startPositionMs >= QUALITY_RECOVERY_TAIL_GUARD_MS
+        // The watchdog already requires a prolonged lack of both playback and buffer progress.
+        // A partially refilled buffer can still be below the player's rebuffer threshold.
+        val lowerQuality = BuildConfig.THREE_CHANNELS &&
+            (player.playbackState == Player.STATE_BUFFERING || activeSourceFailed) &&
+            awayFromEnd && canTryLowerQuality(track) && isActiveNetworkReady()
+        if (repeatedExhaustion && !lowerQuality) return
         if (!track.canResolveAudio) {
             skipStalledToNext(player, "source-unavailable")
             return
         }
-        if (badSourceRecoveryMediaId == mediaId && badSourceRefreshJob?.isActive == true) return
-        if (mediaId in serviceUrlRefreshTried) {
+        if (!lowerQuality && mediaId in serviceUrlRefreshTried) {
             // 已重签过但近期是网络错误/网络未验证时,保留当前歌等待恢复；否则才认定这首源坏了。
             if (shouldWaitForNetworkBeforeSkipping()) {
                 holdStalledTrackForNetwork(player, "already-refreshed", startPositionMs)
@@ -3164,8 +2878,11 @@ class PipoPlaybackService : MediaLibraryService() {
             return
         }
         val token = ++badSourceSkipToken
+        val selectionRevision = PlaybackSessionClock.currentSelectionRevision()
+        val liveCacheKey = mediaItem.localConfiguration?.customCacheKey
         badSourceRecoveryMediaId = mediaId
         badSourceRecoveryUntilMs = SystemClock.elapsedRealtime() + BAD_SOURCE_SERVICE_REFRESH_GRACE_MS
+        if (lowerQuality) lowerQualityRecoveryToken = token
         notificationPlayer?.armRecoveryWindow()
         mediaSession?.let { session ->
             updateNotificationSafely(session, true, "silent-stall-url-refresh-start")
@@ -3173,22 +2890,60 @@ class PipoPlaybackService : MediaLibraryService() {
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "silent_stall_url_refresh",
-            fields = playerFields(player) + mapOf("sourceKey" to track.sourceKey, "resumePositionMs" to startPositionMs),
+            fields = playerFields(player) + mapOf(
+                "sourceKey" to track.sourceKey,
+                "resumePositionMs" to startPositionMs,
+                "lowerQuality" to lowerQuality,
+                "repeatedExhaustion" to repeatedExhaustion,
+            ),
         )
         badSourceRefreshJob?.cancel()
         badSourceRefreshJob = serviceScope.launch {
-            val fresh = withContext(Dispatchers.IO) { urlResolver.fetchPlayable(track) }
+            val fresh = try {
+                withContext(Dispatchers.IO) {
+                    if (lowerQuality) urlResolver.fetchRecoveryRendition(track, lower = true)
+                    else refreshPlaybackSource(track)
+                }
+            } finally {
+                if (lowerQualityRecoveryToken == token) lowerQualityRecoveryToken = null
+            }
             if (token != badSourceSkipToken) return@launch
-            if (!player.playWhenReady || player.currentMediaItem?.mediaId != mediaId) {
+            val positionMoved = kotlin.math.abs(player.currentPosition - startPositionMs) > BUFFER_STALL_PROGRESS_TOLERANCE_MS
+            val hasSafeBuffer = player.playbackState == Player.STATE_READY &&
+                player.totalBufferedDuration >= QUALITY_RECOVERY_SAFE_BUFFER_MS
+            if (!player.playWhenReady || player.currentMediaItem?.mediaId != mediaId ||
+                player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+                (BuildConfig.THREE_CHANNELS && !PlaybackSessionClock.isSelectionCurrent(selectionRevision)) ||
+                (lowerQuality && (player.playbackState == Player.STATE_ENDED ||
+                    player.currentMediaItem?.localConfiguration?.customCacheKey != liveCacheKey)) ||
+                (!lowerQuality && positionMoved)
+            ) {
+                // 换源期间已经自行恢复或用户改变了进度，不能再重启音频链或跳过这首。
                 clearBadSourceRecovery(mediaId)
                 return@launch
             }
-            serviceUrlRefreshTried.add(mediaId)
+            if (lowerQuality) {
+                if (!isActiveNetworkReady()) {
+                    clearBadSourceRecovery(mediaId)
+                    holdStalledTrackForNetwork(player, "quality-recovery-offline", player.currentPosition.coerceAtLeast(0L))
+                    return@launch
+                }
+                lowerQualityRecoveryAttempts += 1
+                if (hasSafeBuffer || (!repeatedExhaustion && positionMoved)) {
+                    clearBadSourceRecovery(mediaId)
+                    return@launch
+                }
+                lastLowerQualityRecoveryKey = track.streamCacheKey
+                bufferExhaustion.reset(keepPlaybackStart = true)
+                lastProgressAtMs = SystemClock.elapsedRealtime()
+            } else {
+                serviceUrlRefreshTried.add(mediaId)
+            }
             if (fresh == null) {
                 clearBadSourceRecovery(mediaId)
                 if (shouldWaitForNetworkBeforeSkipping()) {
                     holdStalledTrackForNetwork(player, "refresh-empty", startPositionMs)
-                } else {
+                } else if (!lowerQuality && (!BuildConfig.THREE_CHANNELS || !canTryLowerQuality(track))) {
                     skipStalledToNext(player, "refresh-empty")
                 }
                 return@launch
@@ -3197,15 +2952,20 @@ class PipoPlaybackService : MediaLibraryService() {
                 val idx = player.currentMediaItemIndex
                 if (idx !in 0 until player.mediaItemCount) return@runCatching
                 if (player.getMediaItemAt(idx).mediaId != mediaId) return@runCatching
-                val resumePositionMs = maxOf(startPositionMs, player.currentPosition.coerceAtLeast(0L))
+                val splice = SpliceRuntime.coordinator
+                val stalledItem = player.getMediaItemAt(idx)
+                val resumePositionMs = maxOf(startPositionMs, player.currentPosition.coerceAtLeast(0L)).let {
+                    splice?.originalItemPositionFromItem(stalledItem, it) ?: it
+                }
                 notificationPlayer?.armRecoveryWindow()
                 // READY 但不出声时 prepare() 不会重建音频链；重签也可能返回相同 URI。
                 // 先停止底层播放器，保留队列和位置，再重建 source/renderer 原位续播。
+                if (BuildConfig.THREE_CHANNELS) markProgressWatchdogInternalSeek(resumePositionMs)
                 player.stop()
                 markServiceUrlRefreshReplacement(mediaId)
                 player.replaceMediaItem(
                     idx,
-                    mediaItem.buildUpon()
+                    (splice?.replacementBase(stalledItem) ?: mediaItem).buildUpon()
                         .setUri(fresh.url)
                         .setCustomCacheKey(fresh.cacheKey)
                         .setMediaMetadata(mediaFactory.toMediaItem(fresh.applyTo(track)).mediaMetadata)
@@ -3226,6 +2986,9 @@ class PipoPlaybackService : MediaLibraryService() {
                         "sourceReprepared" to true,
                         "sameUri" to (mediaItem.localConfiguration?.uri?.toString() == fresh.url),
                         "sameCacheKey" to (mediaItem.localConfiguration?.customCacheKey == fresh.cacheKey),
+                        "lowerQuality" to lowerQuality,
+                        "previousCacheKey" to track.streamCacheKey,
+                        "cacheKey" to fresh.cacheKey,
                     ),
                 )
             }.onFailure {
@@ -3233,13 +2996,15 @@ class PipoPlaybackService : MediaLibraryService() {
                     serviceUrlRefreshReplacementMediaId = null
                 }
                 clearBadSourceRecovery(mediaId)
-                skipStalledToNext(player, "refresh-failed")
+                if (!lowerQuality) skipStalledToNext(player, "refresh-failed")
             }
         }
     }
 
     private fun skipStalledToNext(player: Player, reason: String) {
         if (!player.playWhenReady || player.mediaItemCount == 0) return
+        if (stopAtUnmixedMixtapeBoundary(player, reason)) return
+        if (MixedPlayback.advanceAfterFailure(player.currentMediaItem?.mediaId)) return
         val nextIndex = player.nextMediaItemIndex
         if (player.mediaItemCount <= 1 ||
             nextIndex == C.INDEX_UNSET ||
@@ -3260,6 +3025,18 @@ class PipoPlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun stopAtUnmixedMixtapeBoundary(player: Player, reason: String): Boolean {
+        val stationId = app.pipo.nativeapp.data.dj.DjMode.current()?.stationId ?: return false
+        if (PipoGraph.djStations.byId(stationId)?.chatWorkbench == true) return false
+        DiagnosticsLogStore.record(
+            area = "dj",
+            event = "mixtape_playback_stopped",
+            fields = playerFields(player) + mapOf("station" to stationId, "reason" to reason),
+        )
+        player.pause()
+        return true
+    }
+
     private fun recoverSingleStalledItem(player: Player, reason: String) {
         val now = SystemClock.elapsedRealtime()
         if (now < singleItemStallRetryAfterMs) return
@@ -3276,8 +3053,9 @@ class PipoPlaybackService : MediaLibraryService() {
             ),
         )
         runCatching {
-            markProgressWatchdogInternalSeek()
-            player.seekTo(player.currentPosition.coerceAtLeast(0L))
+            val position = player.currentPosition.coerceAtLeast(0L)
+            markProgressWatchdogInternalSeek(position)
+            player.seekTo(position)
             player.prepare()
         }.onFailure { err ->
             DiagnosticsLogStore.record(
@@ -3297,6 +3075,7 @@ class PipoPlaybackService : MediaLibraryService() {
         lastProgressAtMs = now
         bufferStallAttemptMediaId = player.currentMediaItem?.mediaId
         bufferStallAttempts = 0
+        waitingReadyPositionMs = resumePositionMs.takeIf { player.playbackState == Player.STATE_READY }
         armNetworkRecovery("hold-$reason")
         DiagnosticsLogStore.record(
             area = "playback_service",
@@ -3330,9 +3109,27 @@ class PipoPlaybackService : MediaLibraryService() {
     private fun armNetworkRecovery(reason: String) {
         if (networkRecoveryArmed) return
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
-        runCatching { manager.registerDefaultNetworkCallback(networkRecoveryCallback) }
+        // 每次注册使用独立实例。注销后仍排在主线程的旧回调不能处理新曲或下一次重连。
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                mainHandler.post {
+                    if (networkRecoveryCallback !== this) return@post
+                    if (validated) onNetworkRecovered(network, "validated")
+                    else if (network == lastRecoveryNetwork) lastRecoveryNetwork = null
+                }
+            }
+
+            override fun onLost(network: Network) {
+                mainHandler.post {
+                    if (networkRecoveryCallback === this && network == lastRecoveryNetwork) lastRecoveryNetwork = null
+                }
+            }
+        }
+        runCatching { manager.registerDefaultNetworkCallback(callback) }
             .onSuccess {
-                networkRecoveryArmed = true
+                networkRecoveryCallback = callback
                 networkRecoveryArmAttempts = 0
                 networkRecoveryArmRetryJob?.cancel()
                 networkRecoveryArmRetryJob = null
@@ -3370,46 +3167,80 @@ class PipoPlaybackService : MediaLibraryService() {
         networkRecoveryArmRetryJob?.cancel()
         networkRecoveryArmRetryJob = null
         networkRecoveryArmAttempts = 0
-        if (!networkRecoveryArmed) return
-        networkRecoveryArmed = false
+        networkRecoveryDelayJob?.cancel()
+        networkRecoveryDelayJob = null
+        waitingReadyPositionMs = null
+        val callback = networkRecoveryCallback ?: return
+        networkRecoveryCallback = null
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
-        runCatching { manager.unregisterNetworkCallback(networkRecoveryCallback) }
+        runCatching { manager.unregisterNetworkCallback(callback) }
     }
 
-    /**
-     * 网络恢复(或注册时网络本就在)的单发重踢:还想播且卡在 IDLE/BUFFERING 就
-     * seek 原位 + prepare 续播,并解锁该曲的 URL 重签额度让坏源恢复可以再跑一轮。
-     * 单发后立即注销;若依旧卡死,看门狗/给 up 路径会再次 arm,形成低频重试环。
-     */
-    private fun onNetworkRecovered(trigger: String) {
-        if (!networkRecoveryArmed) return
-        if (!isActiveNetworkReady()) return
-        val player = mediaSession?.player ?: return
-        if (!player.playWhenReady || player.mediaItemCount == 0) {
+    /** 仅恢复仍在等待的主播放器。内部重试不经控制器，也不写入新的用户播放意图。 */
+    private fun onNetworkRecovered(network: Network, trigger: String) {
+        val callback = networkRecoveryCallback ?: return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        if (network != manager.activeNetwork || !isActiveNetworkReady()) return
+        val sessionPlayer = notificationPlayer ?: return
+        val player = sessionPlayer.playerForRecovery
+        if (mediaSession?.player !== sessionPlayer || !player.playWhenReady || player.mediaItemCount == 0 ||
+            player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ) {
             disarmNetworkRecovery()
             return
         }
-        val stalled = player.playbackState == Player.STATE_IDLE ||
-            player.playbackState == Player.STATE_BUFFERING
-        if (!stalled) {
+        val state = player.playbackState
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val readyStall = state == Player.STATE_READY && waitingReadyPositionMs?.let {
+            kotlin.math.abs(position - it) <= BUFFER_STALL_PROGRESS_TOLERANCE_MS
+        } == true
+        if (state != Player.STATE_IDLE && state != Player.STATE_BUFFERING && !readyStall) {
             disarmNetworkRecovery()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        // 已验证的网络在注册时也会回调。相同网络持续报错时只安排一次延迟重试，换网可立即恢复。
+        val sameNetwork = network == lastRecoveryNetwork
+        val remaining = NETWORK_RECOVERY_COOLDOWN_MS - (now - lastNetworkRecoveryAtMs)
+        if (sameNetwork && remaining > 0L) {
+            if (networkRecoveryDelayJob?.isActive != true) {
+                networkRecoveryDelayJob = serviceScope.launch {
+                    delay(remaining)
+                    networkRecoveryDelayJob = null
+                    if (networkRecoveryCallback === callback) onNetworkRecovered(network, "cooldown")
+                }
+            }
             return
         }
         disarmNetworkRecovery()
-        resetBufferStallAttempts()
-        player.currentMediaItem?.mediaId?.let { serviceUrlRefreshTried.remove(it) }
+        if (isWaitingForBadSourceController(player, now)) return
+        lastRecoveryNetwork = network
+        lastNetworkRecoveryAtMs = now
+        if (!sameNetwork) {
+            resetBufferStallAttempts()
+            player.currentMediaItem?.mediaId?.let { serviceUrlRefreshTried.remove(it) }
+        }
         DiagnosticsLogStore.record(
             area = "playback_service",
             event = "network_recovered_rekick",
-            fields = playerFields(player) + mapOf("trigger" to trigger),
+            fields = playerFields(player) + mapOf("trigger" to trigger, "readyStall" to readyStall),
         )
-        notificationPlayer?.armRecoveryWindow()
+        sessionPlayer.armRecoveryWindow()
         runCatching {
-            player.seekTo(player.currentPosition.coerceAtLeast(0L))
+            markProgressWatchdogInternalSeek(position)
+            if (readyStall) {
+                // 仅对看门狗已确认且位置未动的 READY 卡点重建音频链，保留队列和原位。
+                lastProgressAtMs = now
+                player.stop()
+            }
+            player.seekTo(position)
             player.prepare()
-            player.play()
+        }.onFailure { error ->
+            DiagnosticsLogStore.record(
+                area = "playback_service", event = "network_recovery_failed",
+                fields = playerFields(player) + mapOf("errorType" to error::class.java.simpleName),
+            )
         }
-        armProgressWatchdog(player)
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
@@ -3421,6 +3252,10 @@ class PipoPlaybackService : MediaLibraryService() {
         startInForegroundRequired: Boolean,
         reason: String,
     ): Boolean {
+        if (suppressIdleNativeNotification(session)) return true
+        if (BuildConfig.THREE_CHANNELS && AppleNowPlaying.active.value != null && !ListenTogetherHost.isActive &&
+            !startInForegroundRequired && !session.player.playWhenReady && !resumptionForegroundStarted
+        ) return true
         // 冷启动恢复期间 Media3 还没有可播队列；它的空闲通知更新不能撤掉启动通知。
         if (resumptionForegroundStarted &&
             (session.player.mediaItemCount == 0 || !startInForegroundRequired)
@@ -3463,7 +3298,21 @@ class PipoPlaybackService : MediaLibraryService() {
         val result = runCatching {
             super.onUpdateNotification(session, startInForeground)
         }.onSuccess {
-            if (startInForeground) foregroundStartDeniedUntilMs = 0L
+            if (startInForeground) {
+                foregroundStartDeniedUntilMs = 0L
+                val nativeHasForeground = session.player.playWhenReady && session.player.mediaItemCount > 0 && isPlaybackOngoing
+                if (nativeHasForeground) clearNativeForegroundHandoff()
+                if (appleForeground && nativeHasForeground) {
+                    // Media3 has replaced the foreground notification. Do not demote the service.
+                    appleForegroundOwner = null
+                    appleForegroundExit?.cancel()
+                    appleForegroundExit = null
+                    appleForegroundAttempted = false
+                    if (ApplePlaybackNotification.card.value == null) {
+                        getSystemService(NotificationManager::class.java).cancel(ApplePlaybackNotification.ID)
+                    }
+                }
+            }
             if (isPlaybackOngoing) finishResumptionForeground()
         }.onFailure { err ->
             val foregroundDenied = isForegroundStartDenied(err)
@@ -3484,18 +3333,20 @@ class PipoPlaybackService : MediaLibraryService() {
             if (foregroundDenied && startInForeground) {
                 foregroundStartDeniedUntilMs =
                     SystemClock.elapsedRealtime() + FOREGROUND_START_DENIED_BACKOFF_MS
-                runCatching { super.onUpdateNotification(session, false) }
-                    .onFailure { fallback ->
-                        DiagnosticsLogStore.record(
-                            area = "playback_service",
-                            event = "notification_fallback_failed",
-                            fields = playerFields(session.player) + mapOf(
-                                "reason" to reason,
-                                "errorType" to fallback::class.java.simpleName,
-                                "message" to fallback.message,
-                            ),
-                        )
-                    }
+                if (!appleForeground) {
+                    runCatching { super.onUpdateNotification(session, false) }
+                        .onFailure { fallback ->
+                            DiagnosticsLogStore.record(
+                                area = "playback_service",
+                                event = "notification_fallback_failed",
+                                fields = playerFields(session.player) + mapOf(
+                                    "reason" to reason,
+                                    "errorType" to fallback::class.java.simpleName,
+                                    "message" to fallback.message,
+                                ),
+                            )
+                        }
+                }
             }
         }
         return result.isSuccess && (!foregroundRequired || isPlaybackOngoing)
@@ -3505,9 +3356,6 @@ class PipoPlaybackService : MediaLibraryService() {
         serviceScope.launch {
             AppForeground.isForeground.collect { appInForeground ->
                 if (!appInForeground) return@collect
-                if (resumeAfterAudioFocusLoss) {
-                    maybeResumeAfterExternalAudioStops("app-foreground")
-                }
                 if (foregroundStartDeniedUntilMs <= 0L) return@collect
                 val session = mediaSession ?: return@collect
                 val player = session.player
@@ -3543,6 +3391,8 @@ class PipoPlaybackService : MediaLibraryService() {
      * 发现通知没了、状态丢了。网络/坏源恢复也会短暂落入 IDLE，不能在这个瞬间误杀服务。
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        if (ListenTogetherHost.isActive || appleForeground || nativeForegroundHandoffOwner != null) return
+        RestoredPlaybackQueue.saveIfCurrent(force = true)
         val player = mediaSession?.player
         val recovering = notificationPlayer?.isRecovering() == true ||
             badSourceRecoveryMediaId != null ||
@@ -3589,9 +3439,18 @@ class PipoPlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        clearNativeForegroundHandoff()
+        appleForegroundStartRequest = null
+        finishAppleForeground("service_destroy")
+        LocalLyricClock.detach(notificationPlayer)
+        RestoredPlaybackQueue.saveIfCurrent(force = true)
+        ListenTogetherHost.detach(notificationPlayer)
+        PlaybackLoudness.clearSelections()
         PlaybackPreparationGate.reset()
         playbackResumptionEpoch += 1L
         playbackResumptionJob?.cancel()
+        pendingQueueRestore = null
+        clearRestoredQueue()
         finishResumptionForeground()
         mediaSession?.player?.let { player ->
             DiagnosticsLogStore.record(
@@ -3602,6 +3461,7 @@ class PipoPlaybackService : MediaLibraryService() {
         }
         smartAutoMixer?.release()
         smartAutoMixer = null
+        SpliceRuntime.coordinator = null
         crossfadeController?.release()
         crossfadeController = null
         trackCacheWarmer?.cancel()
@@ -3611,15 +3471,10 @@ class PipoPlaybackService : MediaLibraryService() {
         cancelBufferStallCheck()
         cancelProgressWatchdog()
         badSourceRefreshJob?.cancel()
-        audioFocusResumeJob?.cancel()
         audioFocusForegroundExpiryJob?.cancel()
-        audioFocusPauseJob?.cancel()
-        audioDuckingJob?.cancel()
-        audioDuckingRestoreJob?.cancel()
-        externalAudioPolicyProbeJob?.cancel()
-        setExternalAudioDuckingGain(1f)
         abandonAudioFocus("service-destroy")
-        unregisterPlaybackCallback()
+        unregisterPausedRouteReceiver()
+        stopInterruptionMonitoring()
         serviceScope.cancel()
         val releasedSession = mediaSession
         mediaSession = null
@@ -3631,12 +3486,45 @@ class PipoPlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
-    private companion object {
+    companion object {
+        private const val ACTION_SHOW_APPLE_CARD = "app.pipo.nativeapp.action.SHOW_APPLE_CARD"
+        private const val EXTRA_APPLE_FOREGROUND_REQUEST_TIME = "apple_foreground_request_time"
+        private const val APPLE_FOREGROUND_START_VALID_MS = 2_000L
+        private const val APPLE_FOREGROUND_TRANSITION_TIMEOUT_MS = 12_000L
+        private const val APPLE_TO_NATIVE_FOREGROUND_TIMEOUT_MS = 750L
+        private const val NATIVE_TO_APPLE_FOREGROUND_TIMEOUT_MS = 2_000L
+
+        private data class AppleForegroundStart(val owner: AppleQueue, val requestedAtMs: Long) {
+            fun isValidFor(candidate: AppleQueue): Boolean = owner === candidate &&
+                owner === AppleNowPlaying.active.value &&
+                SystemClock.elapsedRealtime() - requestedAtMs in 0L..APPLE_FOREGROUND_START_VALID_MS
+        }
+
+        private var pendingAppleForegroundStart: AppleForegroundStart? = null
+
+        internal fun startForAppleCard(context: Context) {
+            val card = ApplePlaybackNotification.card.value ?: return
+            if (!AppForeground.isForeground.value || !card.playing || card.owner !== AppleNowPlaying.active.value) return
+            if (pendingAppleForegroundStart?.isValidFor(card.owner) == true) return
+            val request = AppleForegroundStart(card.owner, SystemClock.elapsedRealtime())
+            pendingAppleForegroundStart = request
+            try {
+                context.startService(Intent(context, PipoPlaybackService::class.java)
+                    .setAction(ACTION_SHOW_APPLE_CARD)
+                    .putExtra(EXTRA_APPLE_FOREGROUND_REQUEST_TIME, request.requestedAtMs))
+            } catch (error: RuntimeException) {
+                if (pendingAppleForegroundStart === request) pendingAppleForegroundStart = null
+                DiagnosticsLogStore.record("playback_service", "apple_card_service_start_failed",
+                    mapOf("errorType" to error.javaClass.simpleName))
+            }
+        }
+
         private const val KEEP_ALIVE_PREPARE_COOLDOWN_MS = 1_500L
         private const val KEEP_ALIVE_NOTIFICATION_DELAY_MS = 80L
         private const val FOREGROUND_START_DENIED_BACKOFF_MS = 2 * 60 * 1000L
         private const val STREAM_URL_TIMEOUT_MS = 15_000L
         private const val PLAYBACK_RESUMPTION_TIMEOUT_MS = 30_000L
+        private const val RESUMPTION_BATCH_SIZE = 12
         private const val RESUMPTION_CHANNEL_ID = "pipo-playback-resumption"
         private const val RESUMPTION_NOTIFICATION_ID = 1002
         private const val BAD_SOURCE_SERVICE_REFRESH_GRACE_MS = STREAM_URL_TIMEOUT_MS + 2_000L
@@ -3649,42 +3537,21 @@ class PipoPlaybackService : MediaLibraryService() {
         private const val BUFFER_STALL_MAX_ATTEMPTS = 4
         // 12s 缓冲检查先原位重试；仍持续无进展到 20s 才换源，不自动跳过音频片段。
         private const val PROGRESS_WATCHDOG_INTERVAL_MS = 1_000L
+        private const val PLANNING_LYRICS_RETRY_MS = 10L * 60L * 1000L
         private const val PROGRESS_STALL_THRESHOLD_MS = 20_000L
+        private const val MAX_LOWER_QUALITY_RECOVERIES = 2
+        private const val QUALITY_RECOVERY_SAFE_BUFFER_MS = 2_500L
+        private const val QUALITY_RECOVERY_TAIL_GUARD_MS = 8_000L
         private const val PROGRESS_WATCHDOG_INTERNAL_SEEK_GRACE_MS = 1_000L
         private const val SINGLE_ITEM_STALL_RETRY_COOLDOWN_MS = 15_000L
         private const val TRANSIENT_NETWORK_SKIP_DEFER_MS = 60_000L
+        private const val NETWORK_RECOVERY_COOLDOWN_MS = 12_000L
         private const val NETWORK_RECOVERY_ARM_RETRY_BASE_MS = 1_500L
         private const val NETWORK_RECOVERY_ARM_MAX_ATTEMPTS = 3
         private const val AUDIO_FOCUS_FOREGROUND_GRACE_MS = 10 * 60 * 1_000L
-        // 外部声音结束后要尽快重新取回焦点；原先 1.5s 首次探测叠加静默窗，
-        // 会让短暂语音/视频结束后的恢复明显拖沓。
-        private const val AUDIO_FOCUS_RESUME_PROBE_MS = 350L
-        private const val CONCURRENT_CALL_PROBE_MS = 1_000L
-        private const val AUDIO_FOCUS_FAILED_RETRY_BASE_MS = 3_000L
-        private const val AUDIO_FOCUS_RETRY_MAX_DELAY_MS = 30_000L
-        private const val AUDIO_FOCUS_POLICY_CONFIRM_MS = 120L
-        private const val EXTERNAL_AUDIO_QUIET_BEFORE_RESUME_MS = 450L
-        // 要覆盖 0.9s 的媒体确认/暂停阈值及主线程调度余量，否则 probe 稍晚就会
-        // 被误判成“没有最近焦点信号”，持续外部媒体反而不会暂停。
-        private const val EXTERNAL_FOCUS_FALLBACK_WINDOW_MS = 2_500L
-        private const val EXTERNAL_MEDIA_MISFIRE_IGNORE_MS = 220L
-        // 短促误触发先忽略，确认是持续媒体后先柔和 duck；超过 0.9s 才暂停。
-        // 这样通知/短音不打断，短视频/游戏持续出声也不会长期与音乐混播。
-        private const val EXTERNAL_MEDIA_PAUSE_AFTER_MS = 900L
-        private const val EXTERNAL_VOICE_PAUSE_AFTER_MS = 8_000L
-        private const val EXTERNAL_AUDIO_DUCK_FAST_ATTACK_MS = 60L
-        private const val EXTERNAL_AUDIO_DUCK_NOTIFICATION_ATTACK_MS = 60L
-        private const val EXTERNAL_AUDIO_DUCK_RESTORE_QUIET_MS = 220L
-        private const val EXTERNAL_AUDIO_DUCK_RESTORE_MS = 220L
-        private const val AUDIO_DUCKING_STATE_PROBE_MS = 250L
-        private const val EXTERNAL_AUDIO_DUCK_FRAME_MS = 16L
-        private const val MEDIA_TRANSIENT_DUCK_GAIN = 0.55f
-        private const val VOICE_DUCK_GAIN = 0.28f
-        private const val NAVIGATION_DUCK_GAIN = 0.38f
-        private const val NOTIFICATION_DUCK_GAIN = 0.75f
-        private const val EXTERNAL_AUDIO_DUCK_MIN_GAIN = 0.05f
-        private const val EXTERNAL_AUDIO_POLICY_LOG_THROTTLE_MS = 1_000L
-        private const val EXTERNAL_AUDIO_MISFIRE_LOG_THROTTLE_MS = 1_000L
+        private const val INTERRUPTION_RECHECK_MS = 1_000L
+        private const val LOCAL_QUIET_BEFORE_RESUME_MS = 450L
+        private const val DUCK_GAIN = 0.20f
         private const val LIBRARY_ROOT_ID = "pipo:root"
         private const val CURRENT_QUEUE_ID = "pipo:current-queue"
         private const val TRACK_MEDIA_ID_PREFIX = "pipo:track:"
@@ -3699,7 +3566,6 @@ class PipoPlaybackService : MediaLibraryService() {
             "music",
             "please",
         )
-        private val STREAM_LEVEL_FALLBACKS = listOf("lossless", "exhigh", "higher", "standard")
     }
 }
 
@@ -3780,34 +3646,9 @@ private fun audioFocusChangeName(focusChange: Int): String = when (focusChange) 
     else -> focusChange.toString()
 }
 
-private fun audioFocusChangeNameOrNone(focusChange: Int?): String {
-    return focusChange?.let(::audioFocusChangeName) ?: "none"
-}
-
 private fun audioFocusRequestResultName(result: Int): String = when (result) {
     AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> "granted"
     AudioManager.AUDIOFOCUS_REQUEST_FAILED -> "failed"
     AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> "delayed"
     else -> result.toString()
-}
-
-@Suppress("DEPRECATION")
-private fun playbackUsageName(usage: Int): String = when (usage) {
-    android.media.AudioAttributes.USAGE_MEDIA -> "media"
-    android.media.AudioAttributes.USAGE_GAME -> "game"
-    android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION -> "voice_communication"
-    android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING -> "voice_signalling"
-    android.media.AudioAttributes.USAGE_ASSISTANT -> "assistant"
-    android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY -> "accessibility"
-    android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE -> "navigation"
-    android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION -> "sonification"
-    android.media.AudioAttributes.USAGE_NOTIFICATION -> "notification"
-    android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT -> "notification_instant"
-    android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_DELAYED -> "notification_delayed"
-    android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_REQUEST -> "notification_request"
-    android.media.AudioAttributes.USAGE_NOTIFICATION_EVENT -> "notification_event"
-    android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE -> "ringtone"
-    android.media.AudioAttributes.USAGE_ALARM -> "alarm"
-    android.media.AudioAttributes.USAGE_UNKNOWN -> "unknown"
-    else -> usage.toString()
 }

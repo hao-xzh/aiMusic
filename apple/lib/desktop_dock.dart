@@ -12,6 +12,7 @@ class _AlbumGlassTone extends InheritedWidget {
 const _maxDockWidth = 1080.0;
 const _dockInset = 14.0;
 const _dockHeadroom = 6.0;
+const _phoneGlassInset = EdgeInsets.symmetric(horizontal: 14, vertical: 4);
 
 // The rail is outside a tab's layout, but the fullscreen player and its queue
 // both receive the entire window. Resolve the visible glass in window space.
@@ -188,7 +189,7 @@ class DesktopDock extends StatelessWidget {
         fromDisc: false,
         progress: 0,
         child: RotationTransition(
-          turns: DiscRotation.of(context),
+          turns: DiscRotation.visibleTurns(context),
           child: DiscFace(track, resolution: 128),
         ),
       ),
@@ -197,6 +198,7 @@ class DesktopDock extends StatelessWidget {
       children: [
         Hero(
           tag: 'mini:${track.key}',
+          transitionOnUserGestures: phoneLayout(context),
           createRectTween: (a, b) => RectTween(begin: a, end: b),
           child: disc,
         ),
@@ -272,7 +274,16 @@ class DesktopDock extends StatelessWidget {
       ),
       _PlayerButton(
         app.page == PageId.queue ? '收起播放队列' : '播放队列',
-        () => app.page == PageId.queue ? app.back() : open(PageId.queue),
+        () {
+          if (app.page == PageId.queue) {
+            app.back();
+          } else {
+            if (phoneLayout(context)) {
+              _queueTransition(context)?.captureDock(context);
+            }
+            open(PageId.queue);
+          }
+        },
         selected: app.page == PageId.queue,
         glyph: _Glyph.queue,
         color: ink,
@@ -283,6 +294,53 @@ class DesktopDock extends StatelessWidget {
       height: 25,
       child: ColoredBox(color: Color(0x24ffffff)),
     );
+    if (phoneLayout(context)) {
+      return SizedBox(
+        height: phoneBarHeight(context),
+        child: Padding(
+          padding: _phoneGlassInset,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              DesktopGlass.dock(joined: app.page == PageId.queue),
+              Material(
+                type: MaterialType.transparency,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  child: Row(
+                    children: [
+                      Expanded(child: info),
+                      transport,
+                      rule,
+                      _QueueHandle(app, dock: context, child: actions.last),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 0,
+                height: 2,
+                child: ValueListenableBuilder<int>(
+                  valueListenable: TickerMode.valuesOf(context).enabled
+                      ? app.clock
+                      : AlwaysStoppedAnimation(app.clock.value),
+                  builder: (_, position, _) => LinearProgressIndicator(
+                    value: app.durationMs <= 0
+                        ? 0
+                        : (position / app.durationMs).clamp(0.0, 1.0),
+                    color: ink,
+                    backgroundColor: Colors.transparent,
+                    borderRadius: BorderRadius.circular(1),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     return LayoutBuilder(
       builder: (context, box) {
         final width = box.maxWidth;

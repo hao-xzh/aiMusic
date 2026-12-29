@@ -14,6 +14,8 @@ data class AgentTurnInput(
     val currentQueue: List<NativeTrack> = emptyList(),
     val userFacts: String,
     val persona: PetPersona = PetPersona.DEFAULT,
+    val taskId: String? = null,
+    val conversationEpoch: Long? = null,
 )
 
 data class MusicTurnPlan(
@@ -52,6 +54,9 @@ sealed class PlannedAction {
         val similar: Boolean = false,
         val jumpToInserted: Boolean = false,
         val preserveCurrent: Boolean = false,
+        /** Exact requested batch size when produced by structured selection. */
+        val desiredCount: Int? = null,
+        val resolutionIssues: List<QueueRequirementIssue> = emptyList(),
     ) : PlannedAction()
 
     data class PlayPlaylist(
@@ -310,6 +315,9 @@ data class ContinuationPolicy(
     val preserveWhenInserting: Boolean = true,
     val invalidatePreviousOnReplace: Boolean = true,
 ) {
+    val repeatsCurrentTrack get() = mode == ContinuationMode.SingleLoop
+    val startsAutomatically get() = mode != ContinuationMode.Disabled && !repeatsCurrentTrack
+
     companion object {
         val Default = ContinuationPolicy()
     }
@@ -348,6 +356,15 @@ data class QueueValidation(
     val primarySatisfied: Boolean = true,
     val mustIncludeSatisfied: Boolean = true,
     val closerSatisfied: Boolean = true,
+    val missingRequirements: List<QueueRequirementIssue> = emptyList(),
+    val matchedAcceptedIds: List<String> = emptyList(),
+)
+
+data class QueueRequirementIssue(
+    val requirement: TrackRequirement,
+    val placement: String,
+    val stage: String,
+    val candidates: List<NativeTrack>,
 )
 
 data class ActionExecutionResult(
@@ -368,6 +385,8 @@ data class ActionExecutionResult(
     val warnings: List<String> = emptyList(),
     val errorMessage: String? = null,
     val committedQueueSummary: CommittedQueueSummary? = null,
+    val stationId: String? = null,
+    val studioResultId: String? = null,
 )
 
 data class CommittedQueueSummary(
@@ -396,6 +415,10 @@ data class AgentUiCard(
     val covers: List<String?> = emptyList(),
     val insert: Boolean = false,
     val similar: Boolean = false,
+    val stationId: String? = null,
+    val studioResultId: String? = null,
+    /** Ordered stable identities; presentation must not infer equality from artwork or counts. */
+    val trackIds: List<String> = emptyList(),
 ) {
     enum class Kind {
         Play,
@@ -405,6 +428,8 @@ data class AgentUiCard(
         PlaylistAdd,
         PlaylistRemove,
         Error,
+        Mixtape,
+        StudioMixtape,
     }
 }
 

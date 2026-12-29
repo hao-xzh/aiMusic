@@ -7,34 +7,6 @@ class _DesktopRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget destination(
-      String label,
-      IconData icon,
-      VoidCallback action, {
-      bool active = false,
-    }) {
-      return Semantics(
-        selected: active,
-        child: DesktopHint(
-          message: label,
-          excludeFromSemantics: true,
-          child: IconButton(
-            onPressed: action,
-            style: IconButton.styleFrom(
-              backgroundColor: active ? const Color(0xff3a4166) : null,
-              foregroundColor: active ? Colors.white : const Color(0xd9ffffff),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(13),
-              ),
-              fixedSize: const Size.square(40),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            icon: Icon(icon, size: 20, semanticLabel: label),
-          ),
-        ),
-      );
-    }
-
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -73,14 +45,14 @@ class _DesktopRail extends StatelessWidget {
                     id == PageId.taste)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 5),
-                    child: destination(
+                    child: desktopDestination(
                       name,
                       icon,
                       () => app.go(id),
                       active: id == page,
                     ),
                   ),
-              destination(
+              desktopDestination(
                 '音乐助手',
                 Icons.auto_awesome_rounded,
                 () => app.go(PageId.chat),
@@ -90,15 +62,13 @@ class _DesktopRail extends StatelessWidget {
               if (app.stack.indexOf(page) > 0)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 5),
-                  child: destination(
+                  child: desktopDestination(
                     '返回',
                     Icons.chevron_left_rounded,
                     app.back,
                   ),
                 ),
-              destination(
-                '设置',
-                Icons.settings_outlined,
+              desktopSettingsButton(
                 () => app.go(PageId.settings),
                 active: page == PageId.settings,
               ),

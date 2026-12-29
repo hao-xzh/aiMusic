@@ -443,7 +443,7 @@ final _selectTracksTool = _Tool(
   'Select real tracks without changing playback. Returns a validated draft_id and ordered track keys. '
       'For exact_track provide the ordered requested_tracks. For exact_catalog use verified album names in catalog. '
       'Use strict_semantics only for mandatory genre/language constraints. Missing evidence is reported. '
-      'For a new local Mac queue, same_intent is the default even if the user requests a number of songs or names specific songs. '
+      'For a new local desktop queue, same_intent is the default even if the user requests a number of songs or names specific songs. '
       'Use disabled only if the user asks to stop, limits listening to only those songs or a fixed total, or specifies a closer. '
       'Use single_loop for explicit single-track repeat. Insertions do not change the active continuation. '
       'Use artist_focus for artists the user actually asks to hear, and contextual_continuation for similar or reference artists.',
@@ -1202,7 +1202,7 @@ extension _SelectionTools on _ToolTurn {
 
   Future<Json> _commitSelected(
     Json args,
-    List<Track>? cards,
+    bool Function()? valid,
     String userText,
   ) async {
     final id = _string(args['draft_id']);
@@ -1212,7 +1212,7 @@ extension _SelectionTools on _ToolTurn {
       }
       return _playback(
         {...args, 'operation': 'replace'},
-        cards,
+        valid,
         userText: userText,
       );
     }
@@ -1254,7 +1254,7 @@ extension _SelectionTools on _ToolTurn {
         if (_localAssistantQueue && args.containsKey('continuation_mode'))
           'continuation_mode': args['continuation_mode'],
       },
-      cards,
+      valid,
       userText: userText,
       selectionPolicy: policy,
     );

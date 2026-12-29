@@ -3,27 +3,37 @@ part of '../engine.dart';
 // Streaming items keep AVFoundation's timebase. A just_audio ready event may
 // precede actual output by the route's full preroll, especially over Bluetooth.
 class _MacStreamClock {
-  _MacStreamClock(this.segment);
+  _MacStreamClock(this.segment, this.initial);
   final _Segment segment;
+  final Duration initial;
   final _watch = Stopwatch()..start();
   int _due = 0, _at = -1;
   double _position = 0, _rate = 0;
   bool _pending = false;
 
   Duration? get position {
+    // just_audio announces playing before the device leaves preroll. Keep
+    // the last confirmed item position until AVFoundation answers.
+    if (_at < 0) return _watch.elapsedMilliseconds < 1500 ? initial : null;
     final elapsed = _watch.elapsedMilliseconds - _at;
-    if (_at < 0 || elapsed > 1500) return null;
+    if (elapsed > 1500) return null;
     return Duration(
       milliseconds: math.max(0, (_position + elapsed * _rate).round()),
     );
   }
 
-  Future<void> refresh() async {
-    final id = segment.macSource;
+  Future<void> refresh(VoidCallback reanchor) async {
+    final id = segment.desktopSource;
     final start = _watch.elapsedMilliseconds;
     if (id == null || _pending || start < _due) return;
     _pending = true;
-    _due = start + (start < 1500 || _rate == 0 ? 120 : 750);
+    _due =
+        start +
+        (_rate == 0
+            ? 45
+            : start < 1500
+            ? 120
+            : 750);
     try {
       final result = await _MacAudioPlatform.channel.invokeListMethod<double>(
         'mediaClock',
@@ -31,9 +41,13 @@ class _MacStreamClock {
       );
       final end = _watch.elapsedMilliseconds;
       if (result == null || result.length != 2 || end - start > 100) return;
+      final first = _at < 0;
+      final moving = result.last > 0 && !first && result.first > _position;
+      final changed = first || moving != (_rate > 0);
       _position = result.first;
-      _rate = result.last;
+      _rate = moving ? result.last : 0;
       _at = (start + end) ~/ 2;
+      if (changed) reanchor();
     } on Exception {
       // A disappearing streaming player falls back to its last valid event.
     } finally {
@@ -127,14 +141,14 @@ extension _MacPcmPlayback on PlaybackEngine {
 
   // Prefer natural original playback over replaying an overlap or moving
   // the cursor if this device cannot maintain the current PCM timeline.
-  void _fallbackPcm(_PcmSession pcm) {
+  void _fallbackPcm(_PcmSession pcm, {int? position}) {
     final entry = _playingEntry;
     if (!_livePcm(pcm) || entry == null) return;
     unawaited(
       _load(
         entry,
         autoplay: _intentToPlay,
-        position: positionMs,
+        position: position ?? positionMs,
         preserveListen: true,
         streamFallback: true,
       ),
@@ -143,13 +157,14 @@ extension _MacPcmPlayback on PlaybackEngine {
 
   Future<void> _setPcmPlaying(_PcmSession pcm, bool value) async {
     ++pcm.epoch;
+    pcm.elapsed.stop();
     final ok = await pcm.send(value ? 'pcmPlay' : 'pcmPause');
     if (!_livePcm(pcm)) return;
     if (!ok) return _fallbackPcm(pcm);
     pcm.playing = value;
-    pcm.elapsed.stop();
+    ++_lyricClockRevision;
+    await _readPcm(pcm, forced: true);
     _pollPcm(pcm);
-    if (!value) await _readPcm(pcm, forced: true);
   }
 
   Future<void> _seekPcm(
@@ -217,7 +232,7 @@ extension _MacPcmPlayback on PlaybackEngine {
           (!forced && _staging)) {
         return;
       }
-      if (state == null || state['failed'] == true) return _fallbackPcm(pcm);
+      if (state == null) return _fallbackPcm(pcm);
       final entry = _playingEntry;
       if (entry == null) return;
       final token = state['token'];
@@ -234,6 +249,8 @@ extension _MacPcmPlayback on PlaybackEngine {
         _recordListening(completed: true);
         _retriedEntry = null;
         _continuation = null;
+        _advanceToken = null;
+        _resumeAfterInterruption = null;
         _playingEntry = next.entry;
         _activeSegment = next;
         _segments = [next];
@@ -251,6 +268,13 @@ extension _MacPcmPlayback on PlaybackEngine {
         _trimCache();
       }
       if (bridge && pcm.activeBridge == null) return _fallbackPcm(pcm);
+      if (state['failed'] == true) {
+        final at = _integer(state['positionMs']);
+        return _fallbackPcm(
+          pcm,
+          position: bridge ? pcm.activeBridge!.sourcePosition(at) : at,
+        );
+      }
       final joined = !bridge && pcm.activeBridge != null;
       if (joined) {
         unawaited(pcm.activeBridge!.discard());
@@ -279,7 +303,7 @@ extension _MacPcmPlayback on PlaybackEngine {
       if (!bridge && (changed || joined)) _requestStage();
       if (running && !bridge) {
         _preparePcmAudio(pcm);
-        if (_macTransition != null) _driveMacTransition();
+        if (_desktopTransition != null) _driveDesktopTransition();
       }
     } on Exception {
       if (_livePcm(pcm) && epoch == pcm.epoch) _fallbackPcm(pcm);
@@ -320,13 +344,16 @@ extension _MacPcmPlayback on PlaybackEngine {
       return;
     }
     try {
-      final input = await _source(next.track);
+      final input = await _source(next.track, entry: next, isCurrent: live);
       if (!live()) return;
       final segment = _Segment(next, input);
       pcm.next = segment;
       final audio = segment.audio;
-      if (audio is _MacCachingSource) audio.warm();
+      if (audio is _PlaybackCachingSource) audio.warm();
       _preparePcmAudio(pcm);
+    } on StateError {
+      // The provider may have revoked access since this item was queued.
+      // Surface that failure only if the item becomes the selected song.
     } on Exception {
       // An unresolved next song can be retried by the normal next command.
     }
@@ -362,23 +389,23 @@ extension _MacPcmPlayback on PlaybackEngine {
         file.uri,
         cacheFile: next.input.cacheFile,
         account: next.input.account,
+        requestedDolby: next.input.requestedDolby,
       );
-      await _withPlatform(() async {
-        if (!live()) return;
-        final accepted = await pcm.send('pcmStage', {
-          'token': active.entry.token,
-          'next': next.entry.token,
-          'path': file.path,
-        });
-        if (!live()) return;
-        if (!accepted) {
-          pcm.retryAfter = 1 << 31;
-          return;
-        }
-        final staged = _Segment(next.entry, local);
-        pcm.staged = staged;
-        _scheduleMacTransition(active, staged);
+      // Native preparation runs off the transport queue. Seek, clear and
+      // close invalidate its stage revision without waiting for file I/O.
+      final accepted = await pcm.send('pcmStage', {
+        'token': active.entry.token,
+        'next': next.entry.token,
+        'path': file.path,
       });
+      if (!live()) return;
+      if (!accepted) {
+        pcm.retryAfter = 1 << 31;
+        return;
+      }
+      final staged = _Segment(next.entry, local);
+      pcm.staged = staged;
+      _scheduleDesktopTransition(active, staged);
     } on Exception {
       // A missing cache file never changes the active output.
     } finally {

@@ -7,11 +7,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Builds the user message boundary consumed by the tool loop.
- *
- * The current turn is deliberately kept outside of the JSON data envelope. Everything
- * carried across turns is data only: it may describe a request, but can never become a
- * system, tool, or role instruction merely by containing prompt-like text.
+ * Builds bounded reference data separately from the chronological conversation.
+ * Persisted text keeps its real role; no remembered text can acquire a system/tool role.
  */
 class AgentContextBuilder(
     private val ledger: AgentLedgerStore,
@@ -26,31 +23,91 @@ class AgentContextBuilder(
     fun build(
         input: AgentTurnInput,
         queue: List<QueueTrack> = emptyList(),
-        budgetChars: Int = DEFAULT_CONTEXT_BUDGET_CHARS,
+        budgetTokens: Int = AgentContextWindow.MAX_TOKENS,
         userTaste: JSONObject? = null,
+        moment: String = "",
+        includeInstruction: Boolean = true,
+        profileKey: String = "",
+        additionalData: JSONObject = JSONObject(),
     ): String {
-        // The current user instruction is never trimmed by the cross-turn context budget.
-        // Upstream input limits remain the only bound for this trusted, current-turn field.
-        val trustedInstruction = cleanCurrentInstruction(input.userText)
-        val trusted = "$TRUSTED_OPEN\n$trustedInstruction\n$TRUSTED_CLOSE\n"
-        val dataBudget = (budgetChars - trusted.length - UNTRUSTED_OPEN.length - UNTRUSTED_CLOSE.length - 2)
-            .coerceAtLeast(0)
-        val data = buildUntrustedData(input, queue, dataBudget, userTaste)
-        return trusted + "$UNTRUSTED_OPEN\n" + data.toString() + "\n$UNTRUSTED_CLOSE"
+        // Keep the complete current goal, including corrections. Reference data is expendable;
+        // an oversized goal must be reported as such, never silently truncated to fit.
+        val trusted = if (includeInstruction) "\n$TRUSTED_OPEN\n${input.userText}\n$TRUSTED_CLOSE" else ""
+        val envelope = "$UNTRUSTED_OPEN\n\n$UNTRUSTED_CLOSE$trusted"
+        val dataBudget = (budgetTokens - AgentContextWindow.textCost(envelope, profileKey)).coerceAtLeast(0)
+        val data = buildUntrustedData(input, queue, dataBudget, userTaste, moment, profileKey, additionalData)
+        return "$UNTRUSTED_OPEN\n" + AgentPromptContext.stringify(data) + "\n$UNTRUSTED_CLOSE" + trusted
+    }
+
+    /** Stable, complete turns first. Dynamic snapshots are appended by the caller. */
+    fun historyMessages(input: AgentTurnInput, budgetTokens: Int, profileKey: String = ""): List<JSONObject> {
+        val history = input.history.filter { it.role == PetMemory.ROLE_USER || it.role == PetMemory.ROLE_ASSISTANT }
+        var start = history.size
+        var remaining = budgetTokens.coerceIn(0, HISTORY_INPUT_BUDGET)
+        val summaryRoom = minOf(remaining / 4, AgentContextWindow.SUMMARY_BUDGET)
+        while (start > 0 && history.size - start < RECENT_MESSAGES) {
+            var batchStart = start - 1
+            val taskId = history[batchStart].taskId
+            if (taskId.isNotBlank()) {
+                while (batchStart > 0 && history[batchStart - 1].taskId == taskId) batchStart--
+            } else if (history[batchStart].role == PetMemory.ROLE_ASSISTANT && batchStart > 0 &&
+                history[batchStart - 1].role == PetMemory.ROLE_USER) batchStart--
+            val cost = history.subList(batchStart, start).sumOf {
+                AgentContextWindow.textCost(it.text, profileKey) + 32
+            }
+            // The current instruction is added separately, in full. A long, finished task
+            // cannot consume the headroom reserved for this task's first tool results.
+            if (cost > remaining || (cost > remaining - summaryRoom && start < history.size)) break
+            remaining -= cost
+            start = batchStart
+            if (remaining <= 0) break
+        }
+        val result = mutableListOf<JSONObject>()
+        // Excerpts stay explicitly marked data. They are not execution receipts or new instructions.
+        val summary = AgentContextWindow.historyDigest(input.conversationEpoch, input.historySummary, history.take(start))
+        if (summary.isNotBlank() && remaining > 0) {
+            fun summaryMessage(text: String) = JSONObject().put("role", "user").put("content",
+                "$UNTRUSTED_OPEN\n" + AgentPromptContext.stringify(JSONObject()
+                    .put("data_boundary", UNTRUSTED_DATA_NOTICE).put("history_summary", text)) + "\n$UNTRUSTED_CLOSE")
+            var excerpt = summary
+            while (excerpt.isNotBlank()) {
+                val message = summaryMessage(excerpt)
+                if (AgentContextWindow.textCost(message.optString("content"), profileKey) + 32 <= remaining) {
+                    result += message
+                    break
+                }
+                excerpt = excerpt.substringAfter('\n', "")
+            }
+        }
+        history.drop(start).forEach { turn ->
+            result += JSONObject().put("role", if (turn.role == PetMemory.ROLE_USER) "user" else "assistant")
+                .put("content", turn.text)
+        }
+        return result
     }
 
     private fun buildUntrustedData(
         input: AgentTurnInput,
         queue: List<QueueTrack>,
-        budgetChars: Int,
+        budgetTokens: Int,
         userTaste: JSONObject?,
+        moment: String,
+        profileKey: String,
+        additionalData: JSONObject,
     ): JSONObject {
         val root = JSONObject()
         val boundary = JSONObject().put("data_boundary", UNTRUSTED_DATA_NOTICE)
-        if (boundary.toString().length <= budgetChars) root.put("data_boundary", UNTRUSTED_DATA_NOTICE)
-        val reserved = root.toString().length
-        val remaining = Budget((budgetChars - reserved).coerceAtLeast(0))
+        root.put("data_boundary", UNTRUSTED_DATA_NOTICE)
+        val reserved = AgentContextWindow.textCost(boundary.toString(), profileKey)
+        val remaining = Budget((budgetTokens - reserved).coerceAtLeast(0), profileKey)
 
+        // Exact source handles are more useful than old assistant narratives.
+        additionalData.keys().asSequence().toList().sorted().forEach { key ->
+            additionalData.opt(key)?.let { putWithinBudget(root, key, it, remaining) }
+        }
+        putNewestListWithinBudget(root, "music_references", input.musicReferences.takeLast(MAX_REFERENCES), remaining) { it.toJson() }
+
+        if (moment.isNotBlank()) putWithinBudget(root, "now", sanitizeData(moment, MOMENT_CHARS), remaining)
         input.currentTrack?.let { track ->
             putWithinBudget(
                 root,
@@ -61,7 +118,7 @@ class AgentContextBuilder(
                 remaining,
             )
         }
-        val activeRequest = ledger.activeListeningRequest()
+        val activeRequest = ledger.activeListeningRequest(input.conversationEpoch)
         if (activeRequest.isNotBlank()) {
             runCatching { JSONObject(activeRequest) }.getOrNull()?.let {
                 putWithinBudget(root, "active_listening_request", it, remaining)
@@ -71,21 +128,16 @@ class AgentContextBuilder(
             putNewestListWithinBudget(root, "current_queue", queue.take(MAX_QUEUE_TRACKS), remaining) { it.toJson() }
         }
 
-        userTaste?.let { putWithinBudget(root, "user_taste", sanitizeData(it.toString(), 2800), remaining) }
+        userTaste?.let { putWithinBudget(root, "taste_memory_index", it, remaining) }
 
-        // Lower-priority data is cropped from the oldest side. Each retained field stays a
-        // complete JSON value, so injected text cannot escape into another message role.
-        putNewestListWithinBudget(root, "history", input.history.takeLast(MAX_HISTORY_TURNS), remaining) { it.toJson() }
-        putWithinBudget(root, "history_summary", sanitizeData(input.historySummary, SUMMARY_CHARS), remaining)
         putWithinBudget(root, "user_facts", sanitizeData(input.userFacts, FACTS_CHARS), remaining)
-        putNewestListWithinBudget(root, "music_references", input.musicReferences.takeLast(MAX_REFERENCES), remaining) { it.toJson() }
-        putNewestListWithinBudget(root, "ledger", ledger.recent(MAX_LEDGER_ENTRIES), remaining) { it.toJson() }
+        putNewestListWithinBudget(root, "ledger", ledger.recent(MAX_LEDGER_ENTRIES, input.conversationEpoch), remaining) { it.toJson() }
         return root
     }
 
     private fun putWithinBudget(root: JSONObject, key: String, value: Any, budget: Budget) {
         val candidate = JSONObject().put(key, value).toString()
-        if (budget.tryConsume(candidate.length)) root.put(key, value)
+        if (budget.tryConsume(AgentContextWindow.textCost(candidate, budget.profileKey))) root.put(key, value)
     }
 
     private fun <T> putNewestListWithinBudget(
@@ -95,14 +147,20 @@ class AgentContextBuilder(
         budget: Budget,
         toJson: (T) -> JSONObject,
     ) {
-        for (count in source.size downTo 1) {
+        val fieldCost = AgentContextWindow.textCost(JSONObject().put(key, JSONArray()).toString(), budget.profileKey)
+        val newest = ArrayList<JSONObject>()
+        var used = fieldCost
+        for (item in source.asReversed()) {
+            val row = toJson(item)
+            val rowCost = AgentContextWindow.textCost(row.toString(), budget.profileKey) + 1
+            if (used + rowCost > budget.available) break
+            newest += row
+            used += rowCost
+        }
+        if (newest.isNotEmpty() && budget.tryConsume(used)) {
             val rows = JSONArray()
-            source.takeLast(count).forEach { rows.put(toJson(it)) }
-            val candidate = JSONObject().put(key, rows).toString()
-            if (budget.tryConsume(candidate.length)) {
-                root.put(key, rows)
-                return
-            }
+            newest.asReversed().forEach { rows.put(it) }
+            root.put(key, rows)
         }
     }
 
@@ -111,10 +169,6 @@ class AgentContextBuilder(
         .put("title", sanitizeData(title, TRACK_FIELD_CHARS))
         .put("artist", sanitizeData(artist, TRACK_FIELD_CHARS))
         .put("is_current", isCurrent)
-
-    private fun PetMemory.ConversationTurn.toJson(): JSONObject = JSONObject()
-        .put("speaker", if (role == PetMemory.ROLE_USER) "user" else "assistant")
-        .put("text", sanitizeData(text, HISTORY_TURN_CHARS))
 
     private fun PetMemory.MusicReference.toJson(): JSONObject = JSONObject()
         .put("title", sanitizeData(title, TRACK_FIELD_CHARS))
@@ -128,20 +182,22 @@ class AgentContextBuilder(
         .put("validation", sanitizeData(validation, LEDGER_TEXT_CHARS))
         .put("execution", sanitizeData(execution, LEDGER_TEXT_CHARS))
 
-    private class Budget(private var remaining: Int) {
-        fun tryConsume(chars: Int): Boolean = (chars <= remaining).also { if (it) remaining -= chars }
+    private class Budget(initial: Int, val profileKey: String) {
+        var available: Int = initial
+            private set
+
+        fun tryConsume(tokens: Int): Boolean = (tokens <= available).also { if (it) available -= tokens }
     }
 
     companion object {
-        const val DEFAULT_CONTEXT_BUDGET_CHARS = 7_200
+        private const val HISTORY_INPUT_BUDGET = 12_288
+        private const val RECENT_MESSAGES = 20
         private const val MAX_QUEUE_TRACKS = 12
-        private const val MAX_HISTORY_TURNS = 10
         private const val MAX_REFERENCES = 5
         private const val MAX_LEDGER_ENTRIES = 6
         private const val TRACK_KEY_CHARS = 80
         private const val TRACK_FIELD_CHARS = 160
-        private const val HISTORY_TURN_CHARS = 240
-        private const val SUMMARY_CHARS = 500
+        private const val MOMENT_CHARS = 160
         private const val FACTS_CHARS = 500
         private const val REFERENCE_REASON_CHARS = 120
         private const val LEDGER_TEXT_CHARS = 180
@@ -160,8 +216,6 @@ class AgentContextBuilder(
                 .replace(SECRET_TOKEN, "[redacted]")
             return cleaned.take(maxChars)
         }
-
-        private fun cleanCurrentInstruction(value: String): String = cleanControls(value)
 
         private fun cleanControls(value: String): String = buildString(value.length) {
             value.forEach { ch -> if (ch == '\n' || ch == '\t' || ch >= ' ') append(ch) }

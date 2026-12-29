@@ -3,33 +3,8 @@ part of '../assistant.dart';
 extension _PlaylistResults on _Turn {
   Iterable<({String title, List<Track> tracks})> get playlists sync* {
     final groups = steps.where((step) => step.playlistKeys.isNotEmpty);
-    if (groups.isEmpty) {
-      // Older turns stored a flat preview. Only group it when a single queue
-      // action accounts for the tracks, never combine separate Studio outputs.
-      final actions = steps.where(
-        (step) =>
-            !step.failed &&
-            (step.name == 'commit_queue' ||
-                step.name == 'playback_tool' &&
-                    const [
-                      'play',
-                      'replace',
-                      'insert',
-                      'append',
-                    ].contains(step.subject)),
-      );
-      if (actions.length == 1 &&
-          !steps.any(
-            (step) =>
-                step.name.contains('studio') || step.name.contains('mixtape'),
-          )) {
-        yield (
-          title: _playlistTitle(actions.single, tracks.length),
-          tracks: tracks,
-        );
-      }
-      return;
-    }
+    // A flat history preview does not establish the full queue or its order.
+    if (groups.isEmpty) return;
     final byKey = {for (final track in tracks) track.key: track};
     final shown = <List<String>>[];
     for (final step in groups) {
@@ -176,7 +151,9 @@ class _PlaylistCardState extends State<_PlaylistCard> {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420, minHeight: 120),
+        constraints: phoneLayout(context)
+            ? const BoxConstraints(maxWidth: 322, minHeight: 90)
+            : const BoxConstraints(maxWidth: 420, minHeight: 120),
         child: MiniPlayerSurface(
           cover: widget.cover,
           overHomeWall: false,

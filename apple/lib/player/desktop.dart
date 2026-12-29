@@ -100,7 +100,8 @@ extension _DesktopPlayerLayout on _PlayerPageState {
     final entry = widget.heroTag;
     // The home case is a departure point only. Return to the live dock,
     // including after the queue advanced or the user changed songs.
-    if (_enteredPlayer ||
+    if (_app.page == PageId.queue ||
+        _enteredPlayer ||
         entry?.startsWith('mini:') == true ||
         track.key != _entryTrack) {
       return 'mini:${track.key}';
@@ -266,21 +267,23 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                   Positioned(
                     left: 20,
                     top: 32,
-                    child: _coverButton(
+                    child: _PlayerButton(
                       _immersive ? '退出歌词聚焦' : '收起播放器',
-                      _Glyph.down,
                       _collapse,
-                      27,
+                      color: Colors.white,
+                      glyph: _Glyph.down,
+                      glyphSize: 27,
                     ),
                   ),
                   Positioned(
                     right: 20,
                     top: 32,
-                    child: _coverButton(
-                      '设置',
-                      _Glyph.gear,
-                      () => _app.go(PageId.settings),
-                      22,
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: desktopSettingsButton(
+                        () => _app.go(PageId.settings),
+                        size: 44,
+                      ),
                     ),
                   ),
                 ],
@@ -349,15 +352,11 @@ extension _DesktopPlayerLayout on _PlayerPageState {
     final actions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        _PlayerButton(
-          _immersive ? '退出歌词聚焦' : '聚焦歌词',
+        _lyricModeButton(
+          _immersive,
           track == null ? null : () => _setLyrics(!_immersive),
-          glyph: _Glyph.lyrics,
-          selected: _immersive,
-          color: _immersive ? mint : ink,
         ),
-        if (_lyrics.any((line) => line.hasTranslation))
-          _translationButton(_CoverPalette.empty),
+        if (_lyrics.any((line) => line.hasTranslation)) _translationToggle(app),
         _queueButton(ink),
         _PlayerButton(
           '音乐口味',
@@ -464,7 +463,7 @@ class _ListeningRoom extends StatelessWidget {
   }
 }
 
-class _PlayingDisc extends StatelessWidget {
+class _PlayingDisc extends StatefulWidget {
   const _PlayingDisc({
     super.key,
     required this.track,
@@ -480,64 +479,111 @@ class _PlayingDisc extends StatelessWidget {
   final double visible;
 
   @override
-  Widget build(BuildContext context) {
-    final spin = DiscRotation.of(context);
-    final reduce = MediaQuery.disableAnimationsOf(context);
-    final disc = DiscPlane.playing(
-      child: RotationTransition(
-        turns: spin,
-        child: DiscFace(
-          track,
-          artwork: _PlayerPicture(
-            track: track,
-            horizontal: true,
-            playing: playing,
-            motion: active,
-          ),
+  State<_PlayingDisc> createState() => _PlayingDiscState();
+}
+
+class _PlayingDiscState extends State<_PlayingDisc> {
+  // Focus changes the visible arc every frame but leaves the print intact.
+  late Widget _disc = _print();
+  late ImageProvider _cover = coverProvider(widget.track.cover);
+
+  Widget _print() {
+    final face = DiscFace(
+      widget.track,
+      artwork: _PlayerPicture(
+        track: widget.track,
+        horizontal: true,
+        playing: widget.playing,
+        motion: widget.active,
+      ),
+    );
+    return DiscPlane.playing(
+      child: Builder(
+        builder: (context) => RotationTransition(
+          turns: DiscRotation.visibleTurns(context),
+          child: face,
         ),
       ),
     );
-    final original = track.extra['originalCoverBytes'];
+  }
+
+  @override
+  void didUpdateWidget(_PlayingDisc oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.track.cover != widget.track.cover) {
+      _cover = coverProvider(widget.track.cover);
+    }
+    if (!identical(oldWidget.track, widget.track) ||
+        oldWidget.playing != widget.playing ||
+        oldWidget.active != widget.active) {
+      _disc = _print();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final track = widget.track;
+    final visible = widget.visible;
+    final spin = DiscRotation.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    final phone = phoneLayout(context);
     final video = track.extra['motionArtworkUrl'];
     final enhanced = track.cover.isEmpty
-        ? disc
+        ? _disc
         : PipoHdrCover(
-            image: coverProvider(track.cover),
-            originalBytes: original is Uint8List ? original : null,
+            image: _cover,
             horizontal: true,
             zoom: 1,
             active:
-                hdrActive &&
+                widget.hdrActive &&
                 !(video is String && Uri.tryParse(video)?.scheme == 'https'),
             disc: (
               turns: spin,
-              seconds: playing && active && !reduce
+              seconds: widget.playing && widget.active && !reduce
                   ? _spinPeriod.inMilliseconds / 1000
                   : 0.0,
               visible: visible,
               projection: DiscPlane.playingProjection,
             ),
-            child: disc,
+            child: _disc,
           );
     final child =
         _queueTransition(context)?.landing(enhanced, track) ?? enhanced;
     if (reduce) return child;
     return Hero(
-      tag: tag,
+      tag: widget.tag,
+      transitionOnUserGestures: phone,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
       flightShuttleBuilder: (_, animation, direction, from, to) {
-        final peer = direction == HeroFlightDirection.push ? from : to;
+        final pushing = direction == HeroFlightDirection.push;
+        final peer = pushing ? from : to;
         final fan = peer.findAncestorWidgetOfExactType<DiscFan>() != null;
+        // The player is the lower route for its own full-window queue.
+        // Its angle and clipping therefore run opposite to the usual
+        // playlist -> player flight. Keep the nearest turn across wraparound.
+        final queue =
+            (pushing ? to : from)
+                .findAncestorWidgetOfExactType<DiscFan>()
+                ?.focusHeroTag !=
+            null;
+        final initial = spin.value;
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
           child: DiscFace(track),
-          builder: (_, image) => _DiscFlight(
-            progress: animation.value,
-            startAsDisc: fan,
-            visible: visible,
-            spin: spin.value * math.pi * 2 * (fan ? animation.value : 1),
-            child: image!,
-          ),
+          builder: (_, image) {
+            final progress = queue ? 1 - animation.value : animation.value;
+            final delta = spin.value - initial;
+            final turns = queue
+                ? initial - initial.round() + delta - delta.round()
+                : spin.value;
+            return _DiscFlight(
+              progress: progress,
+              startAsDisc: fan || queue,
+              visible: phone && pushing && !queue ? 1 : visible,
+              spin: turns * math.pi * 2 * (fan || queue ? progress : 1),
+              child: image!,
+            );
+          },
         );
       },
       child: child,

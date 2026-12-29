@@ -40,11 +40,11 @@ fun LoginScreen(onBack: () -> Unit) {
     var loginCooldown by remember { mutableIntStateOf(0) }
     var qrContent by remember { mutableStateOf<String?>(null) }
     var qrRefreshNonce by remember { mutableIntStateOf(0) }
-    var qrStatus by remember { mutableStateOf("用网易云 App 扫码确认登录。") }
+    var qrStatus by remember { mutableStateOf("使用网易云音乐 App 扫码登录") }
     var qqMethod by remember { mutableStateOf(qqTransport.loginMethods.firstOrNull().orEmpty()) }
     var qqQrContent by remember { mutableStateOf<String?>(null) }
     var qqQrRefreshNonce by remember { mutableIntStateOf(0) }
-    var qqQrStatus by remember { mutableStateOf("选择登录方式后获取二维码。") }
+    var qqQrStatus by remember { mutableStateOf("选择扫码方式") }
     val phoneOk = Regex("^1[0-9]{10}$").matches(phone)
     val captchaOk = captcha.length in 4..6
     LaunchedEffect(provider, account?.userId, qqConnection.account?.id) {
@@ -70,15 +70,15 @@ fun LoginScreen(onBack: () -> Unit) {
         focusedPlaceholderColor = BrowseMuted, unfocusedPlaceholderColor = BrowseMuted,
         focusedPrefixColor = BrowseInk, unfocusedPrefixColor = BrowseInk, cursorColor = PipoColors.Mint
     )
-    BrowsePageScaffold("", coverUrl = "file:///android_asset/artwork/login-music-classics.png", artistic = true, onBack = onBack) {
+    BrowsePageScaffold("", coverUrl = "file:///android_asset/artwork/login-music-classics-handdrawn.webp", artistic = true, onBack = onBack) {
         Text("把两份喜欢，\n放在一起。", color = BrowseInk, fontSize = 36.sp, lineHeight = 48.sp)
-        Text("可分别连接网易云音乐和 QQ 音乐，资料库会统一整理。", color = BrowseMuted, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 40.dp))
+        Text("登录网易云音乐和 QQ 音乐，两边的歌单和喜欢的歌曲会合并到资料库", color = BrowseMuted, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 40.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             PlatformLoginButton("网易云音乐", account?.nickname, provider == LoginProvider.NetEase) { provider = LoginProvider.NetEase }
             PlatformLoginButton("QQ 音乐", qqConnection.account?.nickname, provider == LoginProvider.Qq) { provider = LoginProvider.Qq }
         }
         when (provider) {
-            null -> BrowseNotice("选择一个平台开始登录；已连接的平台仍可在这里切换。")
+            null -> BrowseNotice("选择要登录的平台")
             LoginProvider.NetEase -> NetEaseLoginContent(
                 account = account,
                 mode = mode,
@@ -171,19 +171,19 @@ private fun NetEaseLoginContent(
     status: String, onSend: () -> Unit, onLogin: () -> Unit,
     fieldColors: TextFieldColors, qrContent: String?, qrStatus: String, onRefreshQr: () -> Unit,
 ) {
-    account?.let { BrowseNotice("已连接 · ${it.nickname}") }
+    account?.let { BrowseNotice("已登录 · ${it.nickname}") }
     Row(horizontalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.padding(top = 18.dp)) {
         TextButton(enabled = !sending && !loggingIn, onClick = { onModeChange(LoginMode.Phone) }) { Text("手机号登录", color = if (mode == LoginMode.Phone) BrowseInk else BrowseMuted) }
         TextButton(enabled = !sending && !loggingIn, onClick = { onModeChange(LoginMode.Qr) }) { Text("扫码登录", color = if (mode == LoginMode.Qr) BrowseInk else BrowseMuted) }
     }
     if (mode == LoginMode.Phone) {
-        OutlinedTextField(phone, { onPhoneChange(it.filter { c -> c in '0'..'9' }.take(11)) }, Modifier.fillMaxWidth().padding(top = 18.dp), colors = fieldColors, textStyle = androidx.compose.ui.text.TextStyle(fontSize = 16.sp), prefix = { Text("+86  ") }, placeholder = { Text("11 位手机号") }, singleLine = true, readOnly = sending || loggingIn, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp))
+        OutlinedTextField(phone, { onPhoneChange(it.filter { c -> c in '0'..'9' }.take(11)) }, Modifier.fillMaxWidth().padding(top = 18.dp), colors = fieldColors, textStyle = androidx.compose.ui.text.TextStyle(fontSize = 16.sp), prefix = { Text("+86  ") }, placeholder = { Text("手机号") }, singleLine = true, readOnly = sending || loggingIn, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp))
         OutlinedTextField(captcha, { onCaptchaChange(it.filter { c -> c in '0'..'9' }.take(6)) }, Modifier.fillMaxWidth().padding(top = 18.dp), colors = fieldColors, textStyle = androidx.compose.ui.text.TextStyle(fontSize = 16.sp), placeholder = { Text("短信验证码") }, singleLine = true, readOnly = sending || loggingIn, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp), trailingIcon = {
-            TextButton(enabled = phoneOk && !sending && !loggingIn && cooldown == 0 && loginCooldown == 0, onClick = onSend) { Text(if (sending) "发送中" else if (cooldown > 0) "${cooldown}s" else "发送验证码", fontSize = 12.sp) }
+            TextButton(enabled = phoneOk && !sending && !loggingIn && cooldown == 0 && loginCooldown == 0, onClick = onSend) { Text(if (sending) "发送中…" else if (cooldown > 0) "${cooldown} 秒后重发" else "发送验证码", fontSize = 12.sp) }
         })
-        Button(enabled = phoneOk && captchaOk && !sending && !loggingIn && loginCooldown == 0, onClick = onLogin, modifier = Modifier.fillMaxWidth().padding(top = 22.dp).heightIn(min = 52.dp), colors = ButtonDefaults.buttonColors(containerColor = BrowseInk, contentColor = Color.Black), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp)) { Text(if (loggingIn) "登录中…" else if (loginCooldown > 0) "${loginCooldown}s 后重试" else "登录") }
+        Button(enabled = phoneOk && captchaOk && !sending && !loggingIn && loginCooldown == 0, onClick = onLogin, modifier = Modifier.fillMaxWidth().padding(top = 22.dp).heightIn(min = 52.dp), colors = ButtonDefaults.buttonColors(containerColor = BrowseInk, contentColor = Color.Black), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp)) { Text(if (loggingIn) "登录中…" else if (loginCooldown > 0) "${loginCooldown} 秒后可重试" else "登录") }
         if (status.isNotEmpty()) BrowseNotice(status)
-        Text("使用已注册的网易云账号登录", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 14.dp))
+        Text("仅支持已注册的网易云音乐账号", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 14.dp))
     } else {
         Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
             qrContent?.let { QrCode(content = it, modifier = Modifier.size(200.dp)) } ?: Text(qrStatus, color = BrowseMuted)
@@ -203,7 +203,7 @@ private fun QqLoginContent(
     qrStatus: String,
     onRefreshQr: () -> Unit,
 ) {
-    connection.account?.let { BrowseNotice("已连接 · ${it.nickname}") }
+    connection.account?.let { BrowseNotice("已登录 · ${it.nickname}") }
     connection.error?.let { BrowseNotice(it, "重试", onRefreshQr) }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 18.dp)) {
         methods.forEach { method ->
@@ -237,16 +237,16 @@ private suspend fun runQqQrFlow(
         throw e
     } catch (e: Exception) {
         onContent(null)
-        onStatus(e.message ?: "二维码加载失败，检查网络后刷新。")
+        onStatus(e.userMessage("二维码加载失败，请检查网络后刷新"))
         return
     }
     if (start.qrContent.isBlank()) {
         onContent(null)
-        onStatus("二维码加载失败，检查网络后刷新。")
+        onStatus("二维码加载失败，请检查网络后刷新")
         return
     }
     onContent(start.qrContent)
-    onStatus("等待扫码。")
+    onStatus("请扫码登录")
     try {
         // The transport owns the QR expiry; do not stop listening before it expires.
         while (true) {
@@ -259,24 +259,24 @@ private suspend fun runQqQrFlow(
                 throw e
             } catch (e: Exception) {
                 onContent(null)
-                onStatus(e.message ?: "登录状态获取失败，稍等后刷新。")
+                onStatus(e.userMessage("登录状态获取失败，请刷新二维码"))
                 return
             }
             when (status.code) {
-                801 -> onStatus(status.message ?: "等待扫码。")
-                802 -> onStatus(status.message ?: "已扫码，在手机上确认登录。")
+                801 -> onStatus(status.message ?: "请扫码登录")
+                802 -> onStatus(status.message ?: "已扫码，请在手机上确认")
                 803 -> {
-                    onStatus(status.nickname?.let { "已登录 · $it" } ?: "登录成功。")
+                    onStatus(status.nickname?.let { "已登录 · $it" } ?: "登录成功")
                     onContent(null)
                     return
                 }
                 800 -> {
-                    onStatus(status.message ?: "二维码已过期，点刷新重新生成。")
+                    onStatus(status.message ?: "二维码已过期，请刷新")
                     onContent(null)
                     return
                 }
                 else -> {
-                    onStatus(status.message ?: "登录状态异常，请刷新二维码。")
+                    onStatus(status.message ?: "登录状态异常，请刷新二维码")
                     onContent(null)
                     return
                 }
@@ -301,36 +301,36 @@ private suspend fun runQrFlow(
     val start = startResult.getOrNull()
     if (start == null || start.qrContent.isBlank()) {
         onContent(null)
-        onStatus("二维码加载失败，检查网络后刷新。")
+        onStatus("二维码加载失败，请检查网络后刷新")
         return
     }
     onContent(start.qrContent)
-    onStatus("等待扫码。")
+    onStatus("请扫码登录")
     repeat(30) {
         delay(2_000)
         val checkResult = runCatching { repository.checkQrLogin(start.key) }
         val s = checkResult.getOrNull()
         if (s == null) {
-            onStatus("登录状态获取失败，稍等后刷新。")
+            onStatus("登录状态获取失败，请刷新二维码")
             onContent(null)
             return
         }
         when (s.code) {
-            801 -> onStatus("等待扫码。")
-            802 -> onStatus("已扫码，在手机上确认登录。")
+            801 -> onStatus("请扫码登录")
+            802 -> onStatus("已扫码，请在手机上确认")
             803 -> {
-                onStatus(s.nickname?.let { "已登录 · $it" } ?: "登录成功。")
+                onStatus(s.nickname?.let { "已登录 · $it" } ?: "登录成功")
                 onContent(null)
                 runCatching { repository.refreshAccount() }
                 return
             }
             800 -> {
-                onStatus("二维码已过期，点刷新重新生成。")
+                onStatus("二维码已过期，请刷新")
                 onContent(null)
                 return
             }
             else -> {
-                onStatus(s.message ?: "状态码 ${s.code}")
+                onStatus(s.message ?: "登录状态异常，请刷新二维码")
                 if (s.code < 0) {
                     onContent(null)
                     return
@@ -338,7 +338,7 @@ private suspend fun runQrFlow(
             }
         }
     }
-    onStatus("二维码超时，点刷新重新生成。")
+    onStatus("二维码已过期，请刷新")
     onContent(null)
 }
 
@@ -350,24 +350,26 @@ private fun isPhoneLoginRestricted(code: Int?, message: String?): Boolean =
 private fun phoneStatus(sent: CaptchaSentStatus?, error: Throwable?): String {
     val msg = sent?.message?.takeIf { it.isNotBlank() }
     return when {
-        error != null -> "请求失败：${error.message ?: error.javaClass.simpleName}"
-        sent?.code == 200 -> "验证码已发送，请查收短信。"
-        sent?.code == 8821 -> "网易云要求额外安全验证，请暂停重试，并在网易云官方客户端检查账号状态。"
-        isPhoneLoginRestricted(sent?.code, msg) -> "${msg ?: "网易云暂时限制此请求"}。请稍后再试，勿连续发送验证码。"
-        sent?.code != null -> msg ?: "发送失败，状态码 ${sent.code}。"
-        else -> "发送失败，检查网络后重试。"
+        error != null -> error.userMessage("验证码发送失败，请检查网络后重试")
+        sent?.code == 200 -> "验证码已发送"
+        sent?.code == 8821 -> ACCOUNT_VERIFICATION_REQUIRED
+        isPhoneLoginRestricted(sent?.code, msg) -> "请求过于频繁，请稍后再试"
+        sent?.code != null -> msg ?: "验证码发送失败，请稍后重试"
+        else -> "验证码发送失败，请检查网络后重试"
     }
 }
 
 private fun phoneLoginStatus(login: PhoneLoginStatus?, error: Throwable?): String {
     val msg = login?.message?.takeIf { it.isNotBlank() }
     return when {
-        error != null -> "登录失败：${error.message ?: error.javaClass.simpleName}"
-        login?.code == 200 -> login.nickname?.let { "登录成功 · $it" } ?: "登录成功。"
-        login?.code == 8821 -> "网易云要求额外安全验证，请暂停重试，并在网易云官方客户端检查账号状态。"
-        isPhoneLoginRestricted(login?.code, msg) -> "${msg ?: "网易云暂时限制此登录"}。请稍后再试，勿连续提交验证码。"
-        login?.code == 502 -> msg ?: "验证码不对，重新输入。"
-        login?.code != null -> msg ?: "登录失败，状态码 ${login.code}。"
-        else -> "登录失败，检查网络后重试。"
+        error != null -> error.userMessage("登录失败，请检查网络后重试")
+        login?.code == 200 -> login.nickname?.let { "登录成功 · $it" } ?: "登录成功"
+        login?.code == 8821 -> ACCOUNT_VERIFICATION_REQUIRED
+        isPhoneLoginRestricted(login?.code, msg) -> "登录过于频繁，请稍后再试"
+        login?.code == 502 -> "验证码错误，请重新输入"
+        login?.code != null -> msg ?: "登录失败，请稍后重试"
+        else -> "登录失败，请检查网络后重试"
     }
 }
+
+private const val ACCOUNT_VERIFICATION_REQUIRED = "网易云音乐需要验证账号安全，请先在网易云音乐 App 中完成验证，或改用扫码登录"

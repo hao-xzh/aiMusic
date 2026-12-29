@@ -1,6 +1,5 @@
 package app.pipo.nativeapp.ui
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -23,10 +22,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,7 +38,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.pipo.nativeapp.data.PipoLyricLine
@@ -68,33 +72,33 @@ fun ImmersiveLyricsOverlay(
     onNext: () -> Unit,
     onToggleTranslation: () -> Unit,
     onSeekToMs: (Long) -> Unit,
+    coverEdges: EdgeColors = usePlayerCoverEdgeColors(trackId, coverUrl),
+    surfaceColor: State<Color> = rememberAppleMusicPortraitSurfaceColor(coverEdges),
+    coverHeight: Dp = Dp.Unspecified,
 ) {
     if (progress <= 0.001f) return
 
-    val edges = useCoverEdgeColors(coverUrl)
-    val tone = toneForColor(appleMusicPortraitSurfaceColor(edges))
+    val tone by remember(surfaceColor) {
+        derivedStateOf(structuralEqualityPolicy()) { toneForColor(surfaceColor.value) }
+    }
     val fg = pickFg(tone)
     val fgDim = pickFgDim(tone)
     val fgUnsung = pickFgUnsung(tone)
-    // 封面采样在 IO 完成后才更新。颜色与背景使用同一条 1100ms 过渡，
-    // 避免扫色带在切歌时从上一首硬跳到新主色。
-    val lyricAccentState = animateColorAsState(
-        targetValue = lyricAccent(edges.accent),
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "immersiveLyricAccent",
-    )
+    val lyricAccentState = queueAwareCoverColor(coverEdges, "immersiveLyricAccent") { lyricAccent(it.accent) }
 
     // 切歌淡出淡入：title 变了就 fade 0 → 1。跟入场/出场的 contentProgress 解耦。
     var lastTitle by remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    val landing = LocalQueueCoverLanding.current
+    val queueHandoff = landing.preview != null || landing.playerPalette(trackId, coverUrl) != null
     val contentFade = remember { androidx.compose.animation.core.Animatable(1f) }
     androidx.compose.runtime.LaunchedEffect(title) {
-        if (lastTitle != null && lastTitle != title) {
+        if (lastTitle != null && lastTitle != title && !queueHandoff) {
             contentFade.snapTo(0f)
             contentFade.animateTo(
                 1f,
                 animationSpec = androidx.compose.animation.core.tween(360),
             )
-        }
+        } else if (queueHandoff) contentFade.snapTo(1f)
         lastTitle = title
     }
 
@@ -104,6 +108,7 @@ fun ImmersiveLyricsOverlay(
     val screenWDp = configuration.screenWidthDp.dp
     // tap 关闭区域仍跟着封面 progress 增长，避免点空封面尚未飞到的位置
     val coverTapHeight = screenWDp * progress.coerceIn(0f, 1f)
+    val artworkEnd = if (coverHeight.isSpecified) coverHeight else coverTapHeight
     val cp = contentProgress.coerceIn(0f, 1f)
     fun smoothRange(start: Float, end: Float): Float {
         val t = ((cp - start) / (end - start)).coerceIn(0f, 1f)
@@ -114,6 +119,7 @@ fun ImmersiveLyricsOverlay(
     val lyricListEnter = smoothRange(0.90f, 1.00f)
     val titleTopPadding = immersiveLyricsTitleTop(screenWDp)
     val lyricsTopPadding = (titleTopPadding + 50.dp).coerceAtLeast(104.dp)
+    val headerFgDim = fg.copy(alpha = 0.78f)
     val coverCloseHeight = minOf(
         coverTapHeight,
         lyricsTopPadding,
@@ -123,7 +129,15 @@ fun ImmersiveLyricsOverlay(
         modifier = Modifier
             .fillMaxSize()
             // 只承载切歌的 cross-fade；入场 alpha 由内层每个元素独立处理
-            .graphicsLayer { alpha = contentFade.value },
+            .graphicsLayer { alpha = contentFade.value }
+            .then(if (artworkEnd + 12.dp > titleTopPadding) {
+                Modifier.coverTextScrim(
+                    shadeColor = titleShade(coverEdges),
+                    solidStart = titleTopPadding - 4.dp,
+                    solidEnd = maxOf(lyricsTopPadding, artworkEnd),
+                    strength = titleEnter,
+                )
+            } else Modifier),
     ) {
         Box(
             modifier = Modifier
@@ -164,7 +178,7 @@ fun ImmersiveLyricsOverlay(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = artist.ifBlank { " " },
-                    color = fgDim,
+                    color = headerFgDim,
                     style = TextStyle(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -185,24 +199,25 @@ fun ImmersiveLyricsOverlay(
             ) {
                 if (hasTranslation) {
                     ImmersiveIconButton(
+                        label = if (showTranslation) "隐藏翻译" else "显示翻译",
                         onClick = onToggleTranslation,
                         active = showTranslation,
                         activeColor = fg,
                     ) {
                         TranslateGlyph(
-                            color = if (showTranslation) fg else fgDim,
+                            color = if (showTranslation) fg else headerFgDim,
                             modifier = Modifier.size(20.dp),
                         )
                     }
                 }
-                ImmersiveIconButton(onClick = onToggle) {
+                ImmersiveIconButton(label = if (isPlaying) "暂停" else "播放", onClick = onToggle) {
                     if (isPlaying) {
                         PauseGlyph(color = fg, modifier = Modifier.size(23.dp))
                     } else {
                         PlayGlyph(color = fg, modifier = Modifier.size(23.dp))
                     }
                 }
-                ImmersiveIconButton(onClick = onNext) {
+                ImmersiveIconButton(label = "下一首", onClick = onNext) {
                     SkipForwardGlyph(color = fg, modifier = Modifier.size(22.dp))
                 }
             }
@@ -293,6 +308,7 @@ private fun ImmersiveLyricsColumnLayer(
 
 @Composable
 private fun ImmersiveIconButton(
+    label: String,
     onClick: () -> Unit,
     active: Boolean = false,
     activeColor: Color = Color.Transparent,
@@ -304,16 +320,19 @@ private fun ImmersiveIconButton(
         animationSpec = tween(durationMillis = 260, easing = activeEase),
         label = "immersiveIconActive",
     )
+    val press = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(42.dp)
             .clip(RoundedCornerShape(50))
             .background(activeColor.copy(alpha = 0.13f * activeProgress))
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = press,
                 indication = null,
                 onClick = onClick,
-            ),
+            )
+            .pipoPressMotion(press)
+            .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
         content()

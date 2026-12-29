@@ -5,6 +5,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:path/path.dart' as path;
+
+bool get isDesktop => Platform.isMacOS || Platform.isWindows;
+bool isLocalPath(String value) => path.isAbsolute(value);
 
 const bg = Color(0xff070b12),
     ink = Color(0xfff3f5f7),
@@ -29,12 +33,128 @@ abstract final class DesktopPalette {
     fontWeight: FontWeight.w600,
     fontSize: size,
   );
+
+  // Reuse the type, border and ink of the disc catalogue for transient UI.
+  static const _panelShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.all(Radius.circular(20)),
+    side: BorderSide(color: line, width: .8),
+  );
+  static final dialog = DialogThemeData(
+    backgroundColor: panel,
+    surfaceTintColor: Colors.transparent,
+    shadowColor: const Color(0xbb050916),
+    iconColor: gold,
+    shape: _panelShape,
+    titleTextStyle: heading(23),
+    contentTextStyle: const TextStyle(color: muted, fontSize: 15, height: 1.5),
+  );
+  static const menu = PopupMenuThemeData(
+    color: panel,
+    surfaceTintColor: Colors.transparent,
+    shadowColor: Color(0xbb050916),
+    elevation: 12,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(Radius.circular(14)),
+      side: BorderSide(color: line, width: .8),
+    ),
+    textStyle: TextStyle(color: paper, fontSize: 14),
+    labelTextStyle: WidgetStatePropertyAll(
+      TextStyle(color: paper, fontSize: 14),
+    ),
+  );
+  static const sheet = BottomSheetThemeData(
+    backgroundColor: panel,
+    modalBackgroundColor: panel,
+    surfaceTintColor: Colors.transparent,
+    modalBarrierColor: Color(0x78050916),
+    dragHandleColor: muted,
+    clipBehavior: Clip.antiAlias,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      side: BorderSide(color: line, width: .8),
+    ),
+  );
+
+  // Keep button and input defaults scoped to a popup, never its source page.
+  static ThemeData popupTheme(ThemeData base) => base.copyWith(
+    dialogTheme: dialog,
+    popupMenuTheme: menu,
+    bottomSheetTheme: sheet,
+    colorScheme: base.colorScheme.copyWith(
+      primary: gold,
+      onPrimary: background,
+      surface: panel,
+      onSurface: paper,
+      onSurfaceVariant: muted,
+      outline: line,
+    ),
+    textTheme: base.textTheme.apply(bodyColor: paper, displayColor: paper),
+    iconTheme: base.iconTheme.copyWith(color: paper),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: gold),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        foregroundColor: background,
+        backgroundColor: paper,
+        shape: const StadiumBorder(),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: paper,
+        side: const BorderSide(color: line),
+        shape: const StadiumBorder(),
+      ),
+    ),
+    inputDecorationTheme: base.inputDecorationTheme.copyWith(
+      hintStyle: const TextStyle(color: muted),
+      labelStyle: const TextStyle(color: muted),
+      enabledBorder: const UnderlineInputBorder(
+        borderSide: BorderSide(color: line),
+      ),
+      focusedBorder: const UnderlineInputBorder(
+        borderSide: BorderSide(color: gold),
+      ),
+    ),
+  );
 }
 
-Color get appBackground => Platform.isMacOS ? DesktopPalette.background : bg;
+Color get appBackground => sharedDesktopStyle ? DesktopPalette.background : bg;
+
+// A landscape phone can exceed the tablet rail breakpoint. The physical
+// display stays stable across rotation, the keyboard and iPad split view.
+bool _isPhone(ui.FlutterView? view) {
+  if (view == null || !(Platform.isIOS || Platform.isAndroid)) return false;
+  final display = view.display;
+  return display.size.shortestSide / display.devicePixelRatio < 600;
+}
+
+bool phoneLayout(BuildContext context) =>
+    (Platform.isIOS || Platform.isAndroid) && _isPhone(View.of(context));
+
+// Settings builders and navigation policy also run outside the widget tree.
+// Use the same display breakpoint as the app's single root view.
+bool get sharedDesktopStyle =>
+    isDesktop || _isPhone(ui.PlatformDispatcher.instance.implicitView);
+
+double phoneBarHeight(BuildContext context) =>
+    MediaQuery.orientationOf(context) == Orientation.landscape ? 58 : 76;
+double phoneFooterHeight(
+  BuildContext context,
+  Pipo app, {
+  bool detail = false,
+}) {
+  final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+  final dock = app.current != null ? phoneBarHeight(context) : 0.0;
+  final tabs = detail ? 0.0 : (landscape ? 52.0 : 58.0);
+  return MediaQuery.paddingOf(context).bottom +
+      (landscape && dock > 0 ? dock : dock + tabs);
+}
 
 const flipCurve = Cubic(.32, .72, 0, 1), closeCurve = Cubic(.6, .04, .22, 1);
-const defaultCover = 'assets/login-music-classics-handdrawn.webp';
+// 4x export of desktop_record.svg for ImageProvider / platform decoders.
+const defaultCover = 'assets/desktop_record.png';
 typedef Json = Map<String, dynamic>;
 
 @immutable
@@ -85,6 +205,14 @@ class Track {
 }
 
 @immutable
+class IncompletePlaylist implements Exception {
+  const IncompletePlaylist(this.tracks);
+  final List<Track> tracks;
+  @override
+  String toString() => '歌单尚未完整读取，请稍后重试';
+}
+
+@immutable
 class Playlist {
   const Playlist({
     required this.id,
@@ -92,6 +220,7 @@ class Playlist {
     String cover = '',
     this.localCover,
     this.count = 0,
+    this.updateTime,
     this.provider = 'netease',
     this.owned = false,
     this.favorite = false,
@@ -108,11 +237,13 @@ class Playlist {
           cover: originalCover,
           localCover: value,
           count: count,
+          updateTime: updateTime,
           provider: provider,
           owned: owned,
           favorite: favorite,
         );
   final int count;
+  final int? updateTime;
   final bool owned, favorite;
   String get key => '$provider:$id';
   Json toJson() => {
@@ -120,6 +251,7 @@ class Playlist {
     'name': name,
     'cover': originalCover,
     'count': count,
+    'updateTime': ?updateTime,
     'provider': provider,
     'owned': owned,
     'favorite': favorite,
@@ -129,14 +261,20 @@ class Playlist {
     name: j['name'] ?? '',
     cover: j['cover'] ?? j['coverUrl'] ?? j['coverImgUrl'] ?? '',
     count: j['count'] ?? j['trackCount'] ?? 0,
+    updateTime: (j['updateTime'] as num?)?.toInt(),
     provider: j['provider'] ?? 'netease',
     owned: j['owned'] == true,
-    favorite:
-        j['favorite'] == true ||
-        j['specialType'] == 5 ||
-        (j['owned'] == true && (j['name'] ?? '').toString().endsWith('喜欢的音乐')),
+    favorite: j['specialType'] != null
+        ? j['specialType'] == 5
+        : j['favorite'] is bool
+        ? j['favorite'] == true
+        : j['owned'] == true && (j['name'] ?? '').toString().endsWith('喜欢的音乐'),
   );
 }
+
+// A queue snapshot owns its source label. Replacing the queue cannot
+// leave a previous playlist title on a recommendation or a room session.
+final playlistQueueTitles = Expando<String>();
 
 enum PageId {
   welcome,
@@ -161,6 +299,7 @@ abstract interface class LyricRecording {
 abstract class Pipo extends ChangeNotifier {
   PageId get page;
   void go(PageId page);
+  void openQueuePlayer({bool showLyrics = false});
   void back();
   Json get settings;
   T pref<T>(String key, T fallback) =>
@@ -194,6 +333,8 @@ abstract class Pipo extends ChangeNotifier {
   List<Track> get history;
   List<Track> get library;
   Future<void> refresh();
+  List<String> get orderedSearchSources;
+  Future<List<Track>?> cachedTracks(Playlist playlist);
   Future<List<Track>> search(String query, {String? provider, int offset = 0});
   Future<List<Track>> tracks(Playlist playlist, {bool refresh = false});
   Future<List<Track>> cloud();
@@ -212,6 +353,7 @@ abstract class Pipo extends ChangeNotifier {
   void dislike(Track track);
   Future<void> refreshHomeRecommendations();
   List<Track> get queue;
+  Object? queueItemIdentity(int index);
   int get index;
   Track? get current =>
       index >= 0 && index < queue.length ? queue[index] : null;
@@ -222,13 +364,27 @@ abstract class Pipo extends ChangeNotifier {
   ValueNotifier<int> get clock;
   // A frame can read the current song position without updating the rest of
   // the UI. Non-local players continue to own their published clock.
-  int? get localLyricPositionMs => null;
-  bool get lyricSeekPending => false;
-  int get lyricClockRevision => 0;
-  LyricRecording? get lyricRecording => null;
-  String? get error;
+  int? get localLyricPositionMs;
+  bool get lyricSeekPending;
+  int get lyricClockRevision;
+  LyricRecording? get lyricRecording;
+  int get playbackSelectionRevision;
+  int get navigationRevision;
+  String? get playbackError;
+  void reportPlayback(String? message);
+  Future<bool> applyRoomCommand(
+    String operation,
+    List<Track> tracks,
+    Json args,
+  );
+  Future<void> voiceCaptureChanged(
+    Object token, {
+    required bool active,
+    required bool live,
+  });
+  Future<void> setPlaying(bool playing);
   Future<void> play(List<Track> tracks, {int start = 0});
-  Future<void> playHome(List<Track> tracks) => play(tracks);
+  Future<void> playHome(List<Track> tracks);
   Future<bool> playAssistantQueue(
     List<Track> tracks, {
     required String continuation,
@@ -248,8 +404,6 @@ abstract class Pipo extends ChangeNotifier {
   int get lyricVersion;
   Future<Json> lyrics(Track track);
   Future<({String url, bool dolby})> resolve(Track track);
-  Future<void> recommend();
-  Future<void> mix(List<Track> tracks);
   Future<Json> studio(Json args);
   void report(String? message);
 }
@@ -310,7 +464,7 @@ ImageProvider coverProvider(String source) {
       : source.replaceFirst('http://', 'https://');
   final uri = Uri.tryParse(url);
   if (uri?.scheme == 'file') return FileImage(File(uri!.toFilePath()));
-  if (url.startsWith('/')) return FileImage(File(source));
+  if (isLocalPath(url)) return FileImage(File(source));
   if (uri != null &&
       uri.scheme == 'https' &&
       (uri.host.endsWith('.music.126.net') ||
@@ -367,7 +521,7 @@ class _MusicCover extends ImageProvider<Uri> {
       throw http.ClientException('Cover HTTP ${response.statusCode}', key);
     }
     final bytes = response.bodyBytes;
-    if (Platform.isMacOS && bytes.isNotEmpty && bytes.length <= _budget ~/ 3) {
+    if (isDesktop && bytes.isNotEmpty && bytes.length <= _budget ~/ 3) {
       while (_recent.length >= 128 || _retained + bytes.length > _budget) {
         _retained -= _recent.remove(_recent.keys.first)!.length;
       }

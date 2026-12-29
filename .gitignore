@@ -36,3 +36,6 @@ netease-export/
 # PWA server sessions, credentials and Rust output
 .pwa-data/
 services/pwa-bridge/target/
+
+# Private provisioning material for the Android room host
+/output/listen-together/host-code.txt

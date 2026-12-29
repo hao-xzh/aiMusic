@@ -27,6 +27,32 @@ object RecordingMatcher {
         return Match.POSSIBLE
     }
 
+    /**
+     * Metadata-only match for playing a full version instead of a trial or missing source.
+     * Never persisted as a recording link. Providers join artists differently (", " vs "/").
+     */
+    fun isPlaybackFallback(source: NativeTrack, candidate: NativeTrack): Boolean {
+        if (source.musicSource != null && source.sourceKey == candidate.sourceKey) return true
+        if (!source.recordingId.isNullOrBlank() && source.recordingId == candidate.recordingId) return true
+        if (listOf(source.artist, candidate.artist).any { it.isBlank() || it == UNKNOWN_ARTIST }) return false
+        if (source.title.isBlank() || candidate.title.isBlank()) return false
+        if (normalize(source.title).replace(punctuation, "") != normalize(candidate.title).replace(punctuation, "")) return false
+        // Platforms trim lead-in/out silence differently; a remaster or another cut differs by far more.
+        if (source.durationMs > 0 && candidate.durationMs > 0 &&
+            abs(source.durationMs - candidate.durationMs) > PLAYBACK_FALLBACK_DURATION_MS) return false
+        val a = artistNames(source.artist)
+        val b = artistNames(candidate.artist)
+        val sameArtists = a == b || (a.first() == b.first() && (a.containsAll(b) || b.containsAll(a)))
+        return sameArtists && SearchVersionPolicy.accepts(candidate, "${source.title} (${source.album})")
+    }
+
+    private fun artistNames(value: String): List<String> = normalize(value).split(artistSeparators)
+        .map(String::trim).filter(String::isNotEmpty).ifEmpty { listOf(normalize(value)) }
+
+    private val artistSeparators = Regex("\\s*(?:[,/&、;，]|\\bfeat\\.?|\\bft\\.)\\s*")
+    private const val UNKNOWN_ARTIST = "Unknown artist"
+    private const val PLAYBACK_FALLBACK_DURATION_MS = 6_000L
+
     fun uniqueSources(tracks: List<NativeTrack>): List<NativeTrack> = tracks.distinctBy { it.sourceKey }
 
     fun displayTracks(tracks: List<NativeTrack>): List<NativeTrack> {

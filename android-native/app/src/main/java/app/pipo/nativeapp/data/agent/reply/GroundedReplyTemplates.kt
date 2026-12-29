@@ -26,9 +26,9 @@ class GroundedReplyTemplates {
     fun insert(track: NativeTrack?, jumpNow: Boolean): String {
         val formatted = track?.let(::formatTrack).orEmpty()
         return if (jumpNow) {
-            if (formatted.isBlank()) "切歌请求接上。" else "切歌请求接上，$formatted。"
+            if (formatted.isBlank()) "已切歌。" else "已切到$formatted。"
         } else {
-            if (formatted.isBlank()) "下一首接上，不打断现在这首。" else "下一首接$formatted，不打断现在这首。"
+            if (formatted.isBlank()) "已安排为下一首，不打断当前播放。" else "下一首播放$formatted，不打断当前播放。"
         }
     }
 
@@ -45,24 +45,25 @@ class GroundedReplyTemplates {
                 return facts.errorMessage.take(180)
             }
             return when (persona) {
-                PetPersona.TOXIC -> when {
-                    facts.requiredArtist.isNotBlank() -> "${facts.requiredArtist}这组没接上，不硬塞别的。"
-                    facts.errorMessage.isNotBlank() -> "这步没接上，别让我硬编。"
-                    else -> "这步没成，不硬装。"
-                }
                 PetPersona.FRIENDLY -> when {
-                    facts.requiredArtist.isNotBlank() -> "${facts.requiredArtist}这组没接上，我不乱塞别的。"
-                    facts.errorMessage.isNotBlank() -> "这步没接上，我不硬说完成。"
-                    else -> "这步没成，我不乱来。"
+                    facts.requiredArtist.isNotBlank() -> "暂时没找到能播放的${facts.requiredArtist}，没有用别的歌手代替。可以稍后再试，或换个说法。"
+                    else -> "这次没能完成，可以稍后再试，或换个说法。"
                 }
-                PetPersona.COLD -> "未接上。"
+                PetPersona.TOXIC -> when {
+                    facts.requiredArtist.isNotBlank() -> "没找到能播的${facts.requiredArtist}，不拿别人凑数。换个说法再试。"
+                    else -> "这次没办成，换个说法再试。"
+                }
+                PetPersona.COLD -> when {
+                    facts.requiredArtist.isNotBlank() -> "未找到${facts.requiredArtist}。请重试。"
+                    else -> "未完成。请重试。"
+                }
                 PetPersona.KITTY -> when {
-                    facts.requiredArtist.isNotBlank() -> "${facts.requiredArtist}没接上喵，不乱塞别的。"
-                    else -> "这步没成喵。"
+                    facts.requiredArtist.isNotBlank() -> "没找到${facts.requiredArtist}的歌喵，换个说法再试试？"
+                    else -> "这次没办成喵，换个说法再试试？"
                 }
                 PetPersona.JIANGHU -> when {
-                    facts.requiredArtist.isNotBlank() -> "${facts.requiredArtist}这把没接上，不硬塞别的。"
-                    else -> "这把没成，不硬来。"
+                    facts.requiredArtist.isNotBlank() -> "${facts.requiredArtist}这回没找着，不拿别人凑数。换个说法再来。"
+                    else -> "这回没办成，换个说法再来。"
                 }
             }
         }

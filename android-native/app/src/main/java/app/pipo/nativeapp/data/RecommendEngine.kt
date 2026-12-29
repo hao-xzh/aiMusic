@@ -1,5 +1,6 @@
 package app.pipo.nativeapp.data
 
+import app.pipo.nativeapp.BuildConfig
 import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.data.RecommendationLog.HomeGroup
 import kotlinx.coroutines.Dispatchers
@@ -7,7 +8,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
@@ -48,7 +48,10 @@ class RecommendEngine(
         excludeIds: Set<Long>,
         wantCount: Int = 8,
         reportSearchFailure: Boolean = false,
-    ): List<NativeTrack> = recommend(anchor, excludeIds, wantCount, reportSearchFailure, home = false).tracks
+        excludeSongKeys: Set<String> = emptySet(),
+        multiProviderPlayback: Boolean = BuildConfig.THREE_CHANNELS,
+    ): List<NativeTrack> = recommend(anchor, excludeIds, wantCount, reportSearchFailure, home = false,
+        excludeSongKeys = excludeSongKeys, multiProviderPlayback = multiProviderPlayback).tracks
 
     suspend fun homeFeed(
         excludeIds: Set<Long>, wantCount: Int = 24,
@@ -76,8 +79,10 @@ class RecommendEngine(
         onProgress: (suspend (RecommendationFeed) -> Unit)? = null,
         requestId: String? = null,
         requireNewArtistShare: Boolean = home,
+        multiProviderPlayback: Boolean = BuildConfig.THREE_CHANNELS,
     ): RecommendationFeed = withContext(Dispatchers.Default) {
         if (wantCount <= 0) return@withContext RecommendationFeed()
+        semanticStore?.awaitLoaded()
         val libraryStartedAt = System.nanoTime()
         val traceId = requestId ?: libraryStartedAt.toString()
         val lib = library.library()
@@ -90,24 +95,33 @@ class RecommendEngine(
         val taste = unified.profile
         val events = behaviorLog.readAll()
         val recentPlay = behaviorLog.recentPlay()
-        val userId = if (home) repository.account.first()?.userId else null
-        val recentRec = if (home) recommendationLog.recentHomeContext(userId) else recommendationLog.recentContext()
+        val userId = if (home) repository.account.value?.userId else null
+        val owner = if (home) HomeRecommendationStore.accountKey(
+            userId, HomeRecommendationStore.qqAccountId(PipoGraph.music.qqTransport.connection.value),
+        ) else null
+        val history = owner?.let(recommendationLog::homeHistory).orEmpty()
+        val recentRec = if (home) recommendationLog.recentHomeContext(history) else recommendationLog.recentContext()
         val recentArtists = if (home) recentRec.last14dArtistCounts.keys else emptySet()
-        val restingArtists = if (home) recentRec.last48hArtistCounts.keys +
-            recentRec.last7dArtistCounts.filterValues { it >= HOME_WEEKLY_ARTIST_LIMIT }.keys else emptySet()
         val delta = unified.behavior
         val rejected = PipoGraph.recommendationFeedbackLog.globallyRejected()
+        val removals = PipoGraph.recommendationFeedbackLog.removals()
         val now = System.currentTimeMillis()
         // Older AUTO transitions were not proof of listening. Home learning uses measured outcomes.
         val learningEvents = if (home) events.filter { it.verifiedListeningRatio() != null } else events
         val lastWeek = learningEvents.filter { it.tsMs in (now - 7L * 86_400_000)..now }
         val skipEvents = lastWeek.filter { it.type == BehaviorType.Skipped &&
             (!home || ((it.verifiedListeningRatio() ?: 1.0) < 0.35 && (it.listenedMs ?: 0) >= 1_500)) }
-        val repeatedSkips = skipEvents
-            .groupingBy { it.trackId }.eachCount().filterValues { it >= 2 }.keys
+        val skippedCounts = skipEvents.groupingBy { it.trackId }.eachCount()
+        val repeatedSkips = skippedCounts.filterValues { it >= 2 }.keys
         val completed = learningEvents.filter { it.type == BehaviorType.Completed }
             .groupingBy { it.trackId }.eachCount()
         val savedKeys = lib.flatMapTo(HashSet()) { TrackDedupe.compatibleKeys(it) }
+        // 只读统一资料库已有的逐来源收藏状态。普通歌单收录不等同于用户主动喜欢。
+        val favorites = if (home) lib.filter {
+            PipoGraph.music.library.isLiked(it) == true && it.id !in repeatedSkips && !rejected.contains(it)
+        } else emptyList()
+        val favoriteIds = favorites.mapTo(HashSet()) { it.id }
+        val favoriteArtists = favorites.flatMap { recommendationArtistKeys(it.artist) }.groupingBy { it }.eachCount()
         val familiarKeys = learningEvents.filter { it.type != BehaviorType.PlayStarted &&
             (it.verifiedListeningRatio() ?: 0.0) >= 0.5 }
             .groupBy { it.trackId }.values.filter { it.size >= if (home) 1 else 2 }.flatMapTo(HashSet()) { listens ->
@@ -116,7 +130,11 @@ class RecommendEngine(
                     event.title, event.artist, "", ""))
             }
         val familiarArtists = buildSet {
-            lib.forEach { addAll(recommendationArtistKeys(it.artist)) }
+            addAll(favoriteArtists.keys)
+            // One song inside a large collected playlist does not make an artist familiar; with
+            // 10k+ saved songs that rule marked ~5000 artists familiar and discarded every AI pick.
+            lib.flatMap { recommendationArtistKeys(it.artist) }.groupingBy { it }.eachCount()
+                .filterValues { it >= FAMILIAR_ARTIST_MIN_SAVED }.keys.let(::addAll)
             taste?.topArtists.orEmpty().filter { it.affinity > 0 }.forEach { addAll(recommendationArtistKeys(it.name)) }
             unified.explicit.filter { it.liked && it.dimension == "artist" }
                 .forEach { addAll(recommendationArtistKeys(it.value)) }
@@ -124,37 +142,70 @@ class RecommendEngine(
                 .flatMap { recommendationArtistKeys(it.artist) }.groupingBy { it }.eachCount()
                 .filterValues { it >= if (home) 1 else 2 }.keys.let(::addAll)
         }
-        val homeMix = if (home) homeGroupShares(learningEvents, userId, now) else null
+        val homeMix = if (home) homeGroupShares(learningEvents, history, userId, now) else null
+        val daypart = daypartAffinity(learningEvents, now)
         val anchorKey = anchor?.let(TrackDedupe::songKey)
-        val hardExclude: (NativeTrack) -> Boolean = { track ->
+        val categoryEvidence = if (home) unified.explicit.filter { it.liked }.joinToString("；") { it.evidence }
+            else anchor?.let { "${it.title} ${it.artist}" }.orEmpty()
+        val anchorFunctional = anchor?.let { FunctionalMusicFilter.isFunctional(it.title, it.artist) } == true
+        val explicitScores = java.util.concurrent.ConcurrentHashMap<String, Double>()
+        fun explicitPreference(track: NativeTrack): Double {
+            if (unified.explicit.isEmpty()) return 0.0
+            if (!home) return if (unified.dislikesArtist(track.artist)) -1.0 else 0.0
+            if (track.id.isBlank()) return unified.explicitScore(track, null)
+            return explicitScores.getOrPut("${track.id}|${track.artist}") {
+                unified.explicitScore(track, semanticStore?.get(track.id))
+            }
+        }
+        val enabledSources = repository.settings.value.searchProviderIds
+        fun computeHardExclude(track: NativeTrack): Boolean {
+            if (multiProviderPlayback && track.musicSource?.providerId?.let { it !in enabledSources } == true) return true
             val id = track.neteaseId
-            (id != null && id in excludeIds) || (!home && TrackDedupe.songKey(track) == anchorKey) ||
+            return (id != null && id in excludeIds) || (!home && TrackDedupe.songKey(track) == anchorKey) ||
                 TrackDedupe.songKey(track) in excludeSongKeys ||
                 // Keep three days of home exposure out, even across providers/versions.
                 (home && ((id != null && id in recentRec.last3dTrackIds) ||
                     TrackDedupe.songKey(track) in recentRec.last3dSongKeys ||
                     TrackDedupe.sourceKeys(track).any { it in recentRec.last3dSourceKeys } ||
                     track.recordingId?.let { it in recentRec.last3dRecordingIds } == true)) ||
-                (home && recommendationArtistKeys(track.artist).any { it in restingArtists }) ||
                 (!home && ((id != null && id in recentRec.last24hTrackIds) ||
                     TrackDedupe.sourceKeys(track).any { it in recentRec.last24hSourceKeys } ||
                     track.recordingId?.let { it in recentRec.last24hRecordingIds } == true)) || rejected.contains(track) ||
                 (home && excludedHomeCategory(track)) ||
                 track.id in repeatedSkips ||
-                (home && unified.explicitScore(track, semanticStore?.get(track.id)) < 0.0) ||
-                !FunctionalMusicFilter.acceptsCategory(track, if (home) unified.explicit.filter { it.liked }.joinToString("；") { it.evidence } else anchor?.let { "${it.title} ${it.artist}" }.orEmpty()) ||
-                (anchor?.let { FunctionalMusicFilter.isFunctional(it.title, it.artist) } != true &&
-                    FunctionalMusicFilter.isFunctional(track.title, track.artist))
+                explicitPreference(track) < 0.0 ||
+                !FunctionalMusicFilter.acceptsCategory(track, categoryEvidence) ||
+                (!anchorFunctional && FunctionalMusicFilter.isFunctional(track.title, track.artist))
         }
-        val references = if (anchor != null && (!home || !excludedHomeCategory(anchor))) listOf(anchor)
-            else listeningReferences(lib, learningEvents, taste, delta) {
-                rejected.contains(it) || it.id in repeatedSkips || (home && (excludedHomeCategory(it) ||
-                    recommendationArtistKeys(it.artist).any { key -> key in restingArtists }))
-            }
+        // Every input above is fixed for this request, and recall checks the same library track
+        // several times (and from parallel search callbacks), so each verdict is computed once.
+        val excludeVerdicts = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        val hardExclude: (NativeTrack) -> Boolean = { track ->
+            // 未查到平台 ID 的模型建议不能共享空键，否则第一首的过滤结果会污染整批。
+            if (track.id.isBlank()) computeHardExclude(track)
+            else excludeVerdicts.getOrPut("${track.id}|${track.sourceKey}|${track.artist}") { computeHardExclude(track) }
+        }
+        // Behavior scoring fuzzy-matches each song against every learned preference, and the same
+        // library song is scored by reference picking, recall and ranking. Score the library once,
+        // spread over the cores, and reuse it for the rest of this request.
+        val behaviorScores = java.util.concurrent.ConcurrentHashMap<String, Double>()
+        if (delta.hasSignal && lib.isNotEmpty()) coroutineScope {
+            lib.chunked(BEHAVIOR_SCORE_CHUNK).map { chunk ->
+                async { chunk.forEach { behaviorScores[it.id] = behaviorPreference.scoreTrack(delta, it) } }
+            }.awaitAll()
+        }
+        val behaviorScore: (NativeTrack) -> Double = { track ->
+            behaviorScores.getOrPut(track.id) { behaviorPreference.scoreTrack(delta, track) }
+        }
+        fun excludedReference(track: NativeTrack) = rejected.contains(track) || track.id in repeatedSkips ||
+            (home && excludedHomeCategory(track)) || explicitPreference(track) < 0
+        val usableAnchor = anchor?.takeUnless { if (home) excludedReference(it) else unified.dislikesArtist(it.artist) }
+        val references = if (usableAnchor != null) listOf(usableAnchor)
+            else listeningReferences(lib, learningEvents, taste, behaviorScore, favoriteIds, ::excludedReference)
         val hasSignal = unified.explicit.any { it.liked } || lib.isNotEmpty() || references.isNotEmpty() || delta.hasSignal ||
             taste?.let { it.topArtists.isNotEmpty() || it.genres.isNotEmpty() } == true
         if (!hasSignal) return@withContext RecommendationFeed(
-            message = "先听几首喜欢的歌，或登录导入收藏，PIPO 才能开始了解你的口味。",
+            message = "播放几首喜欢的歌，或登录音乐账号，Pipo 就能开始了解你的口味",
         )
 
         val pool = HashMap<String, Candidate>()
@@ -166,25 +217,40 @@ class RecommendEngine(
         }
         recallTaste(taste, lib, hardExclude).forEach { pool.merge(it) }
         recallLove(learningEvents, lib, recentPlay, hardExclude).forEach { pool.merge(it) }
-        recallBehaviorDelta(delta, lib, hardExclude).forEach { pool.merge(it) }
-        // A saved library is already positive evidence, even before AI taste analysis exists.
-        lib.filterNot(hardExclude).forEach { pool.merge(Candidate(it, savedScore = 0.45, source = SOURCE_LIBRARY)) }
+        recallBehaviorDelta(delta, lib, hardExclude, behaviorScore).forEach { pool.merge(it) }
+        // A saved library is already positive evidence, even before AI taste analysis exists. Songs
+        // another channel recalled keep that evidence; the rest of a large library joins as a fresh
+        // random sample per request instead of all of it going through full ranking every time.
+        val (recalledSaved, otherSaved) = lib.filterNot(hardExclude).partition { TrackDedupe.songKey(it) in pool }
+        val topArtistAffinity = taste?.topArtists.orEmpty().associate { normalizeKey(it.name) to it.affinity.toDouble() }
+        fun savedPrior(track: NativeTrack): Double = behaviorScore(track) + (if (track.id in favoriteIds) 0.5 else 0.0) +
+            explicitPreference(track) +
+            (track.artist.split('/', '&', ',', '、').maxOfOrNull { topArtistAffinity[normalizeKey(it)] ?: 0.0 } ?: 0.0)
+        // Taste picks the familiar songs worth ranking; a smaller random slice keeps refreshes varied.
+        val tasteSaved = otherSaved.map { it to savedPrior(it) }.sortedByDescending { it.second }
+            .take(LIBRARY_TASTE_SAMPLE_SIZE).map { it.first }
+        val variedSaved = (otherSaved - tasteSaved.toSet()).shuffled().take(LIBRARY_RANDOM_SAMPLE_SIZE)
+        (recalledSaved + tasteSaved + variedSaved)
+            .forEach { pool.merge(Candidate(it, savedScore = 0.45, source = SOURCE_LIBRARY)) }
         if (home) DiagnosticsLogStore.record("recommendation", "home_local_candidates_ready", mapOf(
             "refreshId" to traceId, "candidateCount" to pool.size,
             "elapsedMs" to (System.nanoTime() - libraryStartedAt) / 1_000_000L))
 
         val recentStarted = events.filter { it.type == BehaviorType.PlayStarted && it.tsMs in (now - 86_400_000)..now }
             .mapTo(HashSet()) { it.trackId }
-        val skippedCounts = skipEvents.groupingBy { it.trackId }.eachCount()
         // All preference/history inputs above belong to this request. Re-score only
         // candidates whose recall signals changed, not the entire saved library per reply.
         val rankedCache = HashMap<String, Pair<Candidate, Candidate>>()
+        // Keep ties stable while this request streams, without favoring song-title initials.
+        val homeTieBreaks = HashMap<String, Double>()
         suspend fun rankCandidates(candidates: Collection<Candidate>): List<Candidate> = candidates.mapIndexed { index, candidate ->
             if (index % 256 == 0) yield()
             val track = candidate.track
             rankedCache[track.id]?.takeIf { it.first == candidate }?.let { return@mapIndexed it.second }
-            val behavior = behaviorPreference.scoreTrack(delta, track)
-            val affinity = if (home) maxOf(candidate.tasteScore, artistAffinity(track, taste, references))
+            val behavior = behaviorScore(track)
+            val likedCount = candidate.artistKeys.maxOfOrNull { favoriteArtists[it] ?: 0 } ?: 0
+            val favoriteAffinity = 1.0 - exp(-likedCount / 2.0)
+            val affinity = if (home) maxOf(candidate.tasteScore, artistAffinity(track, taste, references), favoriteAffinity)
                 else artistAffinity(track, taste, references)
             val semantic = semanticAffinity(track, taste)
             val listens = completed[track.id] ?: 0
@@ -199,41 +265,46 @@ class RecommendEngine(
             val familiarTrack = savedScore > 0 || TrackDedupe.compatibleKeys(track).any { it in familiarKeys }
             val group = when {
                 familiarTrack -> HomeGroup.FamiliarTrack
-                recommendationArtistKeys(track.artist).any { it in familiarArtists || it in recentArtists } -> HomeGroup.FamiliarArtist
+                candidate.artistKeys.any { it in familiarArtists || it in recentArtists } -> HomeGroup.FamiliarArtist
                 else -> HomeGroup.NewArtist
             }
             val skipped = skippedCounts[track.id] ?: 0
-            val explicit = if (home) unified.explicitScore(track, semanticStore?.get(track.id)) else 0.0
-            val score = explicit * 0.4 + candidate.audioSim * 0.16 + candidate.coListenScore * 0.12 +
+            val explicit = explicitPreference(track)
+            val context = candidate.artistKeys.mapNotNull { daypart[it] }.maxByOrNull { kotlin.math.abs(it) } ?: 0.0
+            // 没有本地标签的新作品仍可探索；有证据的匹配应优先于模型给出的顺序。
+            val aiPriority = if (home && candidate.aiRank != Int.MAX_VALUE)
+                0.04 / (1.0 + candidate.aiRank / 8.0) else 0.0
+            val favoriteBonus = if (track.id in favoriteIds) 0.10 else favoriteAffinity * 0.08
+            val score = explicit * 0.4 + candidate.audioSim * 0.16 + candidate.coListenScore * 0.12 + context * 0.08 +
                 affinity * (if (home) 0.12 else 0.20) + semantic * 0.14 + love * (if (home) 0.08 else 0.12) +
                 (if (home) savedScore * 0.06 else candidate.savedScore * 0.12) +
-                behavior * 0.30 + candidate.discoveryScore * 0.16 - recentPenalty - skipped * 0.22
+                behavior * 0.30 + candidate.discoveryScore * 0.16 + aiPriority + favoriteBonus - recentPenalty - skipped * 0.22
             candidate.copy(tasteScore = affinity, semanticScore = semantic, loveScore = love,
-                behaviorDeltaScore = behavior, explicitScore = explicit, finalScore = score,
+                behaviorDeltaScore = behavior, explicitScore = explicit, contextScore = context,
+                qualityScore = score, finalScore = score - removals.penalty(track),
                 savedScore = savedScore,
                 isDiscovery = !familiarTrack, homeGroup = if (home) group else null)
                 .also { rankedCache[track.id] = candidate to it }
-        }.filter { it.behaviorDeltaScore > -0.32 && it.finalScore > -0.05 &&
-            // Personalized service / reference-song / taste-conditioned AI recall supplies relevance
-            // for first-time artists with no local history. Ordinary keyword hits (0.10) do not.
-            (it.homeGroup != HomeGroup.NewArtist || (it.finalScore >= 0.08 &&
-                recommendationArtistKeys(it.track.artist).isNotEmpty() &&
-                (it.explicitScore > 0 || it.semanticScore >= 0.2 || it.behaviorDeltaScore >= 0.12 ||
-                    it.discoveryScore >= 0.6 || it.audioSim >= 0.7))) &&
-            (it.explicitScore > 0 || it.savedScore > 0 || it.tasteScore >= 0.25 || it.semanticScore >= 0.2 ||
-                it.behaviorDeltaScore >= 0.12 || it.discoveryScore >= 0.6 || it.audioSim >= 0.7) }
-            .sortedWith(compareByDescending<Candidate> { it.finalScore }.thenBy { it.songKey })
+        }.filter { candidate ->
+            val matched = candidate.explicitScore > 0 || candidate.semanticScore >= 0.2 ||
+                candidate.behaviorDeltaScore >= 0.12 || candidate.audioSim >= 0.7 || candidate.aiRank != Int.MAX_VALUE
+            candidate.behaviorDeltaScore > -0.32 && if (candidate.homeGroup == HomeGroup.NewArtist) {
+                matched && candidate.artistKeys.isNotEmpty() && candidate.qualityScore >= 0.08
+            } else {
+                candidate.qualityScore > -0.05 && (matched || candidate.savedScore > 0 || candidate.tasteScore >= 0.25)
+            }
+        }
+            .sortedWith(if (home) compareByDescending<Candidate> { it.finalScore }
+                .thenBy { it.aiRank }
+                .thenBy { homeTieBreaks.getOrPut(it.songKey) { kotlin.random.Random.nextDouble() } }
+            else compareByDescending<Candidate> { it.finalScore }.thenBy { it.songKey })
         var published = emptyList<Candidate>()
         fun recordPicks(picks: List<Candidate>) {
             val tracks = picks.map { PipoGraph.music.library.annotate(it.track) }
-            if (home) discoveryRecall.markUsed(userId, tracks)
+            if (owner != null) discoveryRecall.markUsed(owner, tracks)
             if (tracks.isNotEmpty()) recommendationLog.logTracks(tracks,
                 if (home) RecommendationLog.Source.Home else RecommendationLog.Source.Radio,
-                discoveryIds = if (home) picks.filter { it.isDiscovery }.mapNotNullTo(HashSet()) { it.track.neteaseId } else null,
-                userId = userId,
-                homeGroups = if (home) picks.mapNotNull { candidate ->
-                    candidate.track.neteaseId?.let { it to requireNotNull(candidate.homeGroup) }
-                }.toMap() else null,
+                userId = userId, homeAccountKey = owner,
                 discoverySourceKeys = if (home) picks.filter { it.isDiscovery }.mapTo(HashSet()) { it.track.sourceKey } else null,
                 homeGroupsBySource = if (home) picks.associate { it.track.sourceKey to requireNotNull(it.homeGroup) } else null)
             if (home) picks.forEach { candidate ->
@@ -243,11 +314,16 @@ class RecommendEngine(
                     "title" to candidate.track.title, "artist" to candidate.track.artist,
                     "group" to candidate.homeGroup?.name, "candidateSources" to candidate.source,
                     "score" to candidate.finalScore, "saved" to (candidate.savedScore > 0),
+                    "aiRank" to candidate.aiRank.takeUnless { it == Int.MAX_VALUE },
                     "artistExposure7d" to candidate.artistKeys.maxOfOrNull { recentRec.last7dArtistCounts[it] ?: 0 },
                     "songExposure14d" to (recentRec.last14dSongCounts[candidate.songKey] ?: 0)))
             }
         }
+        // Progress publishing and the "enough yet?" check rank the same pool back to back.
+        var selectionMemo: Pair<Long, List<Candidate>>? = null
         suspend fun selectedCandidates(online: List<Candidate>): List<Candidate> {
+            val signature = online.fold(online.size.toLong()) { acc, it -> acc * 31 + it.hashCode() } * 31 + published.size
+            selectionMemo?.takeIf { it.first == signature }?.let { return it.second }
             val startedAt = System.nanoTime()
             val combined = HashMap(pool)
             online.forEach { combined.merge(it) }
@@ -259,19 +335,25 @@ class RecommendEngine(
                 "newArtistCount" to selected.count { it.homeGroup == HomeGroup.NewArtist },
                 "distinctArtistCount" to selected.map { it.artistKey }.toSet().size,
                 "elapsedMs" to (System.nanoTime() - startedAt) / 1_000_000L))
+            selectionMemo = signature to selected
             return selected
         }
+        val aiLane = AiLane()
         suspend fun publishAvailable(online: List<Candidate>) {
             val publish = onProgress ?: return
             val selected = selectedCandidates(online)
             val minimum = if (published.isEmpty()) 1 else published.size + 1
-            val maximum = if (published.isEmpty()) minOf(10, wantCount) else selected.size
+            // While the taste-conditioned AI picks are still coming, show a first batch quickly but
+            // keep the remaining slots open for them instead of filling everything with search hits.
+            val maximum = if (published.isEmpty() || aiLane.pending) minOf(10, wantCount) else selected.size
             // A partial batch must pass the same relevance/diversity filters and the
             // learned new-artist share. A smaller qualified batch may play while the
             // next sources finish; ten is a display target, not another waiting gate.
+            // Once the AI lane is done, a share the candidates cannot supply is capped at what exists.
+            val newSupply = if (aiLane.pending) Int.MAX_VALUE else selected.count { it.homeGroup == HomeGroup.NewArtist }
             val count = (minimum..minOf(maximum, selected.size)).lastOrNull { count ->
                 !requireNewArtistShare || selected.take(count).count { it.homeGroup == HomeGroup.NewArtist } >=
-                    newArtistTarget(count, requireNotNull(homeMix))
+                    minOf(newArtistTarget(count, requireNotNull(homeMix)), newSupply)
             } ?: return
             val next = selected.take(count)
             recordPicks(next.drop(published.size))
@@ -287,11 +369,12 @@ class RecommendEngine(
         }
         // Refill against the final ranked/diverse mixture, not the size of the raw search pool.
         var onlineUnavailable = false
-        if (home || pool.size < wantCount * 3) {
+        if (home || multiProviderPlayback || pool.size < wantCount * 3) {
             try {
-                fetchOnlineCandidates(references, unified, hardExclude,
+                fetchOnlineCandidates(references, unified, hardExclude, aiLane,
                     useAi = useAi, savedTracks = lib, home = home, familiarArtists = familiarArtists,
-                    recentArtists = recentArtists, restingArtists = restingArtists, hasEnough = { online ->
+                    multiProviderPlayback = multiProviderPlayback,
+                    recentArtists = recentArtists, owner = owner, hasEnough = { online ->
                         val selected = selectedCandidates(online)
                         selected.size >= wantCount && (!home || !requireNewArtistShare ||
                             selected.count { it.homeGroup == HomeGroup.NewArtist } >=
@@ -303,12 +386,16 @@ class RecommendEngine(
                 if (pool.isEmpty() && reportSearchFailure) throw e
             }
         }
+        // Preview batches may arrive out of order. Once recall ends, rank the complete pool
+        // again so a fast catalog response cannot lock out a better personalized AI pick.
         val picks = pickDiverse(rankCandidates(pool.values), wantCount, anchor?.firstArtistKey(),
-            homeMix, published, if (home) recentRec else null, requireNewArtistShare)
+            homeMix, exposure = if (home) recentRec else null, requireNewArtistShare = requireNewArtistShare)
         val tracks = picks.map { PipoGraph.music.library.annotate(it.track) }
-        recordPicks(picks.drop(published.size))
+        val publishedKeys = published.mapTo(HashSet()) { it.songKey }
+        recordPicks(picks.filterNot { it.songKey in publishedKeys })
         if (home) DiagnosticsLogStore.record("recommendation", "home_feed_summary", mapOf(
-            "refreshId" to traceId, "policyVersion" to 4, "requestedCount" to wantCount,
+            "refreshId" to traceId, "policyVersion" to 4,
+            "rankingPolicyVersion" to HomeRecommendationStore.RANKING_POLICY_VERSION, "requestedCount" to wantCount,
             "purpose" to if (requireNewArtistShare) "home_feed" else "home_continuation",
             "trackCount" to picks.size, "distinctArtistCount" to picks.map { it.artistKey }.toSet().size,
             "familiarTrackCount" to picks.count { it.homeGroup == HomeGroup.FamiliarTrack },
@@ -316,7 +403,7 @@ class RecommendEngine(
             "newArtistTrackCount" to picks.count { it.homeGroup == HomeGroup.NewArtist },
             "newArtistTargetShare" to homeMix?.get(HomeGroup.NewArtist),
             "repeatedSongCount14d" to picks.count { it.songKey in recentRec.last14dSongCounts },
-            "restingArtistCount" to restingArtists.size))
+            "recentArtistCount" to recentArtists.size))
         RecommendationFeed(
             tracks = tracks,
             reasons = picks.associate { it.track.id to recommendationReason(it) },
@@ -489,12 +576,13 @@ class RecommendEngine(
         delta: BehaviorPreferenceSnapshot,
         lib: List<NativeTrack>,
         hardExclude: (NativeTrack) -> Boolean,
+        behaviorScore: (NativeTrack) -> Double,
     ): List<Candidate> {
         if (!delta.hasSignal || lib.isEmpty()) return emptyList()
         val out = ArrayList<Candidate>()
         for (t in lib) {
             if (hardExclude(t)) continue
-            val score = behaviorPreference.scoreTrack(delta, t)
+            val score = behaviorScore(t)
             if (score > 0.18) {
                 out.add(Candidate(track = t, behaviorDeltaScore = score, source = SOURCE_BEHAVIOR_DELTA))
             }
@@ -533,23 +621,29 @@ class RecommendEngine(
             if (family.isNotBlank()) titleFamilies.add(family)
         }
         val artistLimit = if (homeMix != null) 1 else maxOf(2, kotlin.math.ceil(wantCount * 0.12).toInt())
+        val vectors = HashMap<String, DoubleArray?>()
+        fun vector(candidate: Candidate): DoubleArray? =
+            vectors.getOrPut(candidate.track.id) { featuresStore.get(candidate.track.id)?.toVector() }
         while (picked.size < wantCount && remaining.isNotEmpty()) {
             yield()
-            val needsUnsaved = homeMix != null && requireNewArtistShare && picked.isEmpty()
+            val preferUnsaved = homeMix != null && requireNewArtistShare && picked.isEmpty()
             val eligible = remaining.filter { candidate ->
                 val artist = candidate.artistKey
                 val family = candidate.titleFamily
                 val album = candidate.albumKey
                 val artists = if (homeMix != null) candidate.artistKeys else setOf(artist)
-                (!needsUnsaved || candidate.savedScore == 0.0) &&
-                    (homeMix == null || artists.isNotEmpty()) &&
+                (homeMix == null || artists.isNotEmpty()) &&
                     artists.all { (artistCount[it] ?: 0) < artistLimit } &&
                     (family.isBlank() || family !in titleFamilies) &&
                     (album.isBlank() || (albumCount["$artist:$album"] ?: 0) < 2) &&
                     !(artist == anchorArtistKey && picked.size < 4 && (artistCount[artist] ?: 0) >= 1)
+            }.let { eligible ->
+                // 离线或发现渠道没有命中时，首位仍可使用通过筛选的资料库歌曲。
+                if (preferUnsaved) eligible.filter { it.savedScore == 0.0 }.ifEmpty { eligible } else eligible
             }
             if (eligible.isEmpty()) break
             val previousArtist = picked.lastOrNull()?.artistKey
+            val previousVector = picked.lastOrNull()?.let(::vector)
             val needsRadioDiscovery = homeMix == null &&
                 picked.count { it.savedScore == 0.0 }.toDouble() / picked.size.coerceAtLeast(1) < 0.40
             fun diverseScore(candidate: Candidate): Double {
@@ -559,13 +653,19 @@ class RecommendEngine(
                 val radioDiscovery = if (needsRadioDiscovery && candidate.savedScore == 0.0) 0.10 else 0.0
                 // Apply fatigue after relevance gates: rotate qualified artists without weakening taste matching.
                 val recentArtist = candidate.artistKeys.maxOfOrNull { key ->
-                    (exposure?.last7dArtistCounts?.get(key) ?: 0) * 0.10 +
+                    (exposure?.last48hArtistCounts?.get(key) ?: 0) * 0.05 +
+                        (exposure?.last7dArtistCounts?.get(key) ?: 0) * 0.05 +
                         ln(1.0 + (exposure?.last14dArtistCounts?.get(key) ?: 0)) * 0.04
                 } ?: 0.0
                 val recentSong = (exposure?.last14dSongCounts?.get(candidate.songKey) ?: 0) * 0.12
-                return candidate.finalScore - recentArtist - recentSong - sameArtist - adjacent + radioDiscovery
+                // Sequencing: a jarring tempo/energy jump from the previous song costs a little,
+                // so equally relevant songs flow instead of lurching. Unanalyzed songs are neutral.
+                val flow = previousVector?.let { from -> vector(candidate)?.let { to ->
+                    (sqrt(from.indices.sumOf { i -> (from[i] - to[i]) * (from[i] - to[i]) } / from.size) - 0.22)
+                        .coerceAtLeast(0.0) * 0.25
+                } } ?: 0.0
+                return candidate.finalScore - recentArtist - recentSong - sameArtist - adjacent - flow + radioDiscovery
             }
-            val best = eligible.maxBy(::diverseScore)
             val preferred = homeMix?.let { mix ->
                 val counts = picked.groupingBy { it.homeGroup }.eachCount()
                 val newCount = counts[HomeGroup.NewArtist] ?: 0
@@ -581,7 +681,7 @@ class RecommendEngine(
             }
             // Each group has already passed taste/negative-feedback filters. Reserve real opportunities
             // for new artists instead of requiring them to outscore a familiar artist's history bonus.
-            val selected = preferred ?: best
+            val selected = preferred ?: eligible.maxBy(::diverseScore)
             picked.add(selected)
             remaining.remove(selected)
             val artist = selected.artistKey
@@ -593,12 +693,49 @@ class RecommendEngine(
             if (family.isNotBlank()) titleFamilies.add(family)
         }
         if (homeMix == null || !requireNewArtistShare) return picked
-        // An exhausted discovery source must not silently turn the final feed into old favorites.
+        // The share can never exceed the distinct new artists that actually qualified (one song each):
+        // with too few, a full feed of familiar songs beats a truncated or empty home page.
+        val newSupply = ranked.filter { it.homeGroup == HomeGroup.NewArtist }.map { it.artistKey }.distinct().size
+        // An exhausted discovery source must not silently turn the feed into old favorites.
         // Preserve the already published prefix; it passed this same gate when it was emitted.
         val qualifiedCount = (prefix.size.coerceAtLeast(1)..picked.size).lastOrNull { count ->
-            picked.take(count).count { it.homeGroup == HomeGroup.NewArtist } >= newArtistTarget(count, homeMix)
+            picked.take(count).count { it.homeGroup == HomeGroup.NewArtist } >= minOf(newArtistTarget(count, homeMix), newSupply)
         } ?: prefix.size
         return picked.take(qualifiedCount)
+    }
+
+    /**
+     * Context signal: how much more an artist is fully played around this hour than across the day.
+     * Taste says what the user likes; this says what fits right now (morning commute vs. late night).
+     * Lift is smoothed and damped by evidence, so a sparse history yields no signal instead of noise.
+     */
+    private fun daypartAffinity(events: List<BehaviorEvent>, now: Long): Map<String, Double> {
+        val zone = java.util.TimeZone.getDefault()
+        fun hour(ts: Long) = (((ts + zone.getOffset(ts)) / 3_600_000L) % 24).toInt()
+        val current = hour(now)
+        val all = HashMap<String, Double>()
+        val window = HashMap<String, Double>()
+        var allTotal = 0.0
+        var windowTotal = 0.0
+        for (event in events) {
+            if (event.type == BehaviorType.PlayStarted || event.tsMs > now) continue
+            if ((event.verifiedListeningRatio() ?: continue) < 0.8) continue
+            val weight = exp(-(now - event.tsMs) / (45.0 * 86_400_000))
+            val distance = kotlin.math.abs(hour(event.tsMs) - current).let { minOf(it, 24 - it) }
+            val keys = recommendationArtistKeys(event.artist)
+            keys.forEach { all[it] = (all[it] ?: 0.0) + weight }
+            allTotal += weight
+            if (distance <= 2) {
+                keys.forEach { window[it] = (window[it] ?: 0.0) + weight }
+                windowTotal += weight
+            }
+        }
+        if (windowTotal < DAYPART_MIN_EVIDENCE || allTotal <= windowTotal) return emptyMap()
+        return all.mapValues { (artist, total) ->
+            val expected = total * windowTotal / allTotal
+            val lift = ln(((window[artist] ?: 0.0) + 1.0) / (expected + 1.0)) / ln(4.0)
+            lift.coerceIn(-1.0, 1.0) * (total / (total + 3.0))
+        }.filterValues { kotlin.math.abs(it) >= 0.05 }
     }
 
     private fun BehaviorEvent.verifiedListeningRatio(): Double? {
@@ -611,10 +748,11 @@ class RecommendEngine(
         (count * mix.getValue(HomeGroup.NewArtist)).roundToInt().coerceIn(1, count.coerceAtLeast(1))
 
     /** Local, conservative outcome association; an impression alone is never success or failure. */
-    private fun homeGroupShares(events: List<BehaviorEvent>, userId: Long?, now: Long): Map<HomeGroup, Double> {
+    private fun homeGroupShares(
+        events: List<BehaviorEvent>, history: List<RecommendationLog.Event>, userId: Long?, now: Long,
+    ): Map<HomeGroup, Double> {
         val since = now - 28L * 86_400_000
-        val recommended = recommendationLog.readAll().filter { it.source == RecommendationLog.Source.Home &&
-            it.homeGroup != null && it.userId == userId && it.tsSec * 1_000 in since..now }
+        val recommended = history.filter { it.homeGroup != null && it.tsSec * 1_000 in since..now }
             .groupBy { it.sourceKey ?: it.trackId?.let { id -> "netease:$id" } }
         data class Sample(val group: HomeGroup, val value: Double, val strength: Double, val atMs: Long)
         val samples = HashMap<String, Sample>()
@@ -667,7 +805,7 @@ class RecommendEngine(
 
     private fun listeningReferences(
         lib: List<NativeTrack>, events: List<BehaviorEvent>, taste: TasteProfile?,
-        delta: BehaviorPreferenceSnapshot, excluded: (NativeTrack) -> Boolean,
+        behaviorScore: (NativeTrack) -> Double, favoriteIds: Set<String>, excluded: (NativeTrack) -> Boolean,
     ): List<NativeTrack> {
         val byId = lib.associateBy { it.id }.toMutableMap()
         val weights = HashMap<String, Double>()
@@ -696,10 +834,14 @@ class RecommendEngine(
         val savedIds = lib.mapTo(HashSet()) { it.id }
         val savedArtistCounts = lib.groupingBy { it.firstArtistKey() }.eachCount()
         val ranked = byId.values.filterNot(excluded).map { track ->
-            val saved = if (track.id in savedIds) 0.3 else 0.0
+            val saved = when (track.id) {
+                in favoriteIds -> 1.0
+                in savedIds -> 0.3
+                else -> 0.0
+            }
             val artist = taste?.topArtists?.firstOrNull { normalizeKey(it.name) == track.firstArtistKey() }?.affinity ?: 0f
             track to ((weights[track.id] ?: 0.0) + artist * 0.8 +
-                behaviorPreference.scoreTrack(delta, track) * 0.8 + saved +
+                behaviorScore(track) * 0.8 + saved +
                 (1 - exp(-(savedArtistCounts[track.firstArtistKey()] ?: 0) / 8.0)) * 0.3)
         }.filter { it.second > 0.1 }.sortedWith(compareByDescending<Pair<NativeTrack, Double>> { it.second }.thenBy { it.first.id })
         val seen = HashSet<String>()
@@ -727,14 +869,15 @@ class RecommendEngine(
     }
 
     private fun recommendationReason(candidate: Candidate): String = when {
-        candidate.homeGroup == HomeGroup.NewArtist -> "按你的口味，探索不常听的音乐人"
-        candidate.homeGroup == HomeGroup.FamiliarArtist -> "听过或推荐过的音乐人，换一首作品"
         candidate.explicitScore > 0 -> "符合你明确表达的音乐偏好"
+        candidate.contextScore >= 0.4 -> "你常在这个时段听这位音乐人"
         candidate.loveScore >= 0.45 -> "你曾反复听完，值得再听一次"
         candidate.behaviorDeltaScore >= 0.18 -> "贴近你最近更常听完的音乐"
         candidate.audioSim >= 0.70 -> "音色与节奏接近你常听的歌曲"
         candidate.coListenScore >= 0.35 -> "与你常听的歌曲一起出现过"
         candidate.semanticScore >= 0.25 -> "贴近你的长期音乐风格"
+        candidate.homeGroup == HomeGroup.NewArtist -> "按你的口味，探索不常听的音乐人"
+        candidate.homeGroup == HomeGroup.FamiliarArtist -> "听过或推荐过的音乐人，换一首作品"
         candidate.tasteScore >= 0.55 && candidate.savedScore == 0.0 -> "来自你常听或偏爱的音乐人"
         candidate.discoveryScore >= 0.6 -> "根据你的口味，探索新的作品"
         candidate.savedScore > 0 -> "从你的资料库中重新发现"
@@ -743,9 +886,10 @@ class RecommendEngine(
 
     private suspend fun fetchOnlineCandidates(
         references: List<NativeTrack>, unified: UserTasteSnapshot,
-        excluded: (NativeTrack) -> Boolean, useAi: Boolean,
+        excluded: (NativeTrack) -> Boolean, aiLane: AiLane, useAi: Boolean,
         savedTracks: List<NativeTrack>, home: Boolean, familiarArtists: Set<String>,
-        recentArtists: Set<String>, restingArtists: Set<String>,
+        multiProviderPlayback: Boolean,
+        recentArtists: Set<String>, owner: String?,
         hasEnough: suspend (List<Candidate>) -> Boolean,
         onCandidates: suspend (List<Candidate>) -> Unit,
         traceId: String,
@@ -758,8 +902,7 @@ class RecommendEngine(
             taste?.topArtists.orEmpty().take(12).forEach { add(it.name) }
             if (home) addAll(unified.libraryArtists)
         }.map { it.split('/', '&', ',', '、').first().trim() }
-            .filter { it.isNotBlank() && (!home || !FunctionalMusicFilter.isReligious(it, "")) }
-            .filter { !home || recommendationArtistKeys(it).none { key -> key in restingArtists } }
+            .filter { it.isNotBlank() && !unified.dislikesArtist(it) && (!home || !FunctionalMusicFilter.isReligious(it, "")) }
             .distinctBy(::normalizeKey).take(if (home) 16 else 4)
             .map { CatalogSeed(it, artist = it, artistScore = 0.50) }
         val tagSeeds = buildOnlineSeeds(if (home) null else references.firstOrNull(), taste, delta)
@@ -783,32 +926,47 @@ class RecommendEngine(
             } ?: true
         }
 
+        // An AI pick by an artist the user already knows is still a taste-matched song they have not
+        // saved; it competes as a familiar-artist work instead of being thrown away.
+        fun suggestionSeed(rank: Int, suggestion: DiscoverySuggestion) = CatalogSeed(
+            "${suggestion.title} ${suggestion.artist}", suggestion = suggestion,
+            newArtistsOnly = recommendationArtistKeys(suggestion.artist).none { it in familiarArtists || it in recentArtists },
+            aiRank = rank,
+        )
+
+        suspend fun searchSeed(seed: CatalogSeed): List<NativeTrack> {
+            val limit = if (seed.suggestion != null) 8 else if (home) 60 else 20
+            val paged = home && seed.suggestion == null
+            if (multiProviderPlayback) {
+                // A cached match from just one provider cannot stand in for a multi-catalog search.
+                return PipoGraph.music.recommendationCandidates(seed.query, limit, rotatePages = paged) {
+                    acceptsSeed(it, seed)
+                }
+            }
+            val preferred = PipoGraph.music.preferredProviderId()
+            val offsetKey = "$owner:$preferred:${seed.query}"
+            val offset = if (paged) synchronized(catalogOffsets) { catalogOffsets[offsetKey] ?: 0 } else 0
+            val cachedMatch = seed.suggestion?.let(discoveryRecall::cachedMatch)?.takeIf { cached ->
+                cached.isNotEmpty() && cached.all {
+                    it.musicSource?.providerId == preferred && SearchVersionPolicy.accepts(it, seed.query) &&
+                        acceptsSeed(it, seed)
+                }
+            }
+            val page = cachedMatch?.let { MusicPage(it) } ?: PipoGraph.music.searchCandidatesPage(seed.query, limit, offset) {
+                acceptsSeed(it, seed)
+            }
+            if (paged) synchronized(catalogOffsets) {
+                catalogOffsets[offsetKey] = page.nextOffset?.takeIf { it > offset && it <= 10_000 } ?: 0
+                while (catalogOffsets.size > 80) catalogOffsets.remove(catalogOffsets.keys.first())
+            }
+            return page.items
+        }
+
         suspend fun searchBatch(batch: List<CatalogSeed>) = coroutineScope {
             val results = Channel<Pair<CatalogSeed, Result<List<NativeTrack>>>>(batch.size.coerceAtLeast(1))
             batch.forEach { seed -> launch {
                     val result = try {
-                        val limit = if (seed.suggestion != null) 8 else if (home) 60 else 20
-                        val paged = home && seed.suggestion == null
-                        val preferred = PipoGraph.music.preferredProviderId()
-                        val offsetKey = "$preferred:${seed.query}"
-                        val offset = if (paged) synchronized(catalogOffsets) { catalogOffsets[offsetKey] ?: 0 } else 0
-                        val cachedMatch = seed.suggestion?.let(discoveryRecall::cachedMatch)?.takeIf { cached ->
-                            cached.isNotEmpty() && cached.all {
-                                it.musicSource?.providerId == preferred && SearchVersionPolicy.accepts(it, seed.query) &&
-                                    acceptsSeed(it, seed)
-                            }
-                        }
-                        // Source fallback must see the final identity/eligibility predicate.
-                        // Unrelated hits from the preferred provider are not a successful recall.
-                        val page = cachedMatch?.let { MusicPage(it) } ?: PipoGraph.music.searchCandidatesPage(seed.query, limit, offset) {
-                            acceptsSeed(it, seed)
-                        }
-                        if (paged) synchronized(catalogOffsets) {
-                            // Rotate through the catalog on each batch; end-of-catalog returns to page one.
-                            catalogOffsets[offsetKey] = page.nextOffset?.takeIf { it > offset && it <= 10_000 } ?: 0
-                            while (catalogOffsets.size > 80) catalogOffsets.remove(catalogOffsets.keys.first())
-                        }
-                        Result.success(page.items)
+                        Result.success(searchSeed(seed))
                     }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (e: Exception) { Result.failure<List<NativeTrack>>(e) }
@@ -817,43 +975,18 @@ class RecommendEngine(
             repeat(batch.size) {
                 val (seed, result) = results.receive()
                 if (result.isSuccess) successCount++ else if (failure == null) failure = result.exceptionOrNull()
-                val candidates = result.getOrDefault(emptyList()).filter { acceptsSeed(it, seed) }
+                val candidates = result.getOrDefault(emptyList())
                 val hits = if (seed.suggestion != null) candidates.take(1) else candidates
-                if (seed.suggestion != null && result.isSuccess) {
+                if (!multiProviderPlayback && seed.suggestion != null && result.isSuccess) {
                     discoveryRecall.rememberMatch(seed.suggestion, hits.firstOrNull())
                 }
                 hits.forEach { pool.merge(Candidate(it, tasteScore = seed.artistScore,
-                    discoveryScore = when {
-                        seed.suggestion != null -> 0.85
-                        seed.newArtistsOnly -> 0.65
-                        else -> 0.10
-                    },
+                    aiRank = seed.aiRank,
+                    discoveryScore = if (seed.suggestion != null) 0.60 else 0.10,
                     source = if (seed.newArtistsOnly) SOURCE_NEW_ARTIST else SOURCE_DISCOVERY)) }
                 onCandidates(pool.values.toList())
             }
             results.close()
-        }
-
-        val expandedAnchorIds = HashSet<Long>()
-        suspend fun expandNewArtists() = coroutineScope {
-            val anchors = pool.values.filter { candidate ->
-                candidate.discoveryScore >= 0.6 && candidate.artistKeys.let { keys ->
-                    keys.isNotEmpty() && keys.none { it in familiarArtists || it in recentArtists }
-                }
-            }.sortedWith(compareByDescending<Candidate> { it.discoveryScore }.thenBy { it.track.id })
-                .distinctBy { it.track.firstArtistKey() }.mapNotNull { it.track.neteaseId }
-                .filterNot { it in expandedAnchorIds }.take((3 - expandedAnchorIds.size).coerceAtLeast(0))
-            if (anchors.isEmpty()) return@coroutineScope
-            expandedAnchorIds.addAll(anchors)
-            val expanded = anchors.map { id -> async {
-                try { withTimeoutOrNull(5_000L) { repository.similarTracks(id) }.orEmpty() }
-                catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { emptyList() }
-            } }.awaitAll().flatten()
-            expanded.filter { it.neteaseId != null && !excluded(it) && recommendationArtistKeys(it.artist).let { keys ->
-                keys.isNotEmpty() && keys.none { key -> key in familiarArtists || key in recentArtists }
-            } }.forEach { pool.merge(Candidate(it, discoveryScore = 0.65, source = SOURCE_NEW_ARTIST)) }
-            onCandidates(pool.values.toList())
         }
 
         val completed = withTimeoutOrNull(30_000L) {
@@ -867,88 +1000,56 @@ class RecommendEngine(
                     for (batch in seeds.chunked(3)) searchBatch(batch)
                     return@coroutineScope
                 }
-                // AI runs alongside platform recall, but its single in-flight native request
-                // belongs to discoveryRecall so a ready feed can stop awaiting it immediately.
+                // The model's taste-conditioned picks run alongside; its single in-flight native
+                // request belongs to discoveryRecall so a ready feed can stop awaiting it at once.
                 val suggestionsJob = if (useAi) async {
-                    discoveryRecall.suggestions(unified, references, savedTracks, familiarArtists, excluded,
+                    discoveryRecall.suggestions(requireNotNull(owner), unified, references, savedTracks, familiarArtists, excluded,
                         recentArtists = recentArtists)
                 } else null
-                // Service recommendations remain the independent, non-AI taste-matched source.
-                val platformRequests = buildList<suspend () -> List<NativeTrack>> {
-                    if (repository.account.first() != null) {
-                        add { repository.dailyRecommendedTracks() }
-                        add { repository.personalFmTracks() }
+                aiLane.pending = suggestionsJob != null
+                val suggestions: List<DiscoverySuggestion>
+                try {
+                    // PIPO's own lane while the model works (no platform "guess you like"): liked
+                    // artists surface works the user has not heard. Genre keywords are deliberately not
+                    // a discovery lane: they return songs whose title merely contains "Pop" or "R&B".
+                    // hasEnough checks the final ranking, diversity and qualified new-artist target,
+                    // so a large pool of saved/familiar songs alone cannot bypass discovery.
+                    var enough = false
+                    for (batch in artistSeeds.take(6).chunked(3)) {
+                        searchBatch(batch)
+                        if (hasEnough(pool.values.toList())) {
+                            enough = true
+                            break
+                        }
                     }
-                    references.mapNotNull { it.neteaseId }.distinct().take(3).forEach { id ->
-                        add { repository.similarTracks(id) }
+                    awaitedAi = suggestionsJob != null
+                    // Give pending discoveries a chance to compete even if local picks already fill the feed.
+                    suggestions = when {
+                        suggestionsJob == null -> emptyList()
+                        enough -> withTimeoutOrNull(AI_GRACE_WHEN_ENOUGH_MS) { suggestionsJob.await() }
+                            ?: emptyList<DiscoverySuggestion>().also { suggestionsJob.cancel() }
+                        else -> suggestionsJob.await()
                     }
-                }
-                // Publish qualified results as each provider finishes. Slow siblings
-                // keep running to enrich the tail without blocking the first ten.
-                val results = Channel<Result<List<NativeTrack>>>(platformRequests.size.coerceAtLeast(1))
-                val platformJobs = platformRequests.map { request -> launch {
-                    val result = try {
-                        Result.success(withTimeoutOrNull(5_000L) { request() }
-                            ?: throw IllegalStateException("网易云推荐响应超时"))
-                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (e: Exception) { Result.failure<List<NativeTrack>>(e) }
-                    results.send(result)
-                } }
-                repeat(platformRequests.size) {
-                    val result = results.receive()
-                    if (result.isSuccess) successCount++ else if (failure == null) failure = result.exceptionOrNull()
-                    result.getOrDefault(emptyList()).filter { it.neteaseId != null && !excluded(it) }.forEach {
-                        pool.merge(Candidate(it, discoveryScore = 0.75, source = SOURCE_PLATFORM))
+                    for (batch in suggestions.mapIndexed(::suggestionSeed).chunked(4)) {
+                        searchBatch(batch)
                     }
-                    onCandidates(pool.values.toList())
-                    if (hasEnough(pool.values.toList())) {
-                        platformJobs.forEach { it.cancel() }
-                        suggestionsJob?.cancel()
-                        return@coroutineScope
-                    }
+                } finally {
+                    aiLane.pending = false
                 }
-                results.close()
-                // hasEnough checks the final ranking, diversity and qualified new-artist target,
-                // so a large pool of saved/familiar songs alone cannot bypass discovery.
-                if (hasEnough(pool.values.toList())) {
-                    suggestionsJob?.cancel()
-                    return@coroutineScope
-                }
-                // Discover through platform-matched new artists while AI is still running.
-                // A slow or unavailable model must not consume this independent lane's deadline.
-                expandNewArtists()
-                if (hasEnough(pool.values.toList())) {
-                    suggestionsJob?.cancel()
-                    return@coroutineScope
-                }
-                awaitedAi = suggestionsJob != null
-                val suggestions = suggestionsJob?.await().orEmpty()
-                for (batch in suggestions.map {
-                    CatalogSeed("${it.title} ${it.artist}", suggestion = it, newArtistsOnly = true)
-                }.chunked(4)) {
-                    searchBatch(batch)
-                    if (hasEnough(pool.values.toList())) return@coroutineScope
-                }
+                // Publish the tail now that the AI picks have had their chance at the open slots.
+                onCandidates(pool.values.toList())
                 if (hasEnough(pool.values.toList())) return@coroutineScope
 
                 if (useAi && suggestions.isNotEmpty()) {
-                    val replenished = discoveryRecall.suggestions(unified, references, savedTracks,
+                    val replenished = discoveryRecall.suggestions(requireNotNull(owner), unified, references, savedTracks,
                         familiarArtists, excluded, pendingOnly = true, omitted = suggestions.toSet(),
                         recentArtists = recentArtists)
-                    for (batch in replenished.map {
-                        CatalogSeed("${it.title} ${it.artist}", suggestion = it, newArtistsOnly = true)
+                    for (batch in replenished.mapIndexed { index, suggestion ->
+                        suggestionSeed(suggestions.size + index, suggestion)
                     }.chunked(4)) {
                         searchBatch(batch)
                         if (hasEnough(pool.values.toList())) return@coroutineScope
                     }
-                }
-
-                // Use any remaining expansion slots for newly verified AI discoveries.
-                expandNewArtists()
-                if (hasEnough(pool.values.toList())) return@coroutineScope
-                for (batch in artistSeeds.take(6).chunked(3)) {
-                    searchBatch(batch)
-                    if (hasEnough(pool.values.toList())) return@coroutineScope
                 }
 
                 // More works by an already recalled artist cannot fill another artist slot.
@@ -964,7 +1065,7 @@ class RecommendEngine(
             area = "recommendation", event = "home_online_recall_completed",
             fields = mapOf("refreshId" to traceId, "elapsedMs" to (System.nanoTime() - startedAt) / 1_000_000L,
                 "candidateCount" to pool.size, "successCount" to successCount,
-                "expandedNewArtistCount" to expandedAnchorIds.size,
+                "catalogCandidates" to pool.values.groupingBy { it.track.musicSource?.providerId }.eachCount().toString(),
                 "awaitedAi" to awaitedAi, "completed" to completed),
         )
         // Preserve completed search batches when one later request reaches the deadline.
@@ -975,10 +1076,16 @@ class RecommendEngine(
         return pool.values.toList()
     }
 
+    /** Shared between recall and progressive publishing for one request. */
+    private class AiLane {
+        @Volatile var pending = false
+    }
+
     private data class CatalogSeed(
         val query: String, val suggestion: DiscoverySuggestion? = null,
         val artist: String? = null, val artistScore: Double = 0.0,
         val newArtistsOnly: Boolean = false,
+        val aiRank: Int = Int.MAX_VALUE,
     )
     private val discoveryRecall by lazy { AiDiscoveryRecall(repository) }
     private val catalogOffsets = LinkedHashMap<String, Int>()
@@ -1009,9 +1116,13 @@ class RecommendEngine(
         val savedScore: Double = 0.0,
         val semanticScore: Double = 0.0,
         val discoveryScore: Double = 0.0,
+        val aiRank: Int = Int.MAX_VALUE,
         val source: Int = 0,
         val explicitScore: Double = 0.0,
+        // 删歌只改变排序分，保留原有入选门槛和候选不足时的补位能力。
+        val qualityScore: Double = 0.0,
         val finalScore: Double = 0.0,
+        val contextScore: Double = 0.0,
         val isDiscovery: Boolean = false,
         val homeGroup: HomeGroup? = null,
     ) {
@@ -1040,6 +1151,7 @@ class RecommendEngine(
                 behaviorDeltaScore = maxOf(existing.behaviorDeltaScore, c.behaviorDeltaScore),
                 savedScore = maxOf(existing.savedScore, c.savedScore),
                 discoveryScore = maxOf(existing.discoveryScore, c.discoveryScore),
+                aiRank = minOf(existing.aiRank, c.aiRank),
                 source = existing.source or c.source,
             )
         }
@@ -1078,8 +1190,12 @@ class RecommendEngine(
         private const val SOURCE_BEHAVIOR_DELTA = 16
         private const val SOURCE_LIBRARY = 32
         private const val SOURCE_DISCOVERY = 64
-        private const val SOURCE_PLATFORM = 128
         private const val SOURCE_NEW_ARTIST = 256
-        private const val HOME_WEEKLY_ARTIST_LIMIT = 3
+        private const val DAYPART_MIN_EVIDENCE = 6.0
+        private const val BEHAVIOR_SCORE_CHUNK = 1_000
+        private const val LIBRARY_TASTE_SAMPLE_SIZE = 600
+        private const val LIBRARY_RANDOM_SAMPLE_SIZE = 200
+        private const val FAMILIAR_ARTIST_MIN_SAVED = 2
+        private const val AI_GRACE_WHEN_ENOUGH_MS = 8_000L
     }
 }

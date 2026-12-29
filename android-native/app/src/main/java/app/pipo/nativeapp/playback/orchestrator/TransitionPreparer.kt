@@ -2,6 +2,7 @@ package app.pipo.nativeapp.playback.orchestrator
 
 import androidx.media3.common.util.UnstableApi
 import app.pipo.nativeapp.DiagnosticsLogStore
+import app.pipo.nativeapp.data.AudioAnalysisIds
 import app.pipo.nativeapp.data.AudioFeaturesStore
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.PipoRepository
@@ -75,9 +76,12 @@ internal class TransitionPreparer(
                 }
                 // 特征分析同样会走网络；主曲没有 READY 实播余量时不新起请求。
                 if (!PlaybackPreparationGate.canSeedNextTrack()) break
-                val neteaseId = track.neteaseId ?: continue
+                if (track.streamUrl.isBlank()) continue
+                val analysisId = AudioAnalysisIds.forTrack(track)
                 val features = withTimeoutOrNull(PER_TRACK_TIMEOUT_MS) {
-                    runCatching { repository.audioFeatures(neteaseId, track.streamUrl) }.getOrNull()
+                    runCatching {
+                        repository.audioFeatures(analysisId, track.streamUrl, PlaybackCacheKeys.forTrack(track))
+                    }.getOrNull()
                 }
                 if (PlaybackSessionClock.isCurrent(plan.queueVersion) &&
                     PlaybackPreparationGate.canSeedNextTrack() &&

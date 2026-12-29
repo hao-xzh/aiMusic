@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -19,8 +19,14 @@ import 'package:xml/xml.dart';
 import 'assistant.dart'
     show AssistantCaption, AssistantOrb, assistantActive, assistantActivity;
 import 'browse.dart'
-    show DiscCatalogBackground, DiscCatalogOverlay, showQueueDiscActions;
+    show
+        DiscCatalogBackground,
+        DiscCatalogOverlay,
+        phoneSettingsButton,
+        showQueueDiscActions,
+        showPlayingTrackActions;
 import 'core.dart';
+import 'desktop_artwork.dart';
 import 'desktop_hint.dart';
 import 'desktop_disc.dart';
 import 'desktop_disc_catalog.dart';
@@ -40,10 +46,11 @@ part 'player/lyric_motion.dart';
 part 'player/lyric_view.dart';
 part 'player/lyric_sweep.dart';
 part 'player/mini_surface.dart';
+part 'player/phone.dart';
 part 'player/queue.dart';
 part 'player/queue_flight.dart';
 part 'player/screen.dart';
 part 'player/shelf.dart';
 part 'player/shelf_geometry.dart';
 
-bool get _macPlayer => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+bool get _macPlayer => !kIsWeb && isDesktop;

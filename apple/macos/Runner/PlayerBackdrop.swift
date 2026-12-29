@@ -129,7 +129,7 @@ final class PlayerBackdrop {
     private var edr: CAMetalLayer?
     private var timer: Timer?
     private var moving = false
-    private var active = false
+    private(set) var active = false
     private var pending = false
     // Keep both the buffer and its Core Video wrapper until GPU completion.
     private var writing: (CVPixelBuffer, CVMetalTexture)?

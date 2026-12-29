@@ -206,7 +206,7 @@ class _CoverPalette {
   }) {
     final pixels = artwork.bytes;
     final width = artwork.width, height = artwork.height;
-    final mac = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+    final desktop = _macPlayer;
     final sourceAspect = width / height;
     final cropWidth = math.min(1.0, aspect / sourceAspect);
     final cropHeight = math.min(1.0, sourceAspect / aspect);
@@ -241,7 +241,7 @@ class _CoverPalette {
           final i = (y * width + x) * 4;
           // Transparent pixels contain no edge color. Match CoverColorSample's
           // opacity cutoff and fall back to the cached body tone on sparse edges.
-          final alpha = mac ? pixels.getUint8(i + 3) : 255;
+          final alpha = desktop ? pixels.getUint8(i + 3) : 255;
           count++;
           if (alpha < 32) continue;
           r += pixels.getUint8(i) * alpha;
@@ -280,7 +280,7 @@ class _CoverPalette {
             ? sample(.896, across, .044, .13, .5)
             : sample(across, .85, .13, .044, .5)) ??
         surface;
-    final tone = lyricAccent && mac
+    final tone = lyricAccent && desktop
         ? (aspect == 1 ? artwork.squareTone : _sampleCoverTone(artwork, aspect))
         : null;
     return _CoverPalette(
@@ -390,12 +390,10 @@ class _PlayerArtwork extends StatelessWidget {
       shaderCallback: _coverGradient(horizontal).createShader,
       child: cover,
     );
-    final bytes = track?.extra['originalCoverBytes'];
     final enhanced = source.isEmpty
         ? art
         : PipoHdrCover(
             image: coverProvider(source),
-            originalBytes: bytes is Uint8List ? bytes : null,
             horizontal: horizontal,
             zoom: zoom,
             exclude: hdrExclusions,
@@ -494,10 +492,7 @@ class _PlayerPicture extends StatelessWidget {
           Transform.scale(
             scale: zoom,
             child: AnimatedSwitcher(
-              duration:
-                  !kIsWeb &&
-                      defaultTargetPlatform == TargetPlatform.macOS &&
-                      MediaQuery.disableAnimationsOf(context)
+              duration: _macPlayer && MediaQuery.disableAnimationsOf(context)
                   ? Duration.zero
                   : _coverFade,
               switchInCurve: Curves.easeOut,
@@ -557,7 +552,12 @@ class _MotionArtworkState extends State<_MotionArtwork> {
   Future<void> _prepare() async {
     final video = VideoPlayerController.networkUrl(
       widget.uri,
-      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      // On iPhone either explicit value would override the music session's
+      // mix setting globally, even though this artwork is muted.
+      videoPlayerOptions:
+          defaultTargetPlatform == TargetPlatform.iOS && sharedDesktopStyle
+          ? null
+          : VideoPlayerOptions(mixWithOthers: true),
     );
     _video = video;
     try {
@@ -568,7 +568,7 @@ class _MotionArtworkState extends State<_MotionArtwork> {
       if (!mounted || _video != video) return;
       var playing = widget.playing;
       if (playing) await video.play();
-      // A Mac transport update can arrive before the video is ready to show.
+      // A desktop transport update can arrive before the video is ready.
       while (_macPlayer &&
           mounted &&
           _video == video &&

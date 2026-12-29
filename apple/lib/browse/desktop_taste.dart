@@ -135,8 +135,7 @@ class _DesktopTastePage extends StatelessWidget {
         _DesktopTasteText(
           profile.isEmpty
               ? '你的偏好和最近的播放记录可在下方查看'
-              : '基于 ${profile['sourcePlaylistCount'] ?? 0} 个歌单中的 '
-                    '${profile['sampledTrackCount'] ?? 0} 首歌曲',
+              : _tasteBasis(profile),
         ),
       ],
     );

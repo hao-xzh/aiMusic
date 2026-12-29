@@ -1,43 +1,36 @@
 package app.pipo.nativeapp.data
 
+import app.pipo.nativeapp.playback.PlaybackCacheKeys
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 
 /**
- * 批量预分析库 —— 镜像 src/lib/library-analysis.ts。
+ * 资料库后台补算：给智能切歌准备特征 + 结构分析（全平台）。
  *
- * 把整个蒸馏库的歌全跑一遍 audio_get_features，让宠物排歌单时一开口就有
- * 真 BPM/energy 可用。
- *
- * Android 端跟 React 关键差别：
- *   - JS 那边 dual-pipeline（JS WebAudio decodeAudioData + native Symphonia），
- *     这里只走 native（Rust JNI），没有备线
- *   - urlBatch 30 走 songUrls 批量；并发 3
- *   - 全局 inflight 单例：避免重复触发
+ * - Rust 分析由 bridge 单线程执行器串行执行，这里也逐首串行，不抢播放的解码/网络。
+ * - 命中 Rust 磁盘缓存的曲目几乎零成本，只计入 skipped；每轮最多真正新分析 [maxNewAnalyses] 首，
+ *   让每天的补算能沿着资料库往后推进。
  */
 class LibraryAnalysis(
     private val repository: PipoRepository,
     private val featuresStore: AudioFeaturesStore,
+    private val structureStore: TrackStructureStore,
 ) {
-    data class Progress(val total: Int, val done: Int, val skipped: Int, val failed: Int)
+    data class Progress(val total: Int, val analyzed: Int, val skipped: Int, val failed: Int)
 
     @Volatile
     private var inflight: kotlinx.coroutines.Deferred<Progress>? = null
 
     suspend fun analyze(
         library: List<NativeTrack>,
-        concurrency: Int = 3,
-        urlBatch: Int = 30,
-        onProgress: ((Progress) -> Unit)? = null,
+        resolveUrl: suspend (NativeTrack) -> String?,
+        maxNewAnalyses: Int,
     ): Progress {
         inflight?.let { return it.await() }
-
         return coroutineScope {
-            val deferred = async {
-                runAnalysis(library, concurrency, urlBatch, onProgress)
-            }
+            val deferred = async { runAnalysis(library, resolveUrl, maxNewAnalyses) }
             inflight = deferred
             try {
                 deferred.await()
@@ -47,73 +40,40 @@ class LibraryAnalysis(
         }
     }
 
-    fun isInflight(): Boolean = inflight != null
-
     private suspend fun runAnalysis(
         library: List<NativeTrack>,
-        concurrency: Int,
-        urlBatch: Int,
-        onProgress: ((Progress) -> Unit)?,
+        resolveUrl: suspend (NativeTrack) -> String?,
+        maxNewAnalyses: Int,
     ): Progress {
-        var done = 0
+        var analyzed = 0
         var skipped = 0
         var failed = 0
-        val total = library.size
-
-        // 1) 已缓存的剔掉
-        val pending = library.filter { t ->
-            val cached = featuresStore.get(t.id)
-            if (cached != null) {
-                skipped++; done++
-                onProgress?.invoke(Progress(total, done, skipped, failed))
-                false
-            } else true
-        }
-
-        // 2) 批量取直链（缺什么补什么）
-        val idToUrl = HashMap<Long, String>()
-        pending.filter { it.streamUrl.isBlank() && it.neteaseId != null }
-            .chunked(urlBatch)
-            .forEach { slice ->
-                runCatching {
-                    val urls = repository.songUrls(slice.mapNotNull { it.neteaseId })
-                    urls.forEach { u -> u.url?.takeIf { it.isNotBlank() }?.let { idToUrl[u.id] = it } }
-                }
+        for (track in library) {
+            coroutineContext.ensureActive()
+            if (analyzed >= maxNewAnalyses) break
+            val needsFeatures = featuresStore.get(track.id) == null
+            val needsStructure = structureStore.structure(track.id) == null
+            if (!needsFeatures && !needsStructure) {
+                skipped++
+                continue
             }
-
-        // 3) 并发跑 audio_get_features。固定 worker 数，避免大曲库一次创建几千个协程。
-        val workerCount = concurrency.coerceAtLeast(1).coerceAtMost(pending.size.coerceAtLeast(1))
-        val nextIndex = AtomicInteger(0)
-        coroutineScope {
-            List(workerCount) {
-                async {
-                    while (true) {
-                        val index = nextIndex.getAndIncrement()
-                        if (index >= pending.size) break
-                        val t = pending[index]
-                        val ne = t.neteaseId
-                        val url = if (t.streamUrl.isNotBlank()) t.streamUrl else ne?.let { idToUrl[it] }
-                        if (ne == null || url.isNullOrBlank()) {
-                            synchronized(this@LibraryAnalysis) {
-                                failed++; done++
-                                onProgress?.invoke(Progress(total, done, skipped, failed))
-                            }
-                            continue
-                        }
-                        val ok = runCatching {
-                            val f = repository.audioFeatures(ne, url)
-                            featuresStore.put(t.id, f)
-                            true
-                        }.getOrDefault(false)
-                        synchronized(this@LibraryAnalysis) {
-                            if (!ok) failed++
-                            done++
-                            onProgress?.invoke(Progress(total, done, skipped, failed))
-                        }
-                    }
+            val ownUrl = track.streamUrl.takeIf { it.isNotBlank() }
+            val url = ownUrl ?: runCatching { resolveUrl(track) }.getOrNull()
+            if (url.isNullOrBlank()) {
+                failed++
+                continue
+            }
+            val analysisId = AudioAnalysisIds.forTrack(track)
+            // 曲目自带播放地址时按播放 key 读播放缓存；自行解析的是分析用音质，key 不同，直接下载。
+            val cacheKey = if (ownUrl != null) PlaybackCacheKeys.forTrack(track) else null
+            val ok = runCatching {
+                if (needsFeatures) featuresStore.put(track.id, repository.audioFeatures(analysisId, url, cacheKey))
+                if (needsStructure) {
+                    repository.audioStructure(analysisId, url, cacheKey)?.let { structureStore.putStructure(track.id, it) }
                 }
-            }.awaitAll()
+            }.isSuccess
+            if (ok) analyzed++ else failed++
         }
-        return Progress(total, done, skipped, failed)
+        return Progress(library.size, analyzed, skipped, failed)
     }
 }

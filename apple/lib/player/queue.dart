@@ -39,10 +39,26 @@ class QueuePage extends StatefulWidget {
     this.heroTag,
     this.roomPlayback = false,
     this.overPlayer = false,
+    this.lift,
   });
+  final Animation<double>? lift;
   final Pipo app;
   final String? heroTag;
   final bool roomPlayback, overPlayer;
+
+  static double popupTravel(BuildContext context) {
+    final frame = _queueTransition(context)?.phoneDock;
+    return frame == null
+        ? MediaQuery.sizeOf(context).height
+        : _phonePopupHeight(context, frame);
+  }
+
+  static GlobalKey? takeLiftedKey(BuildContext context) {
+    final host = _queueTransition(context);
+    final key = host?.liftedQueue;
+    host?.liftedQueue = null;
+    return key;
+  }
 
   @override
   State<QueuePage> createState() => _QueuePageState();
@@ -50,15 +66,51 @@ class QueuePage extends StatefulWidget {
 
 class _QueuePageState extends State<QueuePage> {
   final _indexVisible = ValueNotifier(false);
+  Object? _queueLyrics;
+  Size? _viewport;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_overPlayer || !phoneLayout(context)) return;
+    final viewport = MediaQuery.sizeOf(context);
+    if (_viewport == viewport) return;
+    _viewport = viewport;
+    // Layout the underlying footer first after rotation. The library detail
+    // can have its tab row collapsed, so use the live dock as the anchor.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _viewport != viewport) return;
+      final host = _queueTransition(context)!;
+      final old = host.phoneDock;
+      host.measureDock();
+      if (host.phoneDock != old) setState(() {});
+    });
+  }
+
   bool get _list => _indexVisible.value;
   // Keep the source geometry while the Navigator is already popping the route.
   late final bool _overPlayer = widget.overPlayer;
+  bool get _joinedWindowsQueue =>
+      _overPlayer && defaultTargetPlatform == TargetPlatform.windows;
+  late final _playerShelf = GlobalKey<_QueueShelfState>();
   final _shelfKeys = FocusNode(debugLabel: 'Queue discs');
   final _indexKeys = FocusNode(debugLabel: 'Queue index');
 
+  void _returnToPlayer([int? selection]) {
+    if (widget.app.page != PageId.queue) return;
+    final shelf = _playerShelf.currentState;
+    if (shelf == null) return;
+    if (_list) _showList(false);
+    if (selection == null) {
+      unawaited(shelf._collapseToPlayer());
+    } else {
+      unawaited(shelf._play(selection));
+    }
+  }
+
   void _showList(bool value) {
     if (_list == value) return;
-    if (_macPlayer) {
+    if (_macPlayer || phoneLayout(context)) {
       _indexVisible.value = value;
     } else {
       setState(() => _indexVisible.value = value);
@@ -90,10 +142,14 @@ class _QueuePageState extends State<QueuePage> {
       builder: (context, box) {
         final tracks = widget.app.queue;
         if (!identical(_slots.tracks, tracks)) _slots = _QueueSlots(tracks);
+        final shared = _macPlayer || phoneLayout(context);
+        final fullQueue = shared && _overPlayer && !_joinedWindowsQueue;
         final shelf = _QueueShelf(
-          key: const ValueKey('queue-shelf'),
+          key: fullQueue ? _playerShelf : const ValueKey('queue-shelf'),
           app: widget.app,
           slots: _slots,
+          fullScreen: fullQueue,
+          lift: widget.lift,
           heroTag: widget.heroTag,
           focusNode: _macPlayer ? _shelfKeys : null,
           onList: () => _showList(true),
@@ -104,14 +160,27 @@ class _QueuePageState extends State<QueuePage> {
           app: widget.app,
           slots: _slots,
           onShelf: () => _showList(false),
+          onReturn: fullQueue ? _returnToPlayer : null,
           roomPlayback: widget.roomPlayback,
         );
-        if (_macPlayer) {
+        if (shared) {
           return HeroMode(
-            enabled: false,
+            enabled: fullQueue,
             child: ValueListenableBuilder(
               valueListenable: _indexVisible,
-              builder: (_, _, _) => _expandedBar(box, shelf, list),
+              builder: (_, _, _) {
+                if (fullQueue) return _playerCatalogue(box, shelf, list);
+                if (_macPlayer || widget.lift != null) {
+                  return _expandedBar(box, shelf, list);
+                }
+                return ValueListenableBuilder(
+                  valueListenable: Navigator.of(
+                    context,
+                  ).userGestureInProgressNotifier,
+                  builder: (_, gesture, _) =>
+                      _expandedBar(box, shelf, list, dragging: gesture),
+                );
+              },
             ),
           );
         }
@@ -195,38 +264,122 @@ class _QueuePageState extends State<QueuePage> {
     ),
   );
 
-  Widget _expandedBar(BoxConstraints box, _QueueShelf shelf, _QueueList list) {
-    final reveal = ModalRoute.of(
-      context,
-    )!.animation!.drive(CurveTween(curve: const Cubic(.28, .04, .22, 1)));
-    final dock = _dockFrame(box.biggest);
-    final width = _overPlayer ? box.maxWidth : dock.width;
-    final left = _overPlayer ? 0.0 : dock.left;
-    final bottom = box.maxHeight - dock.top;
-    final height = math.min(
-      math.max(1.0, box.maxHeight - bottom - 36),
-      math.min((box.maxHeight * .52).clamp(240.0, 465.0), width * .62),
-    );
-    final panel = Material(
-      type: MaterialType.transparency,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          DesktopGlass.queue(joined: _overPlayer),
-          // Switching to the index retains the disc position and focus.
-          ExcludeFocus(
+  // Keep the actual fan mounted under the index. Its focused disc is the
+  // route Hero, so picking an index row also flies out of the disc rack.
+  Widget _catalogueContents(
+    _QueueShelf shelf,
+    _QueueList list,
+    double width,
+    double height, {
+    Widget? background,
+  }) => Material(
+    type: MaterialType.transparency,
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        ?background,
+        ExcludeFocus(
+          excluding: _list,
+          child: ExcludeSemantics(
             excluding: _list,
-            child: ExcludeSemantics(
-              excluding: _list,
-              child: IgnorePointer(
-                ignoring: _list,
-                child: TickerMode(enabled: !_list, child: shelf),
-              ),
+            child: IgnorePointer(
+              ignoring: _list,
+              child: TickerMode(enabled: !_list, child: shelf),
             ),
           ),
+        ),
+        if (_overPlayer && phoneLayout(context))
+          SafeArea(
+            bottom: false,
+            child: LayoutBuilder(
+              builder: (_, bounds) =>
+                  _queueIndex(list, bounds.maxWidth, bounds.maxHeight),
+            ),
+          )
+        else
           _queueIndex(list, width, height),
-        ],
+      ],
+    ),
+  );
+
+  Widget _playerCatalogue(
+    BoxConstraints box,
+    _QueueShelf shelf,
+    _QueueList list,
+  ) {
+    final motion = widget.lift ?? ModalRoute.of(context)!.animation!;
+    void close() {
+      if (_list) {
+        _showList(false);
+      } else {
+        _returnToPlayer();
+      }
+    }
+
+    return PopScope<void>(
+      canPop: !_macPlayer && !_list,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && (_macPlayer || _list)) close();
+      },
+      child: CallbackShortcuts(
+        bindings: {const SingleActivator(LogicalKeyboardKey.escape): close},
+        child: AnimatedBuilder(
+          animation: motion,
+          builder: (_, child) =>
+              AbsorbPointer(absorbing: !motion.isCompleted, child: child),
+          child: !_macPlayer
+              ? _phoneQueue(box, shelf, list, motion)
+              : FadeTransition(
+                  opacity: motion.drive(
+                    CurveTween(
+                      curve: const Interval(.04, .76, curve: Curves.easeInOut),
+                    ),
+                  ),
+                  child: _catalogueContents(
+                    shelf,
+                    list,
+                    box.maxWidth,
+                    box.maxHeight,
+                  ),
+                ),
+        ),
       ),
+    );
+  }
+
+  Widget _expandedBar(
+    BoxConstraints box,
+    _QueueShelf shelf,
+    _QueueList list, {
+    bool dragging = false,
+  }) {
+    final phone = phoneLayout(context);
+    final route = ModalRoute.of(context);
+    final reveal =
+        widget.lift ??
+        (dragging
+            ? route!.animation!
+            : route!.animation!.drive(
+                CurveTween(curve: const Cubic(.28, .04, .22, 1)),
+              ));
+    final dock = phone ? _phoneDockFrame(box.biggest) : _dockFrame(box.biggest);
+    final joined = _joinedWindowsQueue;
+    final width = joined ? box.maxWidth : dock.width;
+    final bottom = box.maxHeight - dock.top;
+    final height = phone
+        ? _phonePopupHeight(context, dock)
+        : math.min(
+            math.max(1.0, box.maxHeight - bottom - 36),
+            math.min((box.maxHeight * .52).clamp(240.0, 465.0), width * .62),
+          );
+    final panel = _catalogueContents(
+      shelf,
+      list,
+      width,
+      height,
+      background: joined
+          ? const DesktopGlass.queue(joined: true)
+          : const DesktopGlass.queue(joined: false),
     );
     void collapse() => _list ? list.onShelf() : widget.app.back();
     return PopScope<void>(
@@ -250,8 +403,23 @@ class _QueuePageState extends State<QueuePage> {
                 ),
               ),
             ),
+            if (phone)
+              for (final area in [
+                Rect.fromLTRB(0, dock.bottom, box.maxWidth, box.maxHeight),
+                Rect.fromLTRB(0, dock.top, dock.left, dock.bottom),
+                Rect.fromLTRB(dock.right, dock.top, box.maxWidth, dock.bottom),
+              ])
+                if (!area.isEmpty)
+                  Positioned.fromRect(
+                    rect: area,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTap: collapse,
+                    ),
+                  ),
             Positioned(
-              left: left,
+              left: joined ? 0 : dock.left,
               bottom: bottom,
               width: width,
               height: height,
@@ -264,7 +432,7 @@ class _QueuePageState extends State<QueuePage> {
                     end: Offset.zero,
                   ).animate(reveal),
                   child: ClipRRect(
-                    borderRadius: _overPlayer
+                    borderRadius: joined
                         ? BorderRadius.zero
                         : const BorderRadius.vertical(top: Radius.circular(19)),
                     child: panel,
@@ -402,11 +570,13 @@ class _QueueList extends StatefulWidget {
     required this.slots,
     required this.onShelf,
     required this.roomPlayback,
+    this.onReturn,
   });
 
   final Pipo app;
   final _QueueSlots slots;
   final VoidCallback onShelf;
+  final void Function([int? selection])? onReturn;
   final bool roomPlayback;
 
   @override
@@ -421,12 +591,9 @@ class _QueueListState extends State<_QueueList> {
     setState(() {});
     final app = widget.app;
     try {
-      if (app.liked(track)) {
-        app.dislike(track);
-      } else {
-        await app.like(track);
-      }
-    } on Exception {
+      await app.like(track);
+    } catch (error) {
+      if (error is! Exception && error is! StateError) rethrow;
       app.report('无法更新「${track.title}」的喜欢状态');
     } finally {
       _favoriteRequests.remove(track.key);
@@ -441,7 +608,7 @@ class _QueueListState extends State<_QueueList> {
     final queue = slots.tracks;
     final first = (app.index + 1).clamp(0, queue.length);
     final count = queue.length - first;
-    if (_macPlayer) return _desktopIndex(first, count);
+    if (_macPlayer || phoneLayout(context)) return _desktopIndex(first, count);
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
@@ -498,13 +665,10 @@ class _QueueListState extends State<_QueueList> {
                   children: [
                     const Text('队列中没有更多歌曲', style: TextStyle(color: muted)),
                     if (queue.isEmpty)
-                      Center(
+                      const Center(
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          child: Image.asset(
-                            'assets/pipo_empty_queue.webp',
-                            width: 160,
-                          ),
+                          padding: EdgeInsets.symmetric(vertical: 12),
+                          child: DesktopArtwork(DesktopScene.empty, width: 160),
                         ),
                       ),
                   ],
@@ -558,7 +722,7 @@ class _QueueListState extends State<_QueueList> {
               ),
               _PlayerButton(
                 '收起播放队列',
-                app.back,
+                widget.onReturn ?? app.back,
                 color: discInk,
                 icon: Icons.close_rounded,
                 size: 34,
@@ -617,7 +781,9 @@ class _QueueListState extends State<_QueueList> {
           number: (position ?? app.index) + 1,
           track: track,
           selected: position == null,
-          onTap: position == null
+          onTap: widget.onReturn != null
+              ? () => widget.onReturn!(position ?? app.index)
+              : position == null
               ? widget.onShelf
               : () {
                   final transfer = _queueTransition(context);

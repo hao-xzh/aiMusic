@@ -227,3 +227,25 @@ class AudioFeaturesStore(context: Context) {
         private fun entryKey(trackId: String): String = "$ENTRY_PREFIX$trackId"
     }
 }
+
+/**
+ * Rust 分析缓存按数值 id 存放。网易曲沿用网易 id；其他平台（含挂了网易别名的 QQ 版本）
+ * 用曲目 id 的稳定 FNV-1a 哈希取负数，与网易正数 id 不会相撞，也不会共用别家音源的分析。
+ */
+object AudioAnalysisIds {
+    fun forTrack(track: NativeTrack): Long {
+        val neteaseId = track.neteaseId
+        val providerId = track.musicSource?.providerId
+        if (neteaseId != null && (providerId == null || providerId == MusicProviders.NETEASE)) {
+            return neteaseId
+        }
+        var hash = FNV_OFFSET
+        for (ch in track.id) {
+            hash = (hash xor ch.code.toLong()) * FNV_PRIME
+        }
+        return -((hash and Long.MAX_VALUE).coerceAtLeast(1L))
+    }
+
+    private const val FNV_OFFSET = -0x340d631b7bdddcdbL
+    private const val FNV_PRIME = 0x100000001b3L
+}

@@ -34,7 +34,8 @@ object LyricCredits {
                 // 放过「冷门角色名：人名」这类没进关键词表的短标签行（如 制作人助理：xxx），
                 // 避免它截断后面的 credit 连续段。时间邻近约束防止误吞紧跟开唱的
                 // “你说：……”这类真歌词冒号句——开唱行和最后一条 credit 之间隔着前奏。
-                sawKeywordCredit && line.startMs - prevStartMs <= 3_000L && GENERIC_LABEL.matches(text) -> true
+                sawKeywordCredit && line.startMs - prevStartMs <= 3_000L && GENERIC_LABEL.matches(text) &&
+                    !LyricSingerLabels.isSingerHeading(text) -> true
                 else -> false
             }
             if (isCredit) drop = index + 1 else break

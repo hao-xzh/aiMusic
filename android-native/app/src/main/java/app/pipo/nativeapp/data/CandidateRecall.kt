@@ -21,6 +21,8 @@ import kotlin.math.min
  */
 object CandidateRecall {
 
+    private const val PROFILE_BATCH_SIZE = 256
+
     enum class Source {
         Text,
         Tag,
@@ -44,7 +46,7 @@ object CandidateRecall {
         val sourceScores: MutableMap<Source, Double> = mutableMapOf(),
     )
 
-    fun recall(
+    suspend fun recall(
         intent: PetIntent,
         library: List<NativeTrack>,
         featuresStore: AudioFeaturesStore,
@@ -60,23 +62,60 @@ object CandidateRecall {
         userTaste: UserTasteSnapshot? = null,
     ): List<Candidate> {
         if (library.isEmpty()) return emptyList()
+        semanticStore.awaitLoaded()
+        embeddingStore?.awaitLoaded()
 
-        // 一次性把 features + semantic 全读出来
         val featuresMap = library.associate { it.id to featuresStore.get(it.id) }
-        val semanticMap = HashMap<String, TrackSemanticProfile>()
-        for (t in library) {
-            val cached = semanticStore.get(t.id)
-            if (cached != null) {
-                semanticMap[t.id] = cached
+        // 同 ID 曲目共用最后一条元数据生成的档案，保留各路原始遍历顺序。
+        val tracksById = library.associateBy { it.id }
+        val cachedProfiles = semanticStore.getMany(tracksById.keys)
+        fun profileFor(id: String): TrackSemanticProfile = cachedProfiles[id]
+            ?: indexer.buildRuleBasedProfile(tracksById.getValue(id), featuresMap[id])
+        fun batchProfiles(batch: List<NativeTrack>): Map<String, TrackSemanticProfile> = buildMap {
+            for (track in batch) {
+                if (track.id !in this) put(track.id, profileFor(track.id))
+            }
+        }
+
+        val tagHits = ArrayList<TagRecall.Hit>()
+        val semanticHits = ArrayList<TagRecall.Hit>()
+        val broadHits = ArrayList<TagRecall.Hit>()
+        val profileTagHits = ArrayList<Hit>()
+        val preferenceDeltaHits = ArrayList<Hit>()
+        val broadRandom = java.util.Random()
+        val lexicalTerms by lazy { SemanticRecall.buildQueryTerms(intent, intent.queryText) }
+        for (batch in library.asSequence().chunked(PROFILE_BATCH_SIZE)) {
+            val profiles = batchProfiles(batch)
+            tagHits.addTopHits(TagRecall.recall(intent, batch, profiles), 220) { it.score }
+            val batchSemanticHits = if (queryVector != null && embeddingStore != null) {
+                SemanticRecall.recallByVector(intent, batch, profiles, queryVector, embeddingStore)
             } else {
-                // 规则版兜底（不叫 LLM）—— 跟 React getSemanticProfiles 一样
-                semanticMap[t.id] = indexer.buildRuleBasedProfile(t, featuresMap[t.id])
+                SemanticRecall.recallLexical(intent, batch, profiles, lexicalTerms)
+            }
+            semanticHits.addTopHits(batchSemanticHits, SemanticRecall.HIT_LIMIT) { it.score }
+            broadHits.addTopHits(
+                SemanticRecall.recallBroad(intent, batch, profiles, broadRandom),
+                SemanticRecall.BROAD_HIT_LIMIT,
+            ) { it.score }
+            profileTagHits.addTopHits(recallByProfileTags(tasteProfile, batch, profiles), 180) { it.score }
+            preferenceDeltaHits.addTopHits(
+                recallByPreferenceDelta(batch, profiles, featuresMap, behaviorPreference),
+                120,
+            ) { it.score }
+        }
+        // 只有全库没有任何向量命中时才补词法召回。
+        if (queryVector != null && embeddingStore != null && semanticHits.isEmpty() && lexicalTerms.isNotEmpty()) {
+            for (batch in library.asSequence().chunked(PROFILE_BATCH_SIZE)) {
+                semanticHits.addTopHits(
+                    SemanticRecall.recallLexical(intent, batch, batchProfiles(batch), lexicalTerms),
+                    SemanticRecall.HIT_LIMIT,
+                ) { it.score }
             }
         }
 
         val buckets = HashMap<String, Candidate>()
         fun ensure(track: NativeTrack): Candidate = buckets.getOrPut(track.id) {
-            Candidate(track = track, features = featuresMap[track.id], semanticProfile = semanticMap[track.id])
+            Candidate(track = track, features = featuresMap[track.id], semanticProfile = null)
         }
         fun hit(track: NativeTrack, source: Source, score: Double) {
             val c = ensure(track)
@@ -88,19 +127,15 @@ object CandidateRecall {
         // 1) text
         for (h in recallByText(intent, library)) hit(h.track, Source.Text, h.score)
         // 2) tag
-        for (h in TagRecall.recall(intent, library, semanticMap)) hit(h.track, Source.Tag, h.score)
+        for (h in tagHits) hit(h.track, Source.Tag, h.score)
         // 3) semantic（向量优先，没有就 lexical）
-        for (h in SemanticRecall.recall(
-            intent, intent.queryText, library, semanticMap,
-            queryVector = queryVector,
-            embeddingStore = embeddingStore,
-        )) hit(h.track, Source.Semantic, h.score)
+        for (h in semanticHits) hit(h.track, Source.Semantic, h.score)
         // 4) semantic_broad
-        for (h in SemanticRecall.recallBroad(intent, library, semanticMap)) hit(h.track, Source.SemanticBroad, h.score)
+        for (h in broadHits) hit(h.track, Source.SemanticBroad, h.score)
         // 5) profile —— 艺人偏好只是软信号，不能改变本轮风格/语言等条件。
         for (h in recallByProfile(library, tasteProfile, userTaste)) hit(h.track, Source.Profile, h.score)
         // 5.1) profile_tags —— 画像派生的风格维度(主信号)
-        for (h in recallByProfileTags(tasteProfile, library, semanticMap)) hit(h.track, Source.ProfileTags, h.score)
+        for (h in profileTagHits) hit(h.track, Source.ProfileTags, h.score)
         // 5.2) acoustic —— 声学指纹距离匹配
         //      Android 端 TasteProfile.acoustics 还没接 Symphonia 聚合,这一路改成
         //      "即时聚合库内 features 当画像中心" 兜底,效果稍差但能让 Acoustic 路
@@ -112,9 +147,7 @@ object CandidateRecall {
         // 7) behavior
         for (h in recallByBehavior(library, behaviorEvents)) hit(h.track, Source.Behavior, h.score)
         // 7.1) preference_delta —— 最近完成/跳过推导出的风格偏好，不等同于单曲重复播放
-        for (h in recallByPreferenceDelta(library, semanticMap, featuresMap, behaviorPreference)) {
-            hit(h.track, Source.PreferenceDelta, h.score)
-        }
+        for (h in preferenceDeltaHits) hit(h.track, Source.PreferenceDelta, h.score)
         // 8) transition
         if (currentTrack != null) {
             for (h in recallByTransition(currentTrack, featuresMap[currentTrack.id], library, featuresMap)) {
@@ -127,14 +160,23 @@ object CandidateRecall {
         return buckets.values
             .sortedByDescending { candidate -> candidate.sourceScores.values.sum() }
             .take(limit)
+            .map { it.copy(semanticProfile = profileFor(it.track.id)) }
     }
 
     // ----- recall paths -----
 
     data class Hit(val track: NativeTrack, val score: Double)
 
-    private fun normalize(s: String): String =
-        s.lowercase().replace(Regex("[\\s'\"·・\\-－—]+"), "")
+    private fun <T> MutableList<T>.addTopHits(hits: List<T>, limit: Int, score: (T) -> Double) {
+        if (hits.isEmpty()) return
+        addAll(hits)
+        // 稳定排序让旧批次的同分结果排在新批次前面。
+        sortByDescending(score)
+        if (size > limit) subList(limit, size).clear()
+    }
+
+    private val matchPunctuation = Regex("[\\s'\"·・\\-－—]+")
+    private fun normalize(s: String): String = s.lowercase().replace(matchPunctuation, "")
 
     private fun recallByText(intent: PetIntent, library: List<NativeTrack>): List<Hit> {
         if (intent.textArtists.isEmpty() && intent.textTracks.isEmpty() && intent.textAlbums.isEmpty()) return emptyList()
@@ -250,8 +292,7 @@ object CandidateRecall {
 
             if (score > 0) out.add(Hit(t, min(1.5, score)))
         }
-        out.sortByDescending { it.score }
-        return out.take(180)
+        return out
     }
 
     /**
@@ -356,8 +397,7 @@ object CandidateRecall {
             val score = behaviorPreference.scoreTrack(t, semanticMap[t.id], features[t.id])
             if (score > 0.18) out.add(Hit(t, min(1.4, score * 1.4)))
         }
-        out.sortByDescending { it.score }
-        return out.take(120)
+        return out
     }
 
     private fun recallByTransition(

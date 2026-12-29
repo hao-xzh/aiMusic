@@ -22,10 +22,13 @@ object SearchVersionPolicy {
         return groups.indices.filterTo(linkedSetOf()) { groups[it].containsMatchIn(marked) }
     }
 
+    internal fun versionTags(track: NativeTrack): Set<Int> =
+        versions(track.title) + versions(track.album) +
+            if (liveAlbum.containsMatchIn(track.album)) setOf(0) else emptySet()
+
     fun accepts(track: NativeTrack, query: String): Boolean {
         val requested = versions(query)
-        val actual = versions(track.title) + versions(track.album) +
-            if (liveAlbum.containsMatchIn(track.album)) setOf(0) else emptySet()
+        val actual = versionTags(track)
         return if (requested.isEmpty()) actual.isEmpty() else actual.containsAll(requested)
     }
 }

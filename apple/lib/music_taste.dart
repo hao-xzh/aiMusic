@@ -41,22 +41,23 @@ class MusicTaste {
 
   /// Import the unscoped legacy list once, for the original account only.
   /// This must run before inserting the in-memory view into settings.
-  static bool migrate(Json settings, String settingsKey) {
+  static bool migrate(
+    Json settings,
+    String settingsKey, {
+    required bool desktop,
+  }) {
     final legacy = settings.remove('tastePreferences');
     if (legacy is! List) return false;
     final key = memoryKey(settingsKey);
     settings.putIfAbsent(
       key,
-      () => _byKey(legacy, desktop: true).values.toList(),
+      () => _byKey(legacy, desktop: desktop).values.toList(),
     );
     return true;
   }
 
   factory MusicTaste.read(Json settings, String key, {required bool desktop}) {
-    final memory = _byKey(
-      settings[desktop ? memoryKey(key) : 'tastePreferences'],
-      desktop: desktop,
-    );
+    final memory = _byKey(settings[memoryKey(key)], desktop: desktop);
     final text = settings[key];
     final stamp = settings['$key.updatedAt'];
     final facts = <String, Json>{

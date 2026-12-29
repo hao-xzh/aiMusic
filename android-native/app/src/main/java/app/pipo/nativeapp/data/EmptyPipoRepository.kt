@@ -25,15 +25,12 @@ class EmptyPipoRepository : PipoRepository {
     private val audioCacheStatsState = MutableStateFlow(
         AudioCacheStats(totalBytes = 0, count = 0, maxBytes = 2L * 1024L * 1024L * 1024L)
     )
-    // React tauri.ts 里 ProviderId = "deepseek" | "openai" | "xiaomi-mimo"
-    // —— 这套是后端固定支持，UI 永远显示这 3 个，hasKey 由用户填写状态决定
     private val aiConfigState = MutableStateFlow(
         AiConfigView(
             activeProvider = "deepseek",
             providers = listOf(
                 AiProviderView("deepseek", "DeepSeek", false, null, "deepseek-chat", "https://api.deepseek.com"),
                 AiProviderView("openai", "OpenAI", false, null, "gpt-5.5", "https://api.openai.com/v1"),
-                AiProviderView("xiaomi-mimo", "MiMo", false, null, "mimo-vl", "https://api.xiaomi.com"),
             ),
         )
     )
@@ -45,7 +42,7 @@ class EmptyPipoRepository : PipoRepository {
     override val playlists: Flow<List<PipoPlaylist>> = playlistState.asStateFlow()
     override val cloudTracks: Flow<List<NativeTrack>> = cloudTracksState.asStateFlow()
     override val distillState: Flow<DistillState> = distillStateValue.asStateFlow()
-    override val settings: Flow<NativeSettings> = settingsState.asStateFlow()
+    override val settings: StateFlow<NativeSettings> = settingsState.asStateFlow()
     override val audioCacheStats: Flow<AudioCacheStats> = audioCacheStatsState.asStateFlow()
     override val aiConfig: Flow<AiConfigView> = aiConfigState.asStateFlow()
 
@@ -102,7 +99,7 @@ class EmptyPipoRepository : PipoRepository {
     override suspend fun audioFeatures(
         trackId: Long,
         url: String,
-        cacheBytes: Boolean,
+        cacheKey: String?,
     ): AudioFeatures = AudioFeatures(
         trackId = trackId,
         durationS = 0.0,
@@ -123,6 +120,13 @@ class EmptyPipoRepository : PipoRepository {
         aiConfigState.value = aiConfigState.value.copy(activeProvider = providerId)
     }
     override suspend fun aiListModels(providerId: String): List<ModelOption> = emptyList()
+    override suspend fun aiFetchModels(providerId: String): AiModelCatalog = throw IllegalStateException("AI 服务不可用")
+    override suspend fun audioDecodeWindow(
+        trackId: Long, url: String, cacheKey: String?, startMs: Long, endMs: Long, outputPath: String, targetSampleRate: Int?,
+    ): AudioWindow = throw IllegalStateException("音频桥不可用")
+    override suspend fun aiSetBaseUrl(providerId: String, baseUrl: String) {
+        throw UserFacingException("暂时无法保存接口地址")
+    }
     override suspend fun aiSetApiKey(providerId: String, key: String) {
         // 即使 JNI bridge 不在，也把 hasKey / keyPreview 状态在本地 toggle，
         // 让 UI 切到"已填 key"的视觉状态。真正的 key 持久化在 bridge 端。
@@ -148,6 +152,9 @@ class EmptyPipoRepository : PipoRepository {
                 if (p.id == providerId) p.copy(model = model) else p
             },
         )
+    }
+    override suspend fun aiSetReasoningEffort(providerId: String, effort: String) {
+        throw UserFacingException("暂时无法保存思考强度")
     }
     override suspend fun aiPing(): String = ""
     override suspend fun aiChat(

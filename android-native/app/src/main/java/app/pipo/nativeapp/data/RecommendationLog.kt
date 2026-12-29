@@ -32,6 +32,7 @@ class RecommendationLog(context: Context) {
         val homeGroup: HomeGroup? = null,
         /** Includes credited collaborators so rotating the lead artist cannot bypass fatigue. */
         val artistKeys: Set<String> = emptySet(),
+        val homeAccountKey: String? = null,
     )
 
     data class FavoriteEvent(
@@ -92,6 +93,7 @@ class RecommendationLog(context: Context) {
                         tsSec = o.optLong("ts"), source = src, artist = artist,
                         isDiscovery = if (o.has("discovery") && !o.isNull("discovery")) o.optBoolean("discovery") else null,
                         userId = if (o.has("userId") && !o.isNull("userId")) o.optLong("userId") else null,
+                        homeAccountKey = o.optString("homeAccountKey", "").takeIf { it.isNotBlank() },
                         songKey = o.optString("songKey", "").takeIf { it.isNotBlank() },
                         sourceKey = o.optString("sourceKey", "").takeIf { it.isNotBlank() },
                         recordingId = o.optString("recordingId", "").takeIf { it.isNotBlank() },
@@ -133,6 +135,7 @@ class RecommendationLog(context: Context) {
         homeGroups: Map<Long, HomeGroup>? = null,
         discoverySourceKeys: Set<String>? = null,
         homeGroupsBySource: Map<String, HomeGroup>? = null,
+        homeAccountKey: String? = null,
     ) {
         if (tracks.isEmpty()) return
         val buf = ensureBuffer()
@@ -147,6 +150,7 @@ class RecommendationLog(context: Context) {
                 trackId = id, tsSec = now, source = source, artist = artist,
                 isDiscovery = discoverySourceKeys?.contains(sourceKey) ?: discoveryIds?.contains(id),
                 userId = userId,
+                homeAccountKey = homeAccountKey,
                 songKey = if (discoveryIds != null || discoverySourceKeys != null) TrackDedupe.songKey(t) else null,
                 sourceKey = sourceKey,
                 recordingId = t.recordingId?.takeIf { it.isNotBlank() },
@@ -212,6 +216,7 @@ class RecommendationLog(context: Context) {
                 if (!it.artist.isNullOrBlank()) put("artist", it.artist)
                 it.isDiscovery?.let { discovery -> put("discovery", discovery) }
                 it.userId?.let { userId -> put("userId", userId) }
+                it.homeAccountKey?.let { owner -> put("homeAccountKey", owner) }
                 it.songKey?.let { songKey -> put("songKey", songKey) }
                 it.sourceKey?.let { sourceKey -> put("sourceKey", sourceKey) }
                 it.recordingId?.let { recordingId -> put("recordingId", recordingId) }
@@ -245,9 +250,12 @@ class RecommendationLog(context: Context) {
     fun recentContext(): RecentContext = recentContext(readAll().takeLast(MAX_EVENTS), includeCollaborators = false)
 
     /** Home exposure is account-scoped; explicit requests do not consume discovery slots. */
-    fun recentHomeContext(userId: Long?): RecentContext = recentContext(readAll().filter {
-        it.source == Source.Home && it.userId == userId
-    })
+    fun homeHistory(accountKey: String): List<Event> = readAll().filter {
+        // 旧数据无 QQ 身份，不能把 null 当成所有 QQ 账号的共同历史。
+        it.source == Source.Home && (it.homeAccountKey ?: it.userId?.toString()) == accountKey
+    }
+
+    fun recentHomeContext(history: List<Event>): RecentContext = recentContext(history)
 
     private fun recentContext(events: List<Event>, includeCollaborators: Boolean = true): RecentContext {
         val now = System.currentTimeMillis() / 1000

@@ -1,5 +1,6 @@
 package app.pipo.nativeapp.data.agent.resolve
 
+import app.pipo.nativeapp.BuildConfig
 import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.data.AiQueueContinuationSnapshot
 import app.pipo.nativeapp.data.CandidateRanker
@@ -13,16 +14,19 @@ import app.pipo.nativeapp.data.PetIntent
 import app.pipo.nativeapp.data.PipoGraph
 import app.pipo.nativeapp.data.PipoPlaylist
 import app.pipo.nativeapp.data.PipoRepository
+import app.pipo.nativeapp.data.QueueContinuationExclusions
 import app.pipo.nativeapp.data.RecommendationFeedbackLog
 import app.pipo.nativeapp.data.TrackDedupe
 import app.pipo.nativeapp.data.TagRecall
 import app.pipo.nativeapp.data.agent.domain.AgentTurnInput
 import app.pipo.nativeapp.data.agent.domain.ArtistScope
-import app.pipo.nativeapp.data.agent.domain.ContinuationMode
+import app.pipo.nativeapp.data.agent.domain.MusicGoal
 import app.pipo.nativeapp.data.agent.domain.MusicSelectionMode
 import app.pipo.nativeapp.data.agent.domain.MusicTurnPlan
 import app.pipo.nativeapp.data.agent.domain.PlannedAction
 import app.pipo.nativeapp.data.agent.domain.PlayMode
+import app.pipo.nativeapp.data.agent.domain.QueueRequirementIssue
+import app.pipo.nativeapp.data.agent.domain.ReferenceContext
 import app.pipo.nativeapp.data.agent.domain.TrackPlacement
 import app.pipo.nativeapp.data.agent.domain.TrackRequirement
 import app.pipo.nativeapp.data.agent.normalize.CatalogConstraintMatcher
@@ -47,8 +51,10 @@ class MusicResolver(
         catch (_: Exception) { emptyList() }
     },
     private val recallCandidates: ((PetIntent, List<NativeTrack>, NativeTrack?, Int) -> List<CandidateRecall.Candidate>)? = null,
+    private val multiProviderPlayback: Boolean = BuildConfig.THREE_CHANNELS,
 ) {
     private companion object {
+        const val MAX_PARALLEL_TRACK_LOOKUPS = 3
         const val CONTINUATION_WANT_COUNT = 12
         const val CONTINUATION_LOCAL_POOL_COUNT = 96
         const val CONTINUATION_SEARCH_LIMIT = 50
@@ -57,7 +63,7 @@ class MusicResolver(
         const val ARTIST_FOCUS_MIN_DENOMINATOR = 10
     }
 
-    private val trackResolver = TrackResolver()
+    private val trackResolver = TrackResolver(multiProviderPlayback)
     private val playlistResolver = PlaylistResolver()
     private val constraintScorer = ConstraintScorer()
 
@@ -67,7 +73,8 @@ class MusicResolver(
     )
 
     private suspend fun searchCandidates(query: String, limit: Int): List<NativeTrack> = try {
-        PipoGraph.music.searchCandidates(query, limit, acceptCandidate = { it.musicSource != null })
+        if (multiProviderPlayback) searchPlaybackCatalogs(query, limit).tracks.take(limit)
+        else PipoGraph.music.searchCandidates(query, limit, acceptCandidate = { it.musicSource != null })
     } catch (error: CancellationException) {
         throw error
     } catch (error: MusicSearchException) {
@@ -76,12 +83,17 @@ class MusicResolver(
         throw MusicSearchException(error)
     }
 
-    private suspend fun searchBatch(queries: List<String>, limit: Int): List<List<NativeTrack>> {
+    private suspend fun searchBatch(
+        queries: List<String>, limit: Int, forContinuation: Boolean = false,
+    ): List<List<NativeTrack>> {
         val attempts = coroutineScope {
             queries.map { query ->
                 async {
                     try {
-                        SearchAttempt(searchCandidates(query, limit), failure = null)
+                        val tracks = if (forContinuation && multiProviderPlayback) {
+                            PipoGraph.music.recommendationCandidates(query, limit)
+                        } else searchCandidates(query, limit)
+                        SearchAttempt(tracks, failure = null)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: MusicSearchException) {
@@ -102,6 +114,7 @@ class MusicResolver(
         input: AgentTurnInput,
         allowOnlineSearch: Boolean = true,
     ): ResolutionResult {
+        PipoGraph.trackSemanticStore.awaitLoaded()
         // Only PlayRequest consumes this pool. A like or playlist action must not hydrate
         // every local playlist before its own executor can run.
         val needsLocalTracks = plan.actions.any { it is PlannedAction.PlayRequest }
@@ -190,7 +203,10 @@ class MusicResolver(
             )
         }
         val allowOnline = action.primaryGoal.playlistName.isBlank() && allowOnlineSearch
-        val tracks = when (action.mode) {
+        val structured = plan.plannerRaw.startsWith("tool_loop")
+        val acceptsArtist = recommendationArtistFilter(action.primaryGoal)
+        val structuredResolution = if (structured) resolveStructuredTracks(action, plan, input, scopedTracks, allowOnline) else null
+        val tracks = if (structuredResolution != null) structuredResolution.tracks else when (action.mode) {
             PlayMode.PlayNow -> {
                 val target = action.target
                 val head = target?.let { trackResolver.resolve(it, scopedTracks, allowOnline = allowOnline).track }
@@ -205,6 +221,7 @@ class MusicResolver(
                         action.desiredCount.coerceAtLeast(8),
                         action.primaryGoal.artistScope,
                         allowOnline = allowOnline,
+                        acceptsTrack = acceptsArtist,
                     ),
                 ).take(action.desiredCount)
             }
@@ -224,6 +241,7 @@ class MusicResolver(
                             desired,
                             action.primaryGoal.artistScope,
                             allowOnline = allowOnline,
+                            acceptsTrack = acceptsArtist,
                         ),
                     ).take(desired)
                     else -> rankForIntent(
@@ -233,6 +251,7 @@ class MusicResolver(
                         desired,
                         action.primaryGoal.artistScope,
                         allowOnline = allowOnline,
+                        acceptsTrack = acceptsArtist,
                     ).take(desired)
                 }
             }
@@ -242,6 +261,7 @@ class MusicResolver(
                 val desired = action.desiredCount.coerceIn(minDesired, 60)
                 val intent = intentFor(action, plan, scopedTracks)
                 val artistScope = action.primaryGoal.artistScope
+                val removals = PipoGraph.recommendationFeedbackLog.removals()
                 val acceptsRecommendation: (NativeTrack) -> Boolean = { track ->
                     acceptsGoalConstraints(track, action, intent, plan.userText, enforceCatalog = true, enforceSelectionProfile = true)
                 }
@@ -254,7 +274,8 @@ class MusicResolver(
                             desired,
                             artistScope,
                             allowOnline = allowOnline,
-                            acceptsTrack = acceptsRecommendation,
+                            acceptsTrack = { acceptsArtist(it) && acceptsRecommendation(it) },
+                            removals = removals,
                         )
                     }
                     val primary = async {
@@ -294,13 +315,15 @@ class MusicResolver(
                 }
                 val (primaryResolved, mustIncludeResolved, closerResolved) = resolvedHardTracks
                 val required = mustIncludeResolved + closerResolved
+                val acceptsIncludedArtist = recommendationArtistFilter(action.primaryGoal, includeRequestedArtists = true)
                 val includedArtistTracks = resolveIncludedArtistTracks(
                     includeArtists = action.primaryGoal.includeArtists,
                     ranked = ranked,
                     scopedTracks = scopedTracks,
                     allowOnline = allowOnline,
                     reservedTracks = primaryResolved.map(ResolvedRequirement::track) + required.map(ResolvedRequirement::track),
-                    acceptsTrack = acceptsRecommendation,
+                    acceptsTrack = { acceptsIncludedArtist(it) && acceptsRecommendation(it) },
+                    removals = removals,
                 )
                 // rankForIntent already performs the constrained online backfill.
                 // Replaying it here would repeat the same failed searches in one draft.
@@ -327,7 +350,115 @@ class MusicResolver(
             similar = action.similar,
             jumpToInserted = action.jumpToInserted,
             preserveCurrent = action.preserveCurrent,
+            desiredCount = action.desiredCount.takeIf { structured },
+            resolutionIssues = structuredResolution?.issues.orEmpty(),
         )
+    }
+
+    private suspend fun resolveStructuredTracks(
+        action: PlannedAction.PlayRequest,
+        plan: MusicTurnPlan,
+        input: AgentTurnInput,
+        scopedTracks: List<NativeTrack>,
+        allowOnline: Boolean,
+    ): StructuredResolution {
+        val goal = action.primaryGoal
+        fun recordStage(stage: String) = DiagnosticsLogStore.record("ai_agent", "select_tracks_stage", mapOf(
+            "turnId" to plan.turnId, "stage" to stage, "mode" to goal.selectionMode.name,
+            "scopedCount" to scopedTracks.size, "desiredCount" to action.desiredCount,
+        ))
+        recordStage("resolve_requested_tracks")
+        // Named opening/middle/closing songs do not redefine the recommendation pool.
+        val intent = intentFor(action.copy(mode = PlayMode.ReplaceQueue), plan, scopedTracks)
+        val primaryRequirements = goal.primaryTracks.ifEmpty { listOfNotNull(action.target) }
+        val localTitles = trackResolver.indexRequestedTitles(
+            scopedTracks, primaryRequirements + goal.mustInclude + listOfNotNull(goal.closer),
+        )
+        val (primary, primaryIssues) = resolveStructuredRequirements(
+            primaryRequirements.mapIndexed { index, requirement -> requirement to if (goal.primaryTracks.isEmpty()) "target" else "primary[$index]" },
+            localTitles, allowOnline,
+        ) { track ->
+            acceptsGoalConstraints(track, action, intent, "", enforceCatalog = true, useTextSignals = false)
+        }
+        val (required, requiredIssues) = resolveStructuredRequirements(
+            goal.mustInclude.map { it to "must_include" } + listOfNotNull(goal.closer?.let { it to "closer" }),
+            localTitles, allowOnline,
+        ) { track ->
+            acceptsGoalConstraints(track, action, intent, "", enforceCatalog = false, useTextSignals = false)
+        }
+        val issues = primaryIssues + requiredIssues
+        if (goal.selectionMode == MusicSelectionMode.ExactTrack) {
+            // Explicit requests preserve every occurrence and its position, including repeated songs.
+            // Missing songs remain missing for validation; a recommendation must never replace them.
+            val primaryTracks = primary.map(ResolvedRequirement::track)
+            val primaryKeys = primaryTracks.mapTo(HashSet()) { TrackDedupe.songKey(it) }
+            return StructuredResolution(
+                primaryTracks + required.map(ResolvedRequirement::track).filterNot { TrackDedupe.songKey(it) in primaryKeys },
+                issues,
+            )
+        }
+        val acceptsRecommendation: (NativeTrack) -> Boolean = { track ->
+            acceptsGoalConstraints(
+                track, action, intent, "", enforceCatalog = true,
+                enforceSelectionProfile = true, useTextSignals = false,
+            )
+        }
+        recordStage("rank_recommendations")
+        val acceptsArtist = recommendationArtistFilter(goal)
+        val removals = PipoGraph.recommendationFeedbackLog.removals()
+        val ranked = rankForIntent(
+            intent, input, scopedTracks, action.desiredCount.coerceAtLeast(1), goal.artistScope,
+            allowOnline = allowOnline,
+            acceptsTrack = { acceptsArtist(it) && acceptsRecommendation(it) },
+            useTextSignals = false,
+            removals = removals,
+        )
+        recordStage("assemble_recommendations")
+        val acceptsIncludedArtist = recommendationArtistFilter(goal, includeRequestedArtists = true)
+        val includedArtistTracks = resolveIncludedArtistTracks(
+            includeArtists = goal.includeArtists,
+            ranked = ranked,
+            scopedTracks = scopedTracks,
+            allowOnline = allowOnline,
+            reservedTracks = primary.map(ResolvedRequirement::track) + required.map(ResolvedRequirement::track),
+            acceptsTrack = { acceptsIncludedArtist(it) && acceptsRecommendation(it) },
+            removals = removals,
+        )
+        return StructuredResolution(assembleReplaceQueue(
+            recommendations = ranked,
+            primary = primary,
+            required = required,
+            includedArtistTracks = includedArtistTracks,
+            desired = action.desiredCount,
+        ), issues)
+    }
+
+    private data class StructuredResolution(
+        val tracks: List<NativeTrack>,
+        val issues: List<QueueRequirementIssue>,
+    )
+
+    private suspend fun resolveStructuredRequirements(
+        requirements: List<Pair<TrackRequirement, String>>,
+        localTitles: Map<String, List<NativeTrack>>,
+        allowOnline: Boolean,
+        acceptsTrack: (NativeTrack) -> Boolean,
+    ): Pair<List<ResolvedRequirement>, List<QueueRequirementIssue>> {
+        suspend fun resolveOne(requirement: TrackRequirement, placement: String): Pair<ResolvedRequirement?, QueueRequirementIssue?> {
+            val candidates = localTitles[CommandTextSignals.normalizeForMatch(requirement.title)].orEmpty()
+            val resolved = try {
+                trackResolver.resolve(requirement, candidates, allowOnline, acceptsTrack)
+            } catch (error: MusicSearchException) {
+                return null to QueueRequirementIssue(requirement, placement, "search_unavailable", emptyList())
+            }
+            resolved.track?.let { return ResolvedRequirement(requirement, it) to null }
+            val reason = if (resolved.error == ResolveError.Ambiguous) "ambiguous" else "title_not_found"
+            return null to QueueRequirementIssue(requirement, placement, reason, resolved.candidates.take(3))
+        }
+        val results = requirements.chunked(MAX_PARALLEL_TRACK_LOOKUPS).flatMap { batch ->
+            coroutineScope { batch.map { (song, placement) -> async { resolveOne(song, placement) } }.awaitAll() }
+        }
+        return results.mapNotNull { it.first } to results.mapNotNull { it.second }
     }
 
     private suspend fun scopedTracksFor(playlistName: String, fallbackLocalTracks: List<NativeTrack>): List<NativeTrack> {
@@ -340,14 +471,7 @@ class MusicResolver(
         return runCatching { repository.tracksForPlaylist(resolved.playlist.id) }.getOrDefault(emptyList())
     }
 
-    private suspend fun availablePlaylists(): List<PipoPlaylist> {
-        var playlists = runCatching { repository.playlists.first() }.getOrDefault(emptyList())
-        if (playlists.isEmpty()) {
-            runCatching { repository.refreshPlaylists() }
-            playlists = runCatching { repository.playlists.first() }.getOrDefault(emptyList())
-        }
-        return playlists
-    }
+    private suspend fun availablePlaylists(): List<PipoPlaylist> = AgentPlaylistSource.available(repository)
 
     private fun intentFor(
         action: PlannedAction.PlayRequest,
@@ -463,8 +587,11 @@ class MusicResolver(
         artistScope: ArtistScope,
         allowOnline: Boolean = true,
         acceptsTrack: (NativeTrack) -> Boolean = { true },
+        useTextSignals: Boolean = true,
+        removals: RecommendationFeedbackLog.RemovalHistory = PipoGraph.recommendationFeedbackLog.removals(),
     ): List<NativeTrack> {
-        if (localTracks.isEmpty()) return if (allowOnline) onlineBackfill(intent, desired, artistScope, acceptsTrack = acceptsTrack) else emptyList()
+        suspend fun backfill() = onlineBackfill(intent, desired, artistScope, removals, acceptsTrack, useTextSignals)
+        if (localTracks.isEmpty()) return if (allowOnline) backfill() else emptyList()
         val behaviorEvents = runCatching { PipoGraph.behaviorLog.readAll() }.getOrDefault(emptyList())
         val unifiedTaste = PipoGraph.userTaste.snapshot(PipoGraph.library.peek())
         val behaviorPreference = unifiedTaste.behavior
@@ -500,6 +627,7 @@ class MusicResolver(
                 recentRecommendation = runCatching { PipoGraph.recommendationLog.recentContext() }.getOrNull(),
                 behaviorPreference = behaviorPreference,
                 userTaste = unifiedTaste,
+                removals = removals,
             ),
         )
         val ranked = rankedRaw
@@ -559,13 +687,13 @@ class MusicResolver(
             // 本地有少量命中仍需联网补齐；保留相同硬约束和艺人范围。
             localResult.isNotEmpty() && allowOnline ->
                 takeWithinArtistScope(
-                    tracks = mergeUnique(localResult, onlineBackfill(intent, desired, artistScope, acceptsTrack = acceptsTrack)),
+                    tracks = mergeRankedRecommendations(localResult, backfill(), intent, removals),
                     artistKeys = artistKeys,
                     artistScope = artistScope,
                     desired = desired,
                 )
             localResult.isNotEmpty() -> localResult
-            allowOnline -> onlineBackfill(intent, desired, artistScope, acceptsTrack = acceptsTrack)
+            allowOnline -> backfill()
             else -> emptyList()
         }
     }
@@ -581,6 +709,7 @@ class MusicResolver(
             intent.aiMainStyles.isNotEmpty() ||
             intent.softEnergy != "any"
         if (!hasSemanticNeed) return null
+        PipoGraph.embeddingStore.awaitLoaded()
         val hasIndexedVectors = runCatching { PipoGraph.embeddingStore.count() > 0 }.getOrDefault(false)
         if (!hasIndexedVectors) return null
         return runCatching { PipoGraph.embeddingIndexer.embedQuery(query) }.getOrNull()
@@ -590,7 +719,9 @@ class MusicResolver(
         intent: PetIntent,
         desired: Int,
         artistScope: ArtistScope,
+        removals: RecommendationFeedbackLog.RemovalHistory,
         acceptsTrack: (NativeTrack) -> Boolean = { true },
+        useTextSignals: Boolean = true,
     ): List<NativeTrack> {
         val queries = buildSearchQueries(intent)
         val artistKeys = intent.hardArtists
@@ -608,7 +739,7 @@ class MusicResolver(
         // 搜索顺序误当智能排序，并可能被模板标题提前塞满池子。
         val poolTarget = maxOf(desired * 6, artistKeys.size * 8)
         val perQueryLimit = (poolTarget / queries.size.coerceAtLeast(1)).coerceIn(8, 20)
-        val allowFunctional = FunctionalMusicFilter.mentionsFunctional(
+        val allowFunctional = !useTextSignals || FunctionalMusicFilter.mentionsFunctional(
             listOf(intent.queryText) + intent.hardGenres + intent.musicHintsGenres +
                 intent.refStyles + intent.aiMainStyles,
         )
@@ -640,7 +771,7 @@ class MusicResolver(
                         continue
                     }
                     if (hardRejected.contains(track)) continue
-                    if (!FunctionalMusicFilter.acceptsCategory(track, intent.queryText)) continue
+                    if (useTextSignals && !FunctionalMusicFilter.acceptsCategory(track, intent.queryText)) continue
                     // 情绪词搜索的助眠/养生流水线内容不进候选（明确要纯音乐/点名歌手除外）。
                     if (!allowFunctional &&
                         FunctionalMusicFilter.isFunctional(track.title, track.artist) &&
@@ -671,6 +802,7 @@ class MusicResolver(
         val feedbackFiltered = filterContextFeedback(out, intent)
         val tasteReranked = rerankOnlineCandidates(
             interleaveArtists(feedbackFiltered), intent, maxOf(poolTarget, feedbackFiltered.size),
+            removals,
             minimumCount = desired,
             requiredArtists = if (artistScope == ArtistScope.Strict) artistKeys else emptyList(),
         ).filter(acceptsTrack)
@@ -699,6 +831,7 @@ class MusicResolver(
         tracks: List<NativeTrack>,
         intent: PetIntent,
         limit: Int,
+        removals: RecommendationFeedbackLog.RemovalHistory,
         minimumCount: Int = limit,
         requiredArtists: List<String> = emptyList(),
     ): List<NativeTrack> {
@@ -713,8 +846,9 @@ class MusicResolver(
             recentRecommendation = runCatching { PipoGraph.recommendationLog.recentContext() }.getOrNull(),
             behaviorPreference = behaviorPreference,
             userTaste = unifiedTaste,
+            removals = removals,
         )
-        fun rankAvailable(): List<NativeTrack> {
+        suspend fun rankAvailable(): List<NativeTrack> {
             val candidates = recallCandidates?.invoke(intent, tracks, null, recallLimit) ?: CandidateRecall.recall(
                 intent = intent,
                 library = tracks,
@@ -754,16 +888,32 @@ class MusicResolver(
             intent.refStyles.isNotEmpty() || intent.softEnergy != "any" ||
             intent.excludeGenres.isNotEmpty() || intent.excludeTags.isNotEmpty()
 
+    private fun autoSelectedTracks(goal: MusicGoal, tracks: List<NativeTrack>): List<NativeTrack> {
+        if (goal.selectionMode !in setOf(MusicSelectionMode.OpenRecommendation,
+                MusicSelectionMode.ArtistFocus, MusicSelectionMode.ContextualContinuation)) return emptyList()
+        val named = goal.primaryTracks + goal.mustInclude + listOfNotNull(goal.closer)
+        return tracks.filterNot { track ->
+            named.any { requirement ->
+                titleMatches(track.title, requirement.title) &&
+                    (requirement.artist.isNullOrBlank() || exactArtistMatchesAny(track.artist, listOf(requirement.artist)))
+            }
+        }
+    }
+
+    /** The user may change a preference between drafting the queue and committing it. */
+    fun conflictsWithArtistPreference(goal: MusicGoal, tracks: List<NativeTrack>): Boolean {
+        val accepts = recommendationArtistFilter(goal, includeRequestedArtists = true)
+        return autoSelectedTracks(goal, tracks).any { !accepts(it) }
+    }
+
     /** AI 直接提交真实搜索 key 时，也必须通过与草稿、续播相同的选歌筛选。 */
     suspend fun rejectedRecommendationTracks(
         request: PlannedAction.PlayRequest,
         userText: String,
         tracks: List<NativeTrack>,
     ): List<NativeTrack> {
-        if (request.primaryGoal.selectionMode !in setOf(
-                MusicSelectionMode.OpenRecommendation, MusicSelectionMode.ArtistFocus,
-                MusicSelectionMode.ContextualContinuation,
-            )) return emptyList()
+        val recommendations = autoSelectedTracks(request.primaryGoal, tracks)
+        if (recommendations.isEmpty()) return emptyList()
         val plan = MusicTurnPlan(
             turnId = "direct_selection_check",
             userText = userText,
@@ -771,27 +921,21 @@ class MusicResolver(
             plannerRaw = "tool_loop_direct_selection_check",
         )
         val intent = intentFor(request, plan, tracks)
-        if (!hasSemanticSelection(intent)) return emptyList()
-        // 用户明确指定的首曲/必含/收尾仍由原有目标、版本及顺序校验处理。
-        val named = request.primaryGoal.primaryTracks + request.primaryGoal.mustInclude +
-            listOfNotNull(request.primaryGoal.closer)
-        val recommendations = tracks.filterNot { track ->
-            named.any { requirement ->
-                titleMatches(track.title, requirement.title) &&
-                    (requirement.artist.isNullOrBlank() || exactArtistMatchesAny(track.artist, listOf(requirement.artist)))
-            }
-        }
-        // 提交校验只判定当前条件。近期播放、画像分数等排序偏好不能把有效选择判成失败。
+        val acceptsArtist = recommendationArtistFilter(request.primaryGoal, includeRequestedArtists = true)
+        val eligible = recommendations.filter(acceptsArtist)
+        if (eligible.isEmpty() || !hasSemanticSelection(intent)) return recommendations - eligible.toSet()
+        PipoGraph.trackSemanticStore.awaitLoaded()
+        // 画像分数和近期播放只影响排序，提交校验检查当前条件和明确的艺人排除。
         if (recallCandidates == null) {
-            val pending = recommendations.filter { PipoGraph.trackSemanticStore.get(it.id)?.sourceLlm != true }
+            val pending = eligible.filter { PipoGraph.trackSemanticStore.get(it.id)?.sourceLlm != true }
             withTimeoutOrNull(60_000L) {
                 for (batch in pending.chunked(16)) PipoGraph.semanticIndexer.indexSelectionCandidates(batch)
             }
         }
-        val accepted = recommendations
-            .filter { acceptsGoalConstraints(it, request, intent, userText, enforceCatalog = true, enforceSelectionProfile = true) }
+        val accepted = eligible
+            .filter { acceptsGoalConstraints(it, request, intent, "", enforceCatalog = true, enforceSelectionProfile = true, useTextSignals = false) }
             .mapTo(HashSet()) { TrackDedupe.songKey(it) }
-        return recommendations.filter { TrackDedupe.songKey(it) !in accepted }
+        return recommendations - eligible.filter { TrackDedupe.songKey(it) in accepted }.toSet()
     }
 
     private fun contextFeedbackFor(intent: PetIntent): RecommendationFeedbackLog.RejectedContext =
@@ -844,6 +988,7 @@ class MusicResolver(
         input: AgentTurnInput,
     ): ContinuousQueueSource? {
         if (action.mode == PlayMode.InsertNext) return null
+        PipoGraph.trackSemanticStore.awaitLoaded()
         val localTracks = scopedTracksFor(action.primaryGoal.playlistName, loadLocalTracks())
         return continuousSourceFor(action, plan, input, localTracks, action.primaryGoal.playlistName.isBlank())
     }
@@ -874,7 +1019,7 @@ class MusicResolver(
             .filter { it.isNotBlank() }
         val artistScope = action.primaryGoal.artistScope
         if (action.primaryGoal.playlistName.isNotBlank()) {
-            val fetcher: suspend (Set<Long>) -> List<NativeTrack> = { excludeIds ->
+            return guardedContinuousSource(action, intent, artistKeys, plan.userText, plan.plannerRaw) { exclusions, accepts ->
                 val hardRejected = runCatching { PipoGraph.recommendationFeedbackLog.globallyRejected() }
                     .getOrDefault(RecommendationFeedbackLog.RejectedContext(emptySet(), emptySet()))
                 val scoped = applyArtistScope(
@@ -882,50 +1027,58 @@ class MusicResolver(
                     artistKeys = artistKeys,
                     artistScope = artistScope,
                 )
-                TrackDedupe.capSameTitle(scoped)
-                    .filter { track ->
-                        (track.neteaseId?.let { it !in excludeIds } ?: true) && !hardRejected.contains(track)
-                    }
-                    .take(12)
+                val eligible = scoped.filter { track ->
+                    !exclusions.excludes(track) && !hardRejected.contains(track) && accepts(track)
+                }
+                val ordered = PipoGraph.recommendationFeedbackLog.removals().deprioritize(eligible)
+                TrackDedupe.capSameTitle(ordered).take(CONTINUATION_WANT_COUNT)
             }
-            return guardedContinuousSource(action, intent, artistKeys, plan.userText, plan.plannerRaw, fetcher)
         }
-        val allowFunctional = FunctionalMusicFilter.mentionsFunctional(
+        val useTextSignals = !plan.plannerRaw.startsWith("tool_loop")
+        val allowFunctional = !useTextSignals || FunctionalMusicFilter.mentionsFunctional(
             listOf(intent.queryText, plan.userText) + intent.hardGenres + intent.musicHintsGenres +
                 intent.refStyles + intent.aiMainStyles,
         )
         val preferLatin = intent.hardLanguages.any { lang ->
             "英" in lang || lang.lowercase().startsWith("eng")
         }
-        val fetcher: suspend (Set<Long>) -> List<NativeTrack> = { excludeIds ->
-            val local = localContinuation(intent, input, localTracks, artistScope, excludeIds)
-            if (!allowOnline || (local.size >= CONTINUATION_WANT_COUNT &&
+        return guardedContinuousSource(action, intent, artistKeys, plan.userText, plan.plannerRaw) { exclusions, accepts ->
+            val enabled = repository.settings.value.searchProviderIds
+            val availableLocalTracks = localTracks.filter { track ->
+                !exclusions.excludes(track) &&
+                    (!multiProviderPlayback || track.musicSource?.providerId?.let { it in enabled } != false)
+            }
+            val removals = PipoGraph.recommendationFeedbackLog.removals()
+            val local = localContinuation(intent, input, availableLocalTracks, artistScope, accepts, removals)
+            if (!allowOnline || (!multiProviderPlayback && local.size >= CONTINUATION_WANT_COUNT &&
                     (artistScope != ArtistScope.Strict || coversArtists(local, artistKeys)))) {
                 local
             } else {
-                val haveKeys = local.mapTo(HashSet()) { TrackDedupe.songKey(it) }
-                val seedQueries = buildContinuationSearchQueries(intent).ifEmpty { listOf(plan.userText) }
-                val online = searchContinuation(
+                val seedQueries = buildContinuationSearchQueries(intent).ifEmpty {
+                    // 新用户直接点歌可能既无画像也无风格条件。首曲歌手只作搜索线索，不限定整组。
+                    listOfNotNull(input.currentTrack?.artist?.takeIf(String::isNotBlank))
+                }
+                val ranked = searchContinuation(
                     intent,
                     seedQueries,
                     artistScope,
                     artistKeys,
-                    excludeIds,
+                    exclusions,
                     allowFunctional,
                     preferLatin,
                     intent.catalogAnchors,
-                )
-                    .let { filterContextFeedback(it, intent) }
-                    .filter { TrackDedupe.songKey(it) !in haveKeys }
-                takeWithinArtistScope(
-                    tracks = local + online,
+                    accepts,
+                    removals,
+                    localCandidates = if (multiProviderPlayback) local else emptyList(),
+                ).let { filterContextFeedback(it, intent) }
+                if (multiProviderPlayback) ranked else takeWithinArtistScope(
+                    tracks = mergeRankedRecommendations(local, ranked, intent, removals),
                     artistKeys = artistKeys,
                     artistScope = artistScope,
                     desired = CONTINUATION_WANT_COUNT,
                 )
             }
         }
-        return guardedContinuousSource(action, intent, artistKeys, plan.userText, plan.plannerRaw, fetcher)
     }
 
     private fun guardedContinuousSource(
@@ -934,13 +1087,18 @@ class MusicResolver(
         artistKeys: List<String>,
         userRequest: String,
         plannerRaw: String,
-        fetcher: suspend (Set<Long>) -> List<NativeTrack>,
+        fetcher: suspend (QueueContinuationExclusions, (NativeTrack) -> Boolean) -> List<NativeTrack>,
     ): ContinuousQueueSource {
         val goal = action.primaryGoal
         val strictArtists = goal.artistScope == ArtistScope.Strict && artistKeys.isNotEmpty()
+        val acceptsArtist = recommendationArtistFilter(goal)
 
         fun accepts(track: NativeTrack): Boolean {
-            if (!acceptsGoalConstraints(track, action, intent, userRequest, enforceCatalog = true, enforceSelectionProfile = true)) return false
+            if (!acceptsArtist(track)) return false
+            if (!acceptsGoalConstraints(
+                    track, action, intent, userRequest, enforceCatalog = true, enforceSelectionProfile = true,
+                    useTextSignals = !plannerRaw.startsWith("tool_loop"),
+                )) return false
             if (strictArtists && !exactArtistMatchesAny(track.artist, artistKeys)) return false
             return true
         }
@@ -950,17 +1108,34 @@ class MusicResolver(
             acceptsTrack = ::accepts,
             // 前后台播放器都从 Main 调用续播；本地全库召回、排序和约束过滤
             // 必须离开播放器/UI 线程，不能让跳到队尾触发同步全库计算。
-            fetcher = { excludeIds ->
-                withContext(Dispatchers.Default) { fetcher(excludeIds).filter(::accepts) }
+            fetcher = { exclusions ->
+                withContext(Dispatchers.Default) { fetcher(exclusions, ::accepts) }
             },
-            startAutomatically = goal.continuationPolicy.mode !in setOf(ContinuationMode.Disabled, ContinuationMode.SingleLoop),
-            repeatCurrentTrack = goal.continuationPolicy.mode == ContinuationMode.SingleLoop,
+            startAutomatically = goal.continuationPolicy.startsAutomatically,
+            repeatCurrentTrack = goal.continuationPolicy.repeatsCurrentTrack,
             continuationSnapshot = AiQueueContinuationSnapshot(
                 goal = goal,
                 userText = userRequest,
                 plannerRaw = plannerRaw,
             ),
         )
+    }
+
+    private fun recommendationArtistFilter(
+        goal: MusicGoal,
+        includeRequestedArtists: Boolean = false,
+    ): (NativeTrack) -> Boolean {
+        if (goal.playlistName.isNotBlank() || goal.catalogConstraint.isActive) return { true }
+        // 搜索 seed、当前曲风和相似参考均不构成点名艺人。
+        val namesPrimaryArtists = when (goal.selectionMode) {
+            MusicSelectionMode.ArtistFocus -> true
+            MusicSelectionMode.Unknown -> goal.referenceContext == ReferenceContext.None && !goal.useCurrentStyleAnchor
+            else -> false
+        }
+        val primaryArtists = goal.primaryArtists
+            .takeIf { namesPrimaryArtists && goal.artistScope != ArtistScope.Similar }.orEmpty()
+        val requestedArtists = if (includeRequestedArtists) primaryArtists + goal.includeArtists else primaryArtists
+        return { track -> !PipoGraph.userTaste.dislikesArtist(track.artist, requestedArtists) }
     }
 
     private fun acceptsGoalConstraints(
@@ -970,10 +1145,11 @@ class MusicResolver(
         userRequest: String,
         enforceCatalog: Boolean,
         enforceSelectionProfile: Boolean = false,
+        useTextSignals: Boolean = true,
     ): Boolean {
         val goal = action.primaryGoal
         val excludedTerms = mergeTextHints(intent.avoidWords, intent.excludeTags, intent.aiAvoidStyles)
-        if (!FunctionalMusicFilter.acceptsCategory(track, userRequest)) return false
+        if (useTextSignals && !FunctionalMusicFilter.acceptsCategory(track, userRequest)) return false
         if (goal.hardLanguages.isNotEmpty() &&
             constraintScorer.hardLanguageEvidence(track, goal.hardLanguages) == ConstraintEvidence.Mismatch
         ) return false
@@ -1016,20 +1192,20 @@ class MusicResolver(
         input: AgentTurnInput,
         localTracks: List<NativeTrack>,
         artistScope: ArtistScope,
-        excludeIds: Set<Long>,
+        accepts: (NativeTrack) -> Boolean,
+        removals: RecommendationFeedbackLog.RemovalHistory,
     ): List<NativeTrack> {
         if (localTracks.isEmpty()) return emptyList()
-        val rankedPool = rankForIntent(
+        val eligible = rankForIntent(
             intent = intent,
             input = input,
             localTracks = localTracks,
             desired = CONTINUATION_LOCAL_POOL_COUNT,
             artistScope = artistScope,
             allowOnline = false,
+            acceptsTrack = accepts,
+            removals = removals,
         )
-        val eligible = rankedPool.filter { track ->
-            track.neteaseId?.let { it !in excludeIds } ?: true
-        }
         val artistKeys = intent.hardArtists
             .map(CommandTextSignals::normalizeForMatch)
             .filter { it.isNotBlank() }
@@ -1050,8 +1226,8 @@ class MusicResolver(
             fields = mapOf(
                 "query" to intent.queryText.take(80),
                 "languages" to intent.hardLanguages.joinToString(","),
-                "rankedPoolCount" to rankedPool.size,
-                "eligibleCount" to eligible.size,
+                "availableCount" to localTracks.size,
+                "rankedPoolCount" to eligible.size,
                 "selectedCount" to sampled.size,
             ),
         )
@@ -1110,10 +1286,13 @@ class MusicResolver(
         seedQueries: List<String>,
         artistScope: ArtistScope,
         artistKeys: List<String>,
-        excludeIds: Set<Long>,
+        exclusions: QueueContinuationExclusions,
         allowFunctional: Boolean,
         preferLatin: Boolean,
         catalogAnchors: List<String>,
+        accepts: (NativeTrack) -> Boolean,
+        removals: RecommendationFeedbackLog.RemovalHistory,
+        localCandidates: List<NativeTrack>,
     ): List<NativeTrack> {
         val out = ArrayList<NativeTrack>()
         val seen = HashSet<String>()
@@ -1126,9 +1305,9 @@ class MusicResolver(
             if (out.size >= poolTarget &&
                 (artistScope != ArtistScope.Strict || coversArtists(out, artistKeys))) break
             val hitsPerQuery = try {
-                searchBatch(batch, limit = CONTINUATION_SEARCH_LIMIT)
+                searchBatch(batch, limit = CONTINUATION_SEARCH_LIMIT, forContinuation = true)
             } catch (error: MusicSearchException) {
-                if (!searchedSuccessfully) throw error
+                if (!searchedSuccessfully && localCandidates.isEmpty()) throw error
                 break
             }
             searchedSuccessfully = true
@@ -1142,8 +1321,7 @@ class MusicResolver(
                 }
                 var acceptedForQuery = 0
                 for (track in scopedHits) {
-                    val id = track.neteaseId
-                    if (id != null && id in excludeIds) continue
+                    if (exclusions.excludes(track)) continue
                     if (catalogAnchors.isNotEmpty() &&
                         !CatalogConstraintMatcher.matches(track, catalogAnchors)
                     ) {
@@ -1166,6 +1344,9 @@ class MusicResolver(
                 }
             }
         }
+        if (out.isEmpty()) return localCandidates
+        // Include saved songs in the same ranking pass instead of filling the queue with them first.
+        if (localCandidates.isNotEmpty()) out.addAll(0, localCandidates)
         // 英文意图的电台：拉丁字面的结果优先（中文流行/功能性内容沉底），稳定分区不打乱组内顺序。
         if (preferLatin) {
             val (latin, other) = out.partition { titleMostlyLatin(it) }
@@ -1177,16 +1358,18 @@ class MusicResolver(
             interleaveArtists(filterContextFeedback(TrackDedupe.dedupe(out), intent)),
             intent,
             maxOf(poolTarget, out.size),
+            removals,
             minimumCount = CONTINUATION_WANT_COUNT,
             requiredArtists = if (artistScope == ArtistScope.Strict) artistKeys else emptyList(),
         )
-        val ordered = if (artistScope == ArtistScope.Similar) diversifyByArtist(deduped) else deduped
+        val eligible = deduped.filter(accepts)
+        val ordered = if (artistScope == ArtistScope.Similar) diversifyByArtist(eligible) else eligible
         return takeWithinArtistScope(
             tracks = TrackDedupe.capRecommendationTitleFamily(demoteRecentlyRecommended(ordered)),
             artistKeys = artistKeys,
             artistScope = artistScope,
             desired = CONTINUATION_WANT_COUNT,
-        )
+        ).ifEmpty { localCandidates }
     }
 
     private suspend fun buildContinuationSearchQueries(intent: PetIntent): List<String> {
@@ -1268,6 +1451,33 @@ class MusicResolver(
         return out
     }
 
+    // 保留各来源既有排序，只在两个队首之间比较删歌偏好。本地与在线分值不直接混用。
+    private fun mergeRankedRecommendations(
+        local: List<NativeTrack>,
+        online: List<NativeTrack>,
+        intent: PetIntent,
+        removals: RecommendationFeedbackLog.RemovalHistory,
+    ): List<NativeTrack> {
+        val seen = HashSet<String>()
+        val primary = local.filter { seen.add(TrackDedupe.songKey(it)) }
+        val supplemental = online.filter { seen.add(TrackDedupe.songKey(it)) }
+        val namedTitles = (intent.hardTracks + intent.textTracks).map(TrackDedupe::normalizeTitle)
+            .filterTo(HashSet()) { it.isNotEmpty() }
+        fun penalty(track: NativeTrack): Double =
+            if (namedTitles.isNotEmpty() && TrackDedupe.normalizeTitle(track.title) in namedTitles) 0.0
+            else removals.penalty(track)
+        return buildList {
+            var nextLocal = 0
+            var nextOnline = 0
+            while (nextLocal < primary.size && nextOnline < supplemental.size) {
+                if (penalty(primary[nextLocal]) <= penalty(supplemental[nextOnline])) add(primary[nextLocal++])
+                else add(supplemental[nextOnline++])
+            }
+            addAll(primary.drop(nextLocal))
+            addAll(supplemental.drop(nextOnline))
+        }
+    }
+
     private suspend fun resolveIncludedArtistTracks(
         includeArtists: List<String>,
         ranked: List<NativeTrack>,
@@ -1275,32 +1485,40 @@ class MusicResolver(
         allowOnline: Boolean,
         reservedTracks: List<NativeTrack>,
         acceptsTrack: (NativeTrack) -> Boolean,
+        removals: RecommendationFeedbackLog.RemovalHistory,
     ): List<NativeTrack> {
         if (includeArtists.isEmpty()) return emptyList()
         val resolver = ArtistResolver(scopedTracks)
         val canonical = canonicalArtists(includeArtists, resolver).ifEmpty { includeArtists }
         val out = ArrayList<NativeTrack>()
         val seen = HashSet<String>()
-        val localPool = ranked + scopedTracks
+        val rankedIds = ranked.mapTo(HashSet(), NativeTrack::id)
         var searchedSuccessfully = false
         var searchUnavailable = false
         for (artist in canonical) {
             val key = CommandTextSignals.normalizeForMatch(artist)
             if (key.isBlank()) continue
             if (reservedTracks.any { artistMatchesAny(it.artist, listOf(key)) }) continue
-            val local = localPool.firstOrNull { track ->
+            fun eligible(track: NativeTrack): Boolean =
                 TrackDedupe.songKey(track) !in seen &&
                     artistMatchesAny(track.artist, listOf(key)) &&
                     acceptsTrack(track)
+            var local = ranked.firstOrNull(::eligible)
+            var bestPenalty = local?.let(removals::penalty) ?: Double.POSITIVE_INFINITY
+            if (bestPenalty > 0.0) {
+                for (track in scopedTracks) {
+                    if (track.id in rankedIds || !eligible(track)) continue
+                    val penalty = removals.penalty(track)
+                    if (penalty >= bestPenalty) continue
+                    local = track
+                    bestPenalty = penalty
+                    if (penalty == 0.0) break
+                }
             }
             val picked = local ?: if (allowOnline && !searchUnavailable) {
                 try {
                     searchCandidates(artist, limit = 12).also { searchedSuccessfully = true }
-                        .firstOrNull { track ->
-                            artistMatchesAny(track.artist, listOf(key)) &&
-                                TrackDedupe.songKey(track) !in seen &&
-                                acceptsTrack(track)
-                        }
+                        .asSequence().filter(::eligible).minByOrNull(removals::penalty)
                 } catch (error: MusicSearchException) {
                     if (!searchedSuccessfully && out.isEmpty()) throw error
                     searchUnavailable = true
@@ -1555,14 +1773,7 @@ class MusicResolver(
     }
 
     private fun artistMatchesAny(actualRaw: String, artistKeys: List<String>): Boolean =
-        actualRaw.split("/", "&", ",", "、")
-            .map(ArtistResolver::identityKey)
-            .filter { it.isNotBlank() }
-            .any { actual ->
-                artistKeys.any { expected ->
-                    actual == ArtistResolver.identityKey(expected)
-                }
-            }
+        ArtistResolver.matchesAnyCredit(actualRaw, artistKeys)
 
     private fun exactArtistMatchesAny(actualRaw: String, artistKeys: List<String>): Boolean =
         artistMatchesAny(actualRaw, artistKeys)

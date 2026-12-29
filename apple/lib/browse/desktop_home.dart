@@ -4,7 +4,13 @@ extension _DesktopHome on _HomePageState {
   Widget _desktopHome(BoxConstraints bounds) {
     final inset = (bounds.maxWidth * .025).clamp(12.0, 36.0);
     final lead = _tracks.firstOrNull;
-    final bottom = app.current == null
+    final safe = _phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+    final left = _phone ? safe.left + inset : desktopRailWidth + inset;
+    final right = safe.right + inset;
+    final top = _phone ? safe.top + 50 : 0.0;
+    final bottom = _phone
+        ? phoneFooterHeight(context, app) + 9
+        : app.current == null
         ? 14.0
         : desktopDockExtent(bounds.maxWidth - desktopRailWidth) + 7;
     final old = _latestGrid;
@@ -19,6 +25,7 @@ extension _DesktopHome on _HomePageState {
         : _WallGrid(
             bounds.biggest,
             desktop: true,
+            phone: _phone,
             origin: _wallOrigin,
             previousOrigin: _previousOrigin,
           );
@@ -42,9 +49,10 @@ extension _DesktopHome on _HomePageState {
               if (lead == null)
                 Padding(
                   padding: EdgeInsets.fromLTRB(
-                    desktopRailWidth + inset,
-                    _refreshError == null && _dismissed == null ? 24 : 94,
-                    inset,
+                    left,
+                    top +
+                        (_refreshError == null && _dismissed == null ? 24 : 94),
+                    right,
                     bottom,
                   ),
                   child: _emptyDesktopHome(),
@@ -71,25 +79,64 @@ extension _DesktopHome on _HomePageState {
                 ),
                 Padding(
                   padding: EdgeInsets.fromLTRB(
-                    desktopRailWidth + inset,
-                    30,
-                    inset,
+                    left,
+                    _phone ? top : 30,
+                    right,
                     bottom + 44,
                   ),
                   child: _desktopSleeves(),
                 ),
               ],
+              if (_phone) ...[
+                const IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color(0xeb0b1025),
+                          Color(0x000b1025),
+                          Color(0x000b1025),
+                          Color(0xf5090e24),
+                        ],
+                        stops: [0, .24, .61, 1],
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: left + 6,
+                  right: right,
+                  top: safe.top,
+                  child: Row(
+                    children: [
+                      SvgPicture.asset(
+                        'assets/pipo_vinyl_icon.svg',
+                        width: 29,
+                        height: 29,
+                        colorFilter: const ColorFilter.mode(
+                          DesktopPalette.paper,
+                          BlendMode.srcIn,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text('Pipo', style: DesktopPalette.heading(31)),
+                      ),
+                      phoneSettingsButton(app),
+                    ],
+                  ),
+                ),
+              ],
               ?_extracted,
               if (_dismissed != null || _refreshError != null)
                 Positioned(
-                  top: 34,
-                  left: desktopRailWidth + inset,
+                  top: _phone ? top : 34,
+                  left: left,
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
-                      maxWidth: math.min(
-                        420,
-                        bounds.maxWidth - desktopRailWidth - 2 * inset,
-                      ),
+                      maxWidth: math.min(420, bounds.maxWidth - left - right),
                     ),
                     child: _desktopNotices(),
                   ),
@@ -97,8 +144,8 @@ extension _DesktopHome on _HomePageState {
               if (lead != null)
                 Positioned(
                   bottom: bottom,
-                  left: desktopRailWidth + inset,
-                  right: inset,
+                  left: left,
+                  right: right,
                   child: _desktopWallActions(lead, grid),
                 ),
             ],
@@ -355,7 +402,7 @@ extension _DesktopHome on _HomePageState {
     builder: (context, bounds) {
       final count = _tracks.length;
       const gap = 14.0;
-      final visible = math.min(count, 4);
+      final visible = math.min(count, _phone ? 2 : 4);
       final side = math
           .min(
             bounds.maxHeight * .76,
@@ -448,6 +495,44 @@ extension _DesktopHome on _HomePageState {
           final VoidCallback? openMenu = _selecting
               ? null
               : () => _more(actionsTrack);
+          if (_phone) {
+            return Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              spacing: 10,
+              children: [
+                if (app.accounts.isEmpty)
+                  _toolbarButton(
+                    Icons.login_rounded,
+                    '登录',
+                    () => app.go(PageId.login),
+                    glass: true,
+                  ),
+                if (_refreshError == null)
+                  DecoratedBox(
+                    decoration: const ShapeDecoration(
+                      color: Color(0xda141a30),
+                      shape: StadiumBorder(
+                        side: BorderSide(color: DesktopPalette.line, width: .6),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                      child: _refreshButton(),
+                    ),
+                  ),
+                _playButton(
+                  _selecting
+                      ? null
+                      : () => _playTile(
+                          lead,
+                          grid == null ? null : _wallCellFor(grid, lead),
+                        ),
+                  size: 44,
+                  label: '播放本批推荐',
+                ),
+              ],
+            );
+          }
           return Row(
             spacing: 6,
             children: [

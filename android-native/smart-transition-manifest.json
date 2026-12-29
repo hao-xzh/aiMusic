@@ -1,0 +1,247 @@
+{
+  "manifest_version": 3,
+  "manifest_kind": "execution_control",
+  "scope_id": "android-smart-transition",
+  "objective": "Android 智能切歌阶段0–3：过渡可听的真重叠默认路径、结构分析与后台补算、规划器+风格目录、渲染式节拍匹配；参考 Apple AutoMix/Spotify Automix，仅改 android-native。 普通播放默认保留原音，用户开启智能接歌时仅处理曲间过渡。",
+  "canonical_execution_manifest": "android-native/smart-transition-manifest.json",
+  "work_queue_status": "complete",
+  "source_index_ref": "docs/development/smart-transition-plan.md",
+  "items": [
+    {
+      "item_id": "P0-DECISION",
+      "title": "决策放宽：真重叠等功率交叉为默认路径，兜底公式，去一票否决与硬切回退",
+      "source_ref": "docs/development/smart-transition-plan.md#41-阶段-0让过渡听得见p0-decision--p0-fx--p0-coverage",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：默认真重叠、兜底时长、末声对齐、编排层不再判 NoMix；compileDebugKotlin 通过，真机听感待用户试听。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/SmartAutoMixer.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:04:24+08:00"
+    },
+    {
+      "item_id": "P0-FX",
+      "title": "双播放器低频交换滤波（TransitionFxProcessor + 交叉期间自动化）",
+      "source_ref": "docs/development/smart-transition-plan.md#41-阶段-0让过渡听得见p0-decision--p0-fx--p0-coverage",
+      "contract_ref": null,
+      "depends_on": [
+        "P0-DECISION"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：主/辅链挂 TransitionFxProcessor，交叉期出曲低通扫频、45–65% 低频交换，接管/取消复位；compileDebugKotlin 通过，听感待真机。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/TransitionFxProcessor.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:15:49+08:00"
+    },
+    {
+      "item_id": "P0-COVERAGE",
+      "title": "分析覆盖所有平台（非网易曲派生 id 送分析）",
+      "source_ref": "docs/development/smart-transition-plan.md#41-阶段-0让过渡听得见p0-decision--p0-fx--p0-coverage",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：AudioAnalysisIds 派生分析 id，播放预取与编排预备覆盖全平台；LibraryAnalysis 留给 P1-BACKFILL。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/AudioFeaturesStore.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:15:50+08:00"
+    },
+    {
+      "item_id": "P1-STRUCTURE",
+      "title": "Rust 结构分析模块（节拍/小节/乐句/chroma/调性/响度/人声/出入点候选）",
+      "source_ref": "docs/development/smart-transition-plan.md#42-阶段-1结构分析p1-structure--p1-store--p1-backfill",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：structure.rs（节拍DP/强拍/小节/段落novelty/乐句/KK调性/首末声）+ audio_get_structure 命令与版本化缓存；host cargo check 通过；NDK 交叉编译并入最终稳定批次；算法真机效果待诊断验证。",
+      "result_ref": "android-native/native-bridge/src/audio/structure.rs",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:28:42+08:00"
+    },
+    {
+      "item_id": "P1-STORE",
+      "title": "Kotlin 结构模型、持久缓存与歌词人声区间融合",
+      "source_ref": "docs/development/smart-transition-plan.md#42-阶段-1结构分析p1-structure--p1-store--p1-backfill",
+      "contract_ref": null,
+      "depends_on": [
+        "P1-STRUCTURE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：TrackStructure/LyricVocalMap/TrackStructureStore、audioGetStructure 共用串行分析调度、歌词加载写人声区间、队列预取补结构；compileDebugKotlin 通过。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/TrackStructure.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:34:57+08:00"
+    },
+    {
+      "item_id": "P1-BACKFILL",
+      "title": "结构分析后台补算（队列+资料库，全平台，限速可取消）",
+      "source_ref": "docs/development/smart-transition-plan.md#42-阶段-1结构分析p1-structure--p1-store--p1-backfill",
+      "contract_ref": null,
+      "depends_on": [
+        "P1-STORE",
+        "P0-COVERAGE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：队列预取在不计费网络下扩到 30 首（含结构）；LibraryAnalysis 重写为全平台特征+结构串行补算，TransitionAnalysisWorker 每日充电+WiFi 补 80 首；compileDebugKotlin 通过。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/TransitionAnalysisWorker.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:38:49+08:00"
+    },
+    {
+      "item_id": "P2-STYLES",
+      "title": "风格目录 JSON 与自动化求值器",
+      "source_ref": "docs/development/smart-transition-plan.md#43-阶段-2规划器--风格目录p2-styles--p2-planner--p2-integrate",
+      "contract_ref": null,
+      "depends_on": [
+        "P0-FX"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：assets/transition_styles.json 7 种风格（3 实时+4 渲染）与 TransitionStyles.kt 解析/分段曲线求值；compileDebugKotlin 通过。",
+      "result_ref": "android-native/app/src/main/assets/transition_styles.json",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:45:42+08:00"
+    },
+    {
+      "item_id": "P2-PLANNER",
+      "title": "TransitionPlanner：出入段候选、兼容评分、风格选择、降级梯",
+      "source_ref": "docs/development/smart-transition-plan.md#43-阶段-2规划器--风格目录p2-styles--p2-planner--p2-integrate",
+      "contract_ref": null,
+      "depends_on": [
+        "P1-STORE",
+        "P2-STYLES"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：TransitionPlanner（出入点候选×风格×小节；和声/衔接chroma、Camelot、歌词人声、跳过代价、像下一句、乐句对齐、响度、节拍、去重/反馈），按执行模式限长；compileDebugKotlin 通过。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/transition/TransitionPlanner.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:49:34+08:00"
+    },
+    {
+      "item_id": "P2-INTEGRATE",
+      "title": "规划器接入 SmartAutoMixer/CrossfadeController 执行与诊断",
+      "source_ref": "docs/development/smart-transition-plan.md#43-阶段-2规划器--风格目录p2-styles--p2-planner--p2-integrate",
+      "contract_ref": null,
+      "depends_on": [
+        "P2-PLANNER",
+        "P0-DECISION"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：处理器加 input/dry/拍同步回声；CrossfadeController 风格驱动+显式出段起点+风格交接时刻；SmartAutoMixer 接规划器（结构可信时）、结构网格对相位、风格去重与跳过反馈；compileDebugKotlin 通过，听感待真机。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/SmartAutoMixer.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T17:59:41+08:00"
+    },
+    {
+      "item_id": "P3-ENGINE",
+      "title": "渲染接入引擎定案（读 Media3 1.5.1 源码：内容替换 vs 队列拼接）",
+      "source_ref": "docs/development/smart-transition-plan.md#44-阶段-3渲染式节拍匹配p3-engine--p3-render--p3-splice--p3-beatmatch",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已定案：渲染桥接片段由辅播放器播放、两端相同内容交接；依据 Media3 1.5.1 源码事实写入设计文档 §4.4。",
+      "result_ref": "docs/development/smart-transition-plan.md#44-阶段-3渲染式节拍匹配p3-engine--p3-render--p3-splice--p3-beatmatch",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T18:04:15+08:00"
+    },
+    {
+      "item_id": "P3-RENDER",
+      "title": "Rust 过渡片段渲染器（解码、时间拉伸、自动化 FX、等功率）",
+      "source_ref": "docs/development/smart-transition-plan.md#44-阶段-3渲染式节拍匹配p3-engine--p3-render--p3-splice--p3-beatmatch",
+      "contract_ref": null,
+      "depends_on": [
+        "P1-STRUCTURE",
+        "P2-STYLES",
+        "P3-ENGINE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：render.rs（按裁剪决定gapless的立体声分段解码、局部拍网格回归校准速度比、速度=1恒等的WSOLA、input/LP/HP/dry/回声/Freeverb/增益自动化、段内限幅、WAV）+ audio_render_transition 命令与哈希缓存；host cargo check 通过。",
+      "result_ref": "android-native/native-bridge/src/audio/render.rs",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T18:13:02+08:00"
+    },
+    {
+      "item_id": "P3-SPLICE",
+      "title": "主播放器渲染片段接入（采样级替换、取消/seek 回退、诊断自检）",
+      "source_ref": "docs/development/smart-transition-plan.md#44-阶段-3渲染式节拍匹配p3-engine--p3-render--p3-splice--p3-beatmatch",
+      "contract_ref": null,
+      "depends_on": [
+        "P3-RENDER",
+        "P2-INTEGRATE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：bridge audioRenderTransition、SmartAutoMixer 双方案规划+后台渲染+就绪切换、CrossfadeController 渲染模式（导入段≤12ms校准后150ms交接、尾段复用接管）；compileDebugKotlin 通过，真机待验。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/CrossfadeController.kt",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T18:20:21+08:00"
+    },
+    {
+      "item_id": "P3-BEATMATCH",
+      "title": "节拍匹配风格端到端启用与发布包构建",
+      "source_ref": "docs/development/smart-transition-plan.md#44-阶段-3渲染式节拍匹配p3-engine--p3-render--p3-splice--p3-beatmatch",
+      "contract_ref": null,
+      "depends_on": [
+        "P3-SPLICE",
+        "P1-BACKFILL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成：规划器在渲染可用时启用节拍匹配风格；cargo ndk 三 ABI 重编、assembleRelease 产出签名 APK（0.4.11/40，apksigner 校验通过）；真机试听由用户完成。",
+      "result_ref": "android-native/app/build/outputs/apk/release/app-release.apk",
+      "audit_ref": null,
+      "updated_at": "2026-10-26T18:28:43+08:00"
+    },
+    {
+      "item_id": "ORIGINAL-OUTPUT",
+      "title": "普通曲目原音输出与设备适配",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/PipoPlaybackService.kt",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成源码与 Debug Kotlin 编译。普通曲目使用原始增益、完整首尾和高精度 PCM；Android 14+ USB 尝试匹配设备公布的规格。DAC 端实际输出待真机核验。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/PipoPlaybackService.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-04T10:49:44+08:00"
+    },
+    {
+      "item_id": "ORIGINAL-HANDOFF",
+      "title": "普通智能接歌后接回原始音源",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/SmartAutoMixer.kt",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已完成源码与 Debug Kotlin 编译。普通智能接歌在原始曲目之间实时淡变，交接后按已播源位置继续。专用 DJ 与 Mixtape 保留预渲染。接缝听感待真机核验。",
+      "result_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback/SmartAutoMixer.kt",
+      "audit_ref": null,
+      "updated_at": "2026-12-04T10:49:44+08:00"
+    }
+  ],
+  "updated_at": "2026-12-04T10:49:44+08:00"
+}

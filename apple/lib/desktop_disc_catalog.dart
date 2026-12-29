@@ -240,61 +240,80 @@ class DiscIndexHeader extends StatelessWidget {
   final List<Widget> actions;
 
   @override
-  Widget build(BuildContext context) => Container(
-    height: 54,
-    margin: const EdgeInsets.fromLTRB(16, 0, 12, 4),
-    decoration: const BoxDecoration(
-      border: Border(
-        bottom: BorderSide(width: .65, color: DesktopPalette.line),
+  Widget build(BuildContext context) {
+    final phone = phoneLayout(context);
+    final heading = Text(
+      title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(
+        color: discInk,
+        fontSize: 16,
+        fontWeight: FontWeight.w600,
+        letterSpacing: .5,
       ),
-    ),
-    child: Row(
-      children: [
-        const Icon(
-          Icons.queue_music_rounded,
-          size: 21,
-          color: DesktopPalette.gold,
+    );
+    final total = Text(
+      '$count 首',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(
+        color: DesktopPalette.muted,
+        fontSize: 12,
+        fontFeatures: [ui.FontFeature.tabularFigures()],
+      ),
+    );
+    return Container(
+      constraints: phone
+          ? const BoxConstraints(minHeight: 54)
+          : const BoxConstraints.tightFor(height: 54),
+      margin: const EdgeInsets.fromLTRB(16, 0, 12, 4),
+      decoration: const BoxDecoration(
+        border: Border(
+          bottom: BorderSide(width: .65, color: DesktopPalette.line),
         ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Row(
-            children: [
-              Flexible(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: discInk,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: .5,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 9),
-              Text(
-                '$count 首',
-                style: const TextStyle(
-                  color: DesktopPalette.muted,
-                  fontSize: 12,
-                  fontFeatures: [ui.FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.queue_music_rounded,
+            size: 21,
+            color: DesktopPalette.gold,
           ),
-        ),
-        ...actions,
-      ],
-    ),
-  );
+          const SizedBox(width: 8),
+          Expanded(
+            child: phone
+                ? Wrap(
+                    spacing: 9,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [heading, total],
+                  )
+                : Row(
+                    children: [
+                      Flexible(child: heading),
+                      const SizedBox(width: 9),
+                      total,
+                    ],
+                  ),
+          ),
+          ...actions,
+        ],
+      ),
+    );
+  }
 }
 
 /// Metadata stays on a stable plane outside the projected disc.
 class DiscInfo extends StatelessWidget {
-  const DiscInfo(this.track, {super.key, this.compact = false, this.end});
+  const DiscInfo(
+    this.track, {
+    super.key,
+    this.compact = false,
+    this.inlineMetadata = false,
+    this.end,
+  });
   final Track track;
-  final bool compact;
+  final bool compact, inlineMetadata;
   final Widget? end;
 
   @override
@@ -355,9 +374,22 @@ class DiscInfo extends StatelessWidget {
           ],
         ),
         SizedBox(height: compact ? 3 : 6),
-        if (track.artist.isNotEmpty) row('歌手', track.artist),
-        if (duration.isNotEmpty) row('时长', duration),
-        if (track.album.isNotEmpty) row('专辑', track.album),
+        if (inlineMetadata)
+          Text(
+            [
+              if (track.artist.isNotEmpty) track.artist,
+              if (track.album.isNotEmpty) track.album,
+              if (duration.isNotEmpty) duration,
+            ].join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: discInk, fontSize: 12, height: 1.19),
+          )
+        else ...[
+          if (track.artist.isNotEmpty) row('歌手', track.artist),
+          if (duration.isNotEmpty) row('时长', duration),
+          if (track.album.isNotEmpty) row('专辑', track.album),
+        ],
       ],
     );
   }
@@ -391,7 +423,9 @@ class _DiscIndexRowState extends State<DiscIndexRow> {
     final selected = widget.selected;
     final showActions =
         widget.actions != null &&
-        (inspect || MediaQuery.accessibleNavigationOf(context));
+        (inspect ||
+            phoneLayout(context) ||
+            MediaQuery.accessibleNavigationOf(context));
     final tone = selected ? DesktopPalette.gold : discInk;
     const corners = BorderRadius.all(Radius.circular(11));
     final time = discDuration(track);

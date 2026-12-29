@@ -1,0 +1,5 @@
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+*.ico binary
+windows/windows_audio.patch text eol=lf

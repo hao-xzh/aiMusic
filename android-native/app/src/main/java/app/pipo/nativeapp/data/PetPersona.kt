@@ -14,17 +14,17 @@ enum class PetPersona(
     val description: String,
     val greetingSystemPrompt: String,
 ) {
-    TOXIC(
-        id = "toxic",
-        label = "毒舌",
-        description = "嘴欠但懂歌，像熟人 DJ",
-        greetingSystemPrompt = TOXIC_GREETING_SYSTEM,
-    ),
     FRIENDLY(
         id = "friendly",
         label = "亲和",
         description = "温和会接情绪，陪你听",
         greetingSystemPrompt = FRIENDLY_GREETING_SYSTEM,
+    ),
+    TOXIC(
+        id = "toxic",
+        label = "毒舌",
+        description = "嘴欠但懂歌，像熟人 DJ",
+        greetingSystemPrompt = TOXIC_GREETING_SYSTEM,
     ),
     COLD(
         id = "cold",
@@ -46,7 +46,7 @@ enum class PetPersona(
     );
 
     companion object {
-        val DEFAULT: PetPersona = TOXIC
+        val DEFAULT: PetPersona = FRIENDLY
         fun fromId(id: String?): PetPersona =
             entries.firstOrNull { it.id == id } ?: DEFAULT
     }

@@ -1,5 +1,6 @@
 package app.pipo.nativeapp.playback
 
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -9,12 +10,18 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import app.pipo.nativeapp.DiagnosticsLogStore
+import app.pipo.nativeapp.data.RenderedTransition
 import app.pipo.nativeapp.playback.orchestrator.TransitionMode
 import app.pipo.nativeapp.playback.orchestrator.TransitionResult
-import kotlin.math.cos
+import app.pipo.nativeapp.playback.transition.FxParam
+import app.pipo.nativeapp.playback.transition.TransitionStyle
+import java.io.File
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToLong
-import kotlin.math.sin
 
 /**
  * 实时双 player crossfade(阶段2,**seek 接管版**)。对标 Apple Music:对该叠加的歌对做真·叠加,
@@ -32,13 +39,22 @@ import kotlin.math.sin
 @UnstableApi
 internal class CrossfadeController(
     private val mainPlayer: ExoPlayer,
-    private val auxPlayer: ExoPlayer,
+    private val auxiliary: Lazy<ExoPlayer>,
     private val auxGain: PlaybackGain,
+    private val mainFx: TransitionFxState,
+    private val auxFx: TransitionFxState,
     private val onResult: (TransitionResult) -> Unit = {},
+    /** 跨进程保存本机 seek→出声滞后：每次装包/重启后的第一次接歌也能一次落准。 */
+    private val seekLagPrefs: android.content.SharedPreferences? = null,
 ) {
+    private val auxPlayer: ExoPlayer by auxiliary
     private val handler = Handler(Looper.getMainLooper())
     private var active: Active? = null
     private var expectedMainSeek: ExpectedSeek? = null
+    /** 兜底音量渐变的代号：新的过渡或新的渐变开始后，旧渐变自动作废。 */
+    private var rampGeneration = 0
+    /** 兜底渐变进行中时主播放器的目标音量：新一轮过渡打断渐变时以它为基准，不读到一半的音量。 */
+    private var rampTargetMainVolume: Float? = null
 
     private data class ExpectedSeek(
         val mediaId: String,
@@ -48,8 +64,12 @@ internal class CrossfadeController(
     )
 
     val isRunning: Boolean get() = active != null
+    val isNormalPlayback: Boolean get() = active?.normalPlayback == true
+    /** 实时过渡已让下一首出声（淡变开始、辅播放器已起播或已进入接管）：此时拼接不能再接手这一对。 */
+    val isAudible: Boolean
+        get() = active?.let { it.fadeStartedAtMs != null || it.auxStartedAtMs != null || it.takingOver } == true
     val hasActiveAuxPlayback: Boolean
-        get() = auxPlayer.isPlaying
+        get() = auxiliary.isInitialized() && auxPlayer.isPlaying
 
     private data class PlaybackSignature(
         val mediaId: String,
@@ -84,6 +104,16 @@ internal class CrossfadeController(
         val beatAlignment: BeatPhaseAlignment?,
         /** 主队列里 next 条目的头裁剪量（源坐标）：接管 seek 前必须换算，否则跳位。 */
         val nextItemClipStartMs: Long = 0L,
+        /** 上一首未裁掉的尾静音：重叠在末声处结束，接管时直接跳过这段。 */
+        val outgoingTailTrimMs: Long = 0L,
+        val style: TransitionStyle,
+        val handoffT: Float,
+        val normalPlayback: Boolean,
+        /** 渲染模式：辅播放器播放预渲染桥接片段，两端在相同内容上交接。 */
+        val rendered: RenderedTransition? = null,
+        /** 音色保护：上一首人声可闻到的进度 / 下一首人声从哪个进度起可闻；null = 不保护。 */
+        val outgoingVocalUntilT: Float? = null,
+        val incomingVocalFromT: Float? = null,
         var auxReadyDelayMs: Long? = null,
         var fadeStartedAtMs: Long? = null,
         var effectiveCrossfadeMs: Long? = null,
@@ -101,7 +131,51 @@ internal class CrossfadeController(
         var handoffSpeed: Float = beatmatchSpeed,
         var beatPhaseTracking: Boolean = beatAlignment != null,
         var lastAudibleNextSourceMs: Long? = null,
+        var fadeAuxPositionMs: Long = 0L,
+        var fadeRemainingMs: Float = 0f,
+        var auxFailure: AuxFailure? = null,
+        /** 主播放器 seek 后到真正出声有固定滞后：接管目标按实测偏差自适应提前。 */
+        var handoffLeadMs: Long = HANDOFF_SEEK_LEAD_MS,
+        /** 接管/导入交接时被对齐的那一侧开始出声的时刻：之后要等位置上报稳定才测偏差。 */
+        var alignPlayingSinceMs: Long? = null,
+        /** 起播确认：位置真正开始走动才算出声（输出起播期间位置冻结）。 */
+        var alignStartPositionMs: Long = -1L,
+        var alignWaitingSinceMs: Long? = null,
+        /** 本次 seek 后是否已用首个稳定偏差更新过 seek 滞后估计。 */
+        var seekLagSampled: Boolean = false,
+        /** 起播等待超时才放行（位置其实没走）：这次测量不可信，不学习滞后。 */
+        var alignStartedByTimeout: Boolean = false,
+        /** 交接中最近一次内部 seek 的时刻：就绪超时从它算起。 */
+        var lastInternalSeekAtMs: Long = 0L,
+        /** B 卡住/播完后已静音 B、改由主播放器追到冻结点再出声；之后不再回到对齐流程。 */
+        var stallFrozenAuxSourceMs: Long? = null,
+        /** 进入追冻结点的时刻与当时的落后量：超过应有时间仍没追上就放弃（主播放器自己也卡了）。 */
+        var stallSwitchAtMs: Long = 0L,
+        var stallSwitchBehindMs: Long = 0L,
+        /** 主播放器起播后又缓冲过：这次测量不可信，不学习滞后。 */
+        var lagSampleTainted: Boolean = false,
+        /** 主播放器连续不就绪的起点：就绪超时从“最近一次 seek / 最近一次变成不就绪”算起。 */
+        var mainNotReadySinceMs: Long? = null,
+        /** 渲染导入段辅播放器最近一次 seek：起播超时从它重新计时。 */
+        var lastAuxSeekAtMs: Long = 0L,
+        var stableAlignSamples: Int = 0,
+        var alignNudged: Boolean = false,
+        var lastFadeProgress: Float = 0f,
+        var auxStallLogged: Boolean = false,
+        /** 交权后 B 继续升到满音量：起点音量、起始时刻、时长（0 = 已到满或不需要）。 */
+        var handoffAuxVolumeFrom: Float = 0f,
+        var handoffAuxRampStartMs: Long = 0L,
+        var handoffAuxRampMs: Long = 0L,
+        /** 最终淡变开始时 B 的实际音量：从它淡出，不跳回满音量。 */
+        var handoffFadeAuxFrom: Float? = null,
     )
+
+    private data class AuxFailure(val reason: String, val startedAtMs: Long, val mainVolumeFrom: Float)
+
+    /** 这台设备上 seek 到真正出声的滞后（跨次接歌学习）：接管目标按它提前，尽量一次落准。 */
+    private var learnedSeekLagMs: Long =
+        seekLagPrefs?.getLong(KEY_SEEK_LAG_MS, -1L)?.takeIf { it >= 0L } ?: HANDOFF_SEEK_LEAD_MS
+    private var seekLagLearned: Boolean = (seekLagPrefs?.getLong(KEY_SEEK_LAG_MS, -1L) ?: -1L) >= 0L
 
     private val mainListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -113,6 +187,21 @@ internal class CrossfadeController(
                 return
             }
             if (mediaItem?.mediaId == a.nextId && mainPlayer.currentMediaItemIndex == a.nextIndex) {
+                if (a.rendered == null) {
+                    if (a.takingOver) return
+                    val auxAudible = a.fadeStartedAtMs != null && auxPlayer.volume > 0f
+                    if (auxAudible && auxIsAdvancing(a, SystemClock.elapsedRealtime())) {
+                        // 曲长突然缩短时 A 已经在下一首，不能继续把两边当成不同歌曲混音。
+                        takeover(a, "early-transition-r$reason")
+                    } else {
+                        if (auxAudible) {
+                            rememberAudibleNextPosition(a)
+                            auxPlayer.volume = 0f
+                        }
+                        cancel("early-transition-before-aux-ready-r$reason")
+                    }
+                    return
+                }
                 if (a.fadeStartedAtMs == null || auxPlayer.playbackState != Player.STATE_READY) {
                     // B 还没形成可听的连续接力时，保留 A 的自然切歌；否则把 A 静音后等 B
                     // 只会人为制造空洞。
@@ -171,17 +260,30 @@ internal class CrossfadeController(
     /**
      * @param nextStartMs 下一首进入点(entryCue,跳过头静音/前奏后)
      * @param crossfadeMs 叠加时长(= 调用时当前曲剩余)
-     * @param nextGainLinear 下一首响度对齐线性增益(≤1)
+     * @param nextGainLinear 下一首已选定、受峰值余量约束的固定增益；null = 未测量，保持原始增益
+     * @param outgoingTailTrimMs 上一首尾静音(实际播放毫秒)：重叠结束在末声而不是条目终点
+     * @param style 过渡风格：两轨音量与效果按它的自动化曲线随进度变化
+     * @param outgoingStartSourceMs 规划器指定的上一首出段起点（源坐标）；null = 按“末声前 crossfadeMs”推算
+     * @param outgoingBeatMs 上一首拍长，回声延迟按风格的 echoBeats 换算
      */
     fun start(
         nextMediaItem: MediaItem,
         nextIndex: Int,
         nextStartMs: Long,
         crossfadeMs: Long,
-        nextGainLinear: Float,
+        nextGainLinear: Float?,
         queueVersion: Long,
         pairKey: String,
         beatAlignment: BeatPhaseAlignment? = null,
+        outgoingTailTrimMs: Long = 0L,
+        style: TransitionStyle,
+        handoffT: Float = DEFAULT_HANDOFF_T,
+        outgoingStartSourceMs: Long? = null,
+        outgoingBeatMs: Double? = null,
+        rendered: RenderedTransition? = null,
+        outgoingVocalUntilT: Float? = null,
+        incomingVocalFromT: Float? = null,
+        normalPlayback: Boolean = false,
     ): Boolean {
         if (active != null || crossfadeMs <= 0L) return false
         if (!PlaybackSessionClock.isCurrent(queueVersion)) {
@@ -216,19 +318,31 @@ internal class CrossfadeController(
         } else {
             baseParameters.speed
         }
-        val currentClipStartMs = currentItem.clippingConfiguration.startPositionMs.coerceAtLeast(0L)
+        // 当前曲是拼接条目时，条目坐标 → 源坐标按余段偏移换算。
+        val currentClipStartMs = app.pipo.nativeapp.playback.splice.SpliceRuntime.coordinator?.sourceOffsetMs(currentItem)
+            ?: currentItem.clippingConfiguration.startPositionMs.coerceAtLeast(0L)
         val currentSourceMs = mainPlayer.currentPosition.coerceAtLeast(0L) + currentClipStartMs
         val remainingMs = mainRemainingRealtimeMs() ?: return false
         val bufferedAheadMs = (mainPlayer.bufferedPosition - mainPlayer.currentPosition).coerceAtLeast(0L)
         if (bufferedAheadMs < (minOf(remainingMs, MIN_OUTGOING_BUFFER_MS) * baseParameters.speed).roundToLong()) {
             return false
         }
-        val nominalStartSourceMs = currentSourceMs +
-            ((remainingMs - crossfadeMs).coerceAtLeast(0L) * baseParameters.speed).roundToLong()
+        // 渲染片段按 1x 时间轴烘焙，主播放器变速时只能走实时混音。
+        if (rendered != null && abs(baseParameters.speed - 1f) > 0.001f) return false
+        val tailTrimMs = outgoingTailTrimMs.coerceIn(0L, remainingMs)
+        val nominalStartSourceMs = rendered?.outgoingSegmentStartMs?.roundToLong()
+            ?: outgoingStartSourceMs?.coerceAtLeast(currentSourceMs)
+            ?: (currentSourceMs +
+                ((remainingMs - tailTrimMs - crossfadeMs).coerceAtLeast(0L) * baseParameters.speed).roundToLong())
         val resumeMs = effectiveNextStartMs + (crossfadeMs * nextSpeed).roundToLong()
         // B 从 nextStart 开始播，并额外保留足够的尾垫：主播放器深 seek 在弱网/严格 ROM
         // 上可能超过 900ms；B 必须持续出声到 A 真正 READY，不能先自然 ended。
-        val auxItem = nextMediaItem.buildUpon()
+        val auxItem = if (rendered != null) {
+            MediaItem.Builder()
+                .setUri(Uri.fromFile(File(rendered.path)))
+                .setMediaId("$RENDERED_MEDIA_ID_PREFIX${nextMediaItem.mediaId}")
+                .build()
+        } else nextMediaItem.buildUpon()
             .setClippingConfiguration(
                 MediaItem.ClippingConfiguration.Builder()
                     .setStartPositionMs(effectiveNextStartMs)
@@ -239,8 +353,20 @@ internal class CrossfadeController(
                     .build(),
             )
             .build()
+        val beatMs = outgoingBeatMs?.takeIf { it.isFinite() && it in 250.0..1_500.0 } ?: DEFAULT_BEAT_MS
+        val echoDelayMs = (style.fx.echoBeats * beatMs).toFloat()
+        mainFx.configureEcho(echoDelayMs, style.fx.echoFeedback, style.fx.echoLowpassHz)
+        auxFx.configureEcho(echoDelayMs, style.fx.echoFeedback, style.fx.echoLowpassHz)
         val auxStartResult = runCatching {
-            auxGain.setLinear(nextGainLinear)
+            if (rendered != null) {
+                // 两首的响度对齐增益与全部效果已烘焙进片段。
+                auxGain.setLinear(1f)
+                mainFx.reset()
+                auxFx.reset()
+            } else {
+                auxGain.setLinear(nextGainLinear ?: PlaybackLoudness.gainFor(nextMediaItem, null).linear)
+                applyStyleFx(style, 0f, outgoingVocalUntilT, incomingVocalFromT, crossfadeMs)
+            }
             auxPlayer.setPlaybackParameters(PlaybackParameters(nextSpeed, baseParameters.pitch))
             auxPlayer.setMediaItem(auxItem)
             auxPlayer.volume = 0f
@@ -255,6 +381,8 @@ internal class CrossfadeController(
             runCatching { auxPlayer.clearMediaItems() }
             runCatching { auxPlayer.setPlaybackParameters(PlaybackParameters(1f)) }
             runCatching { auxGain.setLinear(1f) }
+            mainFx.reset()
+            auxFx.reset()
             DiagnosticsLogStore.record(
                 area = "automix",
                 event = "realtime_crossfade_aux_start_failed",
@@ -265,6 +393,18 @@ internal class CrossfadeController(
                     "message" to error?.message,
                 ),
             )
+            if (normalPlayback) {
+                onResult(
+                    TransitionResult(
+                        pairKey = pairKey,
+                        sessionId = PlaybackSessionClock.sessionId,
+                        queueVersion = queueVersion,
+                        mode = TransitionMode.RealtimeCrossfade,
+                        success = false,
+                        failureReason = "aux-start-failed",
+                    ),
+                )
+            }
             return false
         }
 
@@ -284,13 +424,25 @@ internal class CrossfadeController(
             beatmatchSpeed = nextSpeed,
             startedAtMs = SystemClock.elapsedRealtime(),
             basePlaybackParameters = baseParameters,
-            baseVolume = mainPlayer.volume,
+            baseVolume = (rampTargetMainVolume ?: mainPlayer.volume).also {
+                // 打断还在进行的兜底渐变，并把主播放器直接放回渐变的目标音量。
+                ++rampGeneration
+                rampTargetMainVolume = null
+                mainPlayer.volume = it
+            },
             currentItemClipStartMs = currentClipStartMs,
             nominalStartSourceMs = nominalStartSourceMs,
             beatAlignment = beatAlignment,
             // nextMediaItem 是主队列里的原条目（带头裁剪）；aux 用 buildUpon 覆盖了
             // 裁剪所以播的是源坐标，主播放器接管时必须减回这个差值。
             nextItemClipStartMs = nextItemClipStartMs,
+            outgoingTailTrimMs = tailTrimMs,
+            style = style,
+            handoffT = handoffT,
+            normalPlayback = normalPlayback,
+            rendered = rendered,
+            outgoingVocalUntilT = outgoingVocalUntilT,
+            incomingVocalFromT = incomingVocalFromT,
         )
         protectedNextMediaId = nextMediaItem.mediaId
         DiagnosticsLogStore.record(
@@ -308,7 +460,17 @@ internal class CrossfadeController(
                 "beatmatchSpeed" to nextSpeed,
                 "beatPhasePlanned" to (beatAlignment != null),
                 "nominalStartSourceMs" to nominalStartSourceMs,
-                "nextGain" to "%.3f".format(nextGainLinear),
+                "outgoingTailTrimMs" to tailTrimMs,
+                "style" to style.id,
+                "handoffT" to "%.2f".format(handoffT),
+                "plannedOutgoingStartMs" to outgoingStartSourceMs,
+                "echoDelayMs" to echoDelayMs.toLong(),
+                "renderMode" to (rendered != null),
+                "renderTotalMs" to rendered?.totalMs?.roundToLong(),
+                "renderLeadInMs" to rendered?.leadInMs?.roundToLong(),
+                "renderTailStartMs" to rendered?.tailStartMs?.roundToLong(),
+                "renderTempoRatio" to rendered?.tempoRatio?.let { "%.4f".format(it) },
+                "nextGain" to (nextGainLinear?.let { "%.3f".format(it) } ?: "live"),
             ),
         )
         scheduleTick()
@@ -325,11 +487,24 @@ internal class CrossfadeController(
         val a = active ?: return
         if (a.takingOver) return
         if (!validateActivePair(a, "crossfade_tick")) return
-        auxPlayer.playerError?.let {
-            cancel("aux-error-${it.errorCodeName}")
+        val now = SystemClock.elapsedRealtime()
+        a.auxFailure?.let {
+            recoverRealtimeAuxFailure(a, it.reason, now)
             return
         }
-        val now = SystemClock.elapsedRealtime()
+        auxPlayer.playerError?.let {
+            val reason = "aux-error-${it.errorCodeName}"
+            if (a.rendered == null && a.fadeStartedAtMs != null) {
+                recoverRealtimeAuxFailure(a, reason, now)
+            } else {
+                cancel(reason)
+            }
+            return
+        }
+        a.rendered?.let {
+            tickRendered(a, it, now)
+            return
+        }
         val fadeStartedAtMs = a.fadeStartedAtMs
         if (fadeStartedAtMs == null) {
             if (!mainPlayer.isPlaying) {
@@ -356,7 +531,9 @@ internal class CrossfadeController(
                         .also { a.scheduledStartSourceMs = it }
                 }
                 val untilStartMs = ((startSourceMs - currentSourceMs) / mainPlayer.playbackParameters.speed).roundToLong()
-                if ((mainRemainingRealtimeMs() ?: 0L) - untilStartMs.coerceAtLeast(0L) < MIN_EFFECTIVE_CROSSFADE_MS) {
+                val availableMs = (mainAudibleRemainingRealtimeMs(a) ?: 0L) -
+                    untilStartMs.coerceAtLeast(0L) - REALTIME_HANDOFF_RESERVE_MS
+                if (availableMs < MIN_EFFECTIVE_CROSSFADE_MS) {
                     cancel("aux-ready-too-late")
                     return
                 }
@@ -382,7 +559,7 @@ internal class CrossfadeController(
             }
             val effectiveCrossfadeMs = minOf(
                 a.crossfadeMs,
-                mainRemainingRealtimeMs() ?: a.crossfadeMs,
+                (mainAudibleRemainingRealtimeMs(a) ?: a.crossfadeMs) - REALTIME_HANDOFF_RESERVE_MS,
             )
             if (effectiveCrossfadeMs < MIN_EFFECTIVE_CROSSFADE_MS) {
                 // B 准备得太晚时，不强行在曲尾做一个很短的音量跳变；回退到主播放器
@@ -392,6 +569,8 @@ internal class CrossfadeController(
             }
             a.auxReadyDelayMs = now - a.startedAtMs
             a.fadeStartedAtMs = now
+            a.fadeAuxPositionMs = auxPlayer.currentPosition.coerceAtLeast(0L)
+            a.fadeRemainingMs = effectiveCrossfadeMs.toFloat()
             a.effectiveCrossfadeMs = effectiveCrossfadeMs
             a.beatAlignment?.let { alignment ->
                 val phaseErrorMs = alignment.phaseErrorMs(
@@ -425,40 +604,249 @@ internal class CrossfadeController(
             scheduleTick()
             return
         }
-        val elapsed = now - fadeStartedAtMs
+        val audibleRemainingMs = mainAudibleRemainingRealtimeMs(a)
         if (!auxIsAdvancing(a, now)) {
-            // 辅助播放器失去可听状态后不能继续按墙钟淡出主播放器。
-            cancel("aux-not-playing-during-fade")
-            return
-        }
-        if (!mainPlayer.isPlaying) {
-            if (mainPlayer.playWhenReady && mainPlayer.playbackState == Player.STATE_BUFFERING) {
-                takeover(a, "main-buffering-aux-ready")
-            } else {
-                cancel("main-not-playing-during-fade")
+            // B 短暂缓冲时保留当前曲线位置。到曲尾仍未恢复，就由主播放器续播已听到的源位置。
+            if (auxPlayer.playbackState == Player.STATE_ENDED ||
+                now - a.lastAuxProgressAtMs >= AUX_FADE_STALL_TOLERANCE_MS ||
+                (audibleRemainingMs != null && audibleRemainingMs <= REALTIME_RECOVERY_FADE_MS)
+            ) {
+                recoverRealtimeAuxFailure(a, "aux-not-playing-during-fade", now)
+                return
             }
+            if (!a.auxStallLogged) {
+                a.auxStallLogged = true
+                DiagnosticsLogStore.record(
+                    area = "automix",
+                    event = "realtime_crossfade_aux_stall",
+                    fields = mapOf(
+                        "nextId" to a.nextId,
+                        "pairKey" to a.pairKey,
+                        "auxPositionMs" to auxPlayer.currentPosition,
+                        "progress" to "%.2f".format(a.lastFadeProgress),
+                        "elapsedMs" to (now - fadeStartedAtMs),
+                    ) + auxDiagnostics(),
+                )
+            }
+            scheduleTick()
             return
         }
-        correctBeatPhase(a, now)
-        val fadeDurationMs = a.effectiveCrossfadeMs ?: a.crossfadeMs
-        val p = (elapsed.toFloat() / fadeDurationMs.toFloat()).coerceIn(0f, 1f)
-        // 等功率:A(当前曲尾)淡出 cos,B(下一曲头)淡入 sin
-        val theta = p * (Math.PI / 2.0)
-        mainPlayer.volume = a.baseVolume * cos(theta).toFloat()
-        auxPlayer.volume = a.baseVolume * sin(theta).toFloat()
-        if (p >= HANDOFF_TAKEOVER_PROGRESS) {
-            // A 已低于约 -16dB、B 已接近满音量时提前交权，给主播放器留出 seek/READY
-            // 时间，避免 A 先自然进入 next 后漏出一小段开头。
+        val mainBuffering = mainPlayer.playWhenReady && mainPlayer.playbackState == Player.STATE_BUFFERING
+        if (!mainPlayer.isPlaying && !mainBuffering) {
+            cancel("main-not-playing-during-fade")
+            return
+        }
+        if (mainPlayer.isPlaying) correctBeatPhase(a, now)
+        val auxSpeed = auxPlayer.playbackParameters.speed.coerceAtLeast(0.1f)
+        val auxPositionMs = auxPlayer.currentPosition
+        val advancedMs = (auxPositionMs - a.fadeAuxPositionMs).coerceAtLeast(0L) / auxSpeed
+        a.fadeAuxPositionMs = auxPositionMs
+        // 从上个进度继续。缩短剩余曲线以适应 A 的曲尾或缓冲，B 没前进时不推进曲线。
+        val safeRemainingMs = when {
+            mainBuffering -> REALTIME_RECOVERY_FADE_MS.toFloat()
+            audibleRemainingMs != null -> (audibleRemainingMs - REALTIME_HANDOFF_RESERVE_MS).coerceAtLeast(0L).toFloat()
+            else -> a.fadeRemainingMs
+        }
+        val availableMs = minOf(a.fadeRemainingMs, safeRemainingMs + advancedMs)
+        val p = when {
+            advancedMs <= 0f -> a.lastFadeProgress
+            advancedMs >= availableMs -> 1f
+            else -> a.lastFadeProgress + (1f - a.lastFadeProgress) * (advancedMs / availableMs)
+        }
+        a.fadeRemainingMs = (availableMs - advancedMs).coerceAtLeast(0f)
+        a.lastFadeProgress = p
+        // 两轨音量与效果都按风格曲线走（等功率、低频交换、回声送出……）。
+        auxPlayer.volume = a.baseVolume * a.style.incoming(FxParam.Gain, p).coerceIn(0f, 1f)
+        mainPlayer.volume = a.baseVolume * a.style.outgoing(FxParam.Gain, p).coerceIn(0f, 1f)
+        applyStyleFx(a.style, p, a.outgoingVocalUntilT, a.incomingVocalFromT, a.effectiveCrossfadeMs ?: a.crossfadeMs)
+        if (p >= 1f || (p >= a.handoffT && mainPlayer.volume == 0f && auxPlayer.volume == a.baseVolume)) {
             takeover(a, "fade-handoff")
             return
         }
         scheduleTick()
     }
 
+    /**
+     * 渲染模式：片段 0 点对齐上一首的导入段起点开播；在导入段（两边是同一段上一首原声）
+     * 校准漂移后线性交接给辅播放器，主播放器静音；片段进入尾段（下一首原声）后复用接管。
+     */
+    private fun tickRendered(a: Active, bridge: RenderedTransition, now: Long) {
+        if (a.auxStartedAtMs == null) {
+            if (!mainPlayer.isPlaying) {
+                cancel("main-not-playing-before-render")
+                return
+            }
+            if (auxPlayer.playbackState != Player.STATE_READY) {
+                if (now - a.startedAtMs >= AUX_READY_TIMEOUT_MS) cancel("render-aux-ready-timeout") else scheduleTick()
+                return
+            }
+            val lateMs = outgoingSourcePositionMs(a) - a.nominalStartSourceMs
+            if (lateMs < 0L) {
+                val untilStartMs = -lateMs
+                scheduleTick(minOf(untilStartMs, if (untilStartMs <= 120L) START_TICK_MS else TICK_MS))
+                return
+            }
+            if (lateMs > bridge.leadInMs - RENDER_MIN_HANDOFF_ROOM_MS) {
+                cancel("render-too-late-${lateMs}ms")
+                return
+            }
+            if (lateMs > 0L) {
+                auxPlayer.seekTo(lateMs)
+                a.lastAuxSeekAtMs = now
+            }
+            a.auxStartedAtMs = now
+            a.lastAuxPositionMs = -1L
+            a.lastAuxProgressAtMs = now
+            auxPlayer.play()
+            scheduleTick(START_TICK_MS)
+            return
+        }
+        if (!auxIsAdvancing(a, now) || auxPlayer.currentPosition <= 0L) {
+            // 重新 seek 后有缓冲 + 起播冻结：超时从最近一次 seek 重新计时。
+            if (now - maxOf(a.auxStartedAtMs ?: now, a.lastAuxSeekAtMs) >= AUX_START_TIMEOUT_MS) {
+                cancel("render-aux-not-playing")
+            } else {
+                scheduleTick(START_TICK_MS)
+            }
+            return
+        }
+        val auxPositionMs = auxPlayer.currentPosition
+        if (a.fadeStartedAtMs == null) {
+            if (!mainPlayer.isPlaying) {
+                cancel("main-not-playing-during-render")
+                return
+            }
+            // 导入段两边是同一段上一首：漂移必须先收敛，否则交接处会听到重拍/跳拍。
+            // 辅播放器刚出声时位置上报不可信，先等稳定；之后静音中微调它的速度追平，
+            // 只有偏得很远才重新 seek。
+            if (a.alignPlayingSinceMs == null) {
+                // seek 后位置先冻结在落点，真正开始走动才算出声。
+                if (a.alignStartPositionMs < 0L) a.alignStartPositionMs = auxPositionMs
+                if (auxPositionMs - a.alignStartPositionMs < START_ADVANCE_MIN_MS) {
+                    scheduleTick()
+                    return
+                }
+                a.alignPlayingSinceMs = now
+            }
+            if (now - (a.alignPlayingSinceMs ?: now) < HANDOFF_SETTLE_MS) {
+                scheduleTick()
+                return
+            }
+            val driftMs = outgoingSourcePositionMs(a) - (bridge.outgoingSegmentStartMs.roundToLong() + auxPositionMs)
+            val roomLeftMs = bridge.leadInMs - RENDER_MIN_HANDOFF_ROOM_MS - auxPositionMs
+            // 导入段期间辅播放器静音，重新 seek 听不到；导入段短，偏差稍大就直接 seek。
+            if (abs(driftMs) > RENDER_RESEEK_DRIFT_MS) {
+                // 辅播放器 seek 后同样要冻结一个起播滞后：落点按学到的滞后提前。
+                val corrected = auxPositionMs + driftMs + learnedSeekLagMs
+                if (a.alignmentAttempts >= MAX_RENDER_ALIGN_ATTEMPTS ||
+                    corrected > bridge.leadInMs - RENDER_MIN_HANDOFF_ROOM_MS
+                ) {
+                    cancel("render-align-failed-${driftMs}ms")
+                    return
+                }
+                a.alignmentAttempts += 1
+                auxPlayer.seekTo(corrected.coerceAtLeast(0L))
+                a.lastAuxSeekAtMs = now
+                a.alignPlayingSinceMs = null
+                a.alignStartPositionMs = -1L
+                a.stableAlignSamples = 0
+                a.lastAuxPositionMs = -1L
+                a.lastAuxProgressAtMs = now
+                scheduleTick(START_TICK_MS)
+                return
+            }
+            a.stableAlignSamples = if (abs(driftMs) <= RENDER_ALIGN_TOLERANCE_MS) a.stableAlignSamples + 1 else 0
+            if (a.stableAlignSamples < HANDOFF_STABLE_SAMPLES && roomLeftMs > 0L) {
+                val correction = (driftMs / HANDOFF_NUDGE_HORIZON_MS).coerceIn(-MAX_HANDOFF_NUDGE, MAX_HANDOFF_NUDGE)
+                a.alignNudged = a.alignNudged || abs(correction) > 0.001
+                nudgeSpeed(auxPlayer, (a.basePlaybackParameters.speed * (1.0 + correction)).toFloat(), a.basePlaybackParameters.pitch)
+                scheduleTick()
+                return
+            }
+            auxPlayer.setPlaybackParameters(a.basePlaybackParameters)
+            if (abs(driftMs) > HANDOFF_ACCEPTABLE_DRIFT_MS) {
+                cancel("render-align-failed-${driftMs}ms")
+                return
+            }
+            a.fadeStartedAtMs = now
+            a.auxReadyDelayMs = now - a.startedAtMs
+            a.initialBeatPhaseErrorMs = driftMs.toDouble()
+            DiagnosticsLogStore.record(
+                area = "automix",
+                event = "realtime_crossfade_aux_ready",
+                fields = mapOf(
+                    "nextId" to a.nextId,
+                    "pairKey" to a.pairKey,
+                    "queueVersion" to a.queueVersion,
+                    "renderMode" to true,
+                    "auxReadyDelayMs" to a.auxReadyDelayMs,
+                    "renderPositionMs" to auxPositionMs,
+                    "handoffInDriftMs" to driftMs,
+                    "alignmentAttempts" to a.alignmentAttempts,
+                    "alignNudged" to a.alignNudged,
+                ),
+            )
+            // 尾段接管有自己的校准预算，不能被导入段的尝试次数吃掉。
+            a.alignmentAttempts = 0
+            a.alignPlayingSinceMs = null
+            a.alignStartPositionMs = -1L
+            a.alignWaitingSinceMs = null
+            a.stableAlignSamples = 0
+            a.alignNudged = false
+        }
+        val fadeStartedAtMs = a.fadeStartedAtMs ?: now
+        val q = ((now - fadeStartedAtMs).toFloat() / RENDER_HANDOFF_IN_MS).coerceIn(0f, 1f)
+        mainPlayer.volume = a.baseVolume * (1f - q)
+        auxPlayer.volume = a.baseVolume * q
+        if (auxPositionMs >= bridge.tailStartMs + RENDER_TAIL_HANDOFF_DELAY_MS) {
+            takeover(a, "render-tail")
+            return
+        }
+        scheduleTick()
+    }
+
+    /**
+     * 实时引擎能执行的效果：input/低通/高通/干声/回声（混响只在渲染引擎里）。
+     * 音色保护（2026-10-29 用户裁决）：人声可闻期间按权重把低通收回直通、高通最多掐到 VOCAL_SAFE_HIGHPASS_HZ、
+     * 干声回满、回声不送，边界前后 VOCAL_GUARD_RAMP_MS 内平滑过渡。
+     */
+    private fun applyStyleFx(style: TransitionStyle, p: Float, outgoingVocalUntilT: Float?, incomingVocalFromT: Float?, crossfadeMs: Long) {
+        val rampT = (VOCAL_GUARD_RAMP_MS / crossfadeMs.coerceAtLeast(1L).toFloat()).coerceIn(0.01f, 0.25f)
+        val wOut = outgoingVocalUntilT?.takeIf { it > 0f }?.let { until -> if (p < until) 1f else (1f - (p - until) / rampT).coerceIn(0f, 1f) } ?: 0f
+        val wIn = incomingVocalFromT?.let { from -> if (p >= from) 1f else (1f - (from - p) / rampT).coerceIn(0f, 1f) } ?: 0f
+        mainFx.set(
+            lowpassHz = vocalSafeLowpass(style.outgoing(FxParam.Lowpass, p), wOut),
+            highpassHz = vocalSafeHighpass(style.outgoing(FxParam.Highpass, p), wOut),
+            input = style.outgoing(FxParam.Input, p),
+            dry = style.outgoing(FxParam.Dry, p).let { it + (1f - it) * wOut },
+            echoSend = style.outgoing(FxParam.Echo, p) * (1f - wOut),
+        )
+        auxFx.set(
+            lowpassHz = vocalSafeLowpass(style.incoming(FxParam.Lowpass, p), wIn),
+            highpassHz = vocalSafeHighpass(style.incoming(FxParam.Highpass, p), wIn),
+            input = style.incoming(FxParam.Input, p),
+            dry = style.incoming(FxParam.Dry, p).let { it + (1f - it) * wIn },
+            echoSend = style.incoming(FxParam.Echo, p) * (1f - wIn),
+        )
+    }
+
+    /** 人声可闻权重 [w] 下的截止频率：低通向直通收、高通向 VOCAL_SAFE_HIGHPASS_HZ 收，按对数刻度插值。 */
+    private fun vocalSafeLowpass(hz: Float, w: Float): Float =
+        if (w <= 0f) hz else exp(ln(hz) + (ln(max(hz, TransitionFxState.BYPASS_LOWPASS_HZ)) - ln(hz)) * w)
+
+    private fun vocalSafeHighpass(hz: Float, w: Float): Float =
+        if (w <= 0f) hz else exp(ln(hz) + (ln(min(hz, VOCAL_SAFE_HIGHPASS_HZ)) - ln(hz)) * w)
+
+    private fun nudgeSpeed(player: ExoPlayer, speed: Float, pitch: Float) {
+        if (abs(player.playbackParameters.speed - speed) >= MIN_NUDGE_SPEED_STEP) {
+            player.setPlaybackParameters(PlaybackParameters(speed, pitch))
+        }
+    }
+
     private fun outgoingSourcePositionMs(a: Active): Long =
         a.currentItemClipStartMs + mainPlayer.currentPosition.coerceAtLeast(0L)
 
-    private fun auxIsAdvancing(a: Active, now: Long): Boolean {
+    private fun auxIsAdvancing(a: Active, now: Long, stallToleranceMs: Long = AUX_PROGRESS_STALL_MS): Boolean {
         rememberAudibleNextPosition(a)
         if (!auxPlayer.isPlaying || auxPlayer.playbackState != Player.STATE_READY) return false
         val positionMs = auxPlayer.currentPosition
@@ -466,7 +854,133 @@ internal class CrossfadeController(
             a.lastAuxPositionMs = positionMs
             a.lastAuxProgressAtMs = now
         }
-        return now - a.lastAuxProgressAtMs < AUX_PROGRESS_STALL_MS
+        return now - a.lastAuxProgressAtMs < stallToleranceMs
+    }
+
+    /** 辅播放器卡住时区分“没数据”（BUFFERING/不在加载）和“有数据但输出不走”（READY 且缓冲充足）。 */
+    private fun auxDiagnostics(): Map<String, Any?> = mapOf(
+        "auxState" to auxPlayer.playbackState,
+        "auxIsPlaying" to auxPlayer.isPlaying,
+        "auxIsLoading" to auxPlayer.isLoading,
+        "auxBufferedAheadMs" to (auxPlayer.bufferedPosition - auxPlayer.currentPosition),
+        "auxError" to auxPlayer.playerError?.errorCodeName,
+    )
+
+    /** 第一次实测直接采用（不跟默认 40ms 取平均），之后平滑；持久化给下个进程。 */
+    private fun learnSeekLag(observedLagMs: Long) {
+        val observed = observedLagMs.coerceIn(0L, MAX_HANDOFF_LEAD_MS)
+        learnedSeekLagMs = if (seekLagLearned) {
+            ((learnedSeekLagMs + observed) / 2).coerceIn(0L, MAX_HANDOFF_LEAD_MS)
+        } else {
+            observed
+        }
+        seekLagLearned = true
+        seekLagPrefs?.edit()?.putLong(KEY_SEEK_LAG_MS, learnedSeekLagMs)?.apply()
+    }
+
+    /** 辅播放器（已裁剪的 B 或渲染片段）还能出声多久（墙钟毫秒）；未知时返回 null。 */
+    private fun auxRemainingRealtimeMs(): Long? {
+        val duration = auxPlayer.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: return null
+        val speed = auxPlayer.playbackParameters.speed.takeIf { it > 0f } ?: 1f
+        return ((duration - auxPlayer.currentPosition).coerceAtLeast(0L) / speed).toLong()
+    }
+
+    private fun auxStalledTooLong(a: Active, now: Long): Boolean =
+        !auxIsAdvancing(a, now) && now - a.lastAuxProgressAtMs >= AUX_FADE_STALL_TOLERANCE_MS
+
+    /** B 失效后先由 A 播完还能播放的原曲，再接到 B 已听过的位置。 */
+    private fun recoverRealtimeAuxFailure(a: Active, reason: String, now: Long) {
+        val failure = a.auxFailure ?: run {
+            rememberAudibleNextPosition(a)
+            AuxFailure(reason, now, mainPlayer.volume).also {
+                a.auxFailure = it
+                auxPlayer.volume = 0f
+                runCatching { auxPlayer.stop() }
+                mainFx.reset()
+                auxFx.reset()
+            }
+        }
+        val remainingMs = mainAudibleRemainingRealtimeMs(a)
+        if (!mainPlayer.isPlaying || remainingMs == 0L || a.lastAudibleNextSourceMs == null) {
+            cancel(reason)
+            return
+        }
+        val q = ((now - failure.startedAtMs).toFloat() / REALTIME_RECOVERY_FADE_MS).coerceIn(0f, 1f)
+        mainPlayer.volume = failure.mainVolumeFrom + (a.baseVolume - failure.mainVolumeFrom) * q
+        scheduleTick()
+    }
+
+    /** 兜底接续时 B 仍在出声：等主播放器出声后两边在同一段内容上交叉，结束后再收起辅播放器。 */
+    private fun crossfadeAuxIntoMain(a: Active, fadeMs: Float, mainFrom: Float) {
+        mainFx.reset()
+        auxFx.reset()
+        // 两边同一首歌：必须同速叠加，否则交叉期间会听到拍频/相位漂移。
+        runCatching { mainPlayer.setPlaybackParameters(a.basePlaybackParameters) }
+        runCatching { auxPlayer.setPlaybackParameters(a.basePlaybackParameters) }
+        mainPlayer.volume = mainFrom
+        val generation = ++rampGeneration
+        rampTargetMainVolume = a.baseVolume
+        val auxFrom = auxPlayer.volume
+        val requestedAt = SystemClock.elapsedRealtime()
+        var startedAt = 0L
+        var startPositionMs = -1L
+        fun finish() {
+            rampTargetMainVolume = null
+            restorePlayers(a)
+            runCatching { auxPlayer.stop() }
+            runCatching { auxPlayer.clearMediaItems() }
+        }
+        fun step() {
+            if (generation != rampGeneration || active != null) return
+            if (a.normalPlayback && (!mainPlayer.playWhenReady || !hasExpectedQueuePair(a))) {
+                finish()
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (startedAt == 0L) {
+                // B 要等主播放器真正出声（位置开始走）才开始淡出，否则起播滞后期间会掉成一个空洞。
+                if (mainPlayer.isPlaying && startPositionMs < 0L) startPositionMs = mainPlayer.currentPosition
+                val audible = startPositionMs >= 0L && mainPlayer.currentPosition - startPositionMs >= START_ADVANCE_MIN_MS
+                if (!audible && now - requestedAt < CONTINUATION_WAIT_MS) {
+                    handler.postDelayed({ step() }, RAMP_TICK_MS)
+                    return
+                }
+                startedAt = now
+            }
+            val q = ((now - startedAt).toFloat() / fadeMs).coerceIn(0f, 1f)
+            mainPlayer.volume = mainFrom + (a.baseVolume - mainFrom) * q
+            auxPlayer.volume = auxFrom * (1f - q)
+            if (q < 1f) {
+                handler.postDelayed({ step() }, RAMP_TICK_MS)
+            } else {
+                finish()
+            }
+        }
+        step()
+    }
+
+    /** 兜底接续时，等主播放器出声，再从当前音量平滑返回基准音量。 */
+    private fun fadeInMainAfterContinuation(targetVolume: Float, mainFrom: Float) {
+        val generation = ++rampGeneration
+        rampTargetMainVolume = targetVolume
+        mainPlayer.volume = mainFrom
+        val requestedAt = SystemClock.elapsedRealtime()
+        var startedAt = 0L
+        fun step() {
+            if (generation != rampGeneration || active != null) return
+            val now = SystemClock.elapsedRealtime()
+            if (startedAt == 0L) {
+                if (!mainPlayer.isPlaying && now - requestedAt < CONTINUATION_WAIT_MS) {
+                    handler.postDelayed({ step() }, RAMP_TICK_MS)
+                    return
+                }
+                startedAt = now
+            }
+            val q = ((now - startedAt).toFloat() / CONTINUATION_FADE_IN_MS).coerceIn(0f, 1f)
+            mainPlayer.volume = mainFrom + (targetVolume - mainFrom) * q
+            if (q < 1f) handler.postDelayed({ step() }, RAMP_TICK_MS) else rampTargetMainVolume = null
+        }
+        step()
     }
 
     private fun rememberAudibleNextPosition(a: Active) {
@@ -522,8 +1036,41 @@ internal class CrossfadeController(
         handler.removeCallbacks(tickRunnable)
         val handoffStartedAtMs = SystemClock.elapsedRealtime()
         val actualResumeMs = actualResumePositionMs(a)
-        val targetSourcePositionMs = actualResumeMs + HANDOFF_TARGET_LEAD_MS
+        a.handoffLeadMs = learnedSeekLagMs
+        val targetSourcePositionMs = actualResumeMs + a.handoffLeadMs
         a.handoffSpeed = auxPlayer.playbackParameters.speed
+        // 正常实时过渡到这里时 B 已到目标音量。只有 A 意外自然切歌才需要补完 B 的淡入。
+        a.handoffAuxVolumeFrom = auxPlayer.volume
+        a.handoffAuxRampStartMs = handoffStartedAtMs
+        a.handoffAuxRampMs = when {
+            a.rendered != null -> handoffAuxRampMs(a, handoffStartedAtMs)
+            a.handoffAuxVolumeFrom < a.baseVolume -> REALTIME_RECOVERY_FADE_MS
+            else -> 0L
+        }
+        DiagnosticsLogStore.record(
+            area = "automix",
+            event = "realtime_crossfade_handoff_start",
+            fields = mapOf(
+                "nextId" to a.nextId,
+                "pairKey" to a.pairKey,
+                "queueVersion" to a.queueVersion,
+                "reason" to reason,
+                "progress" to "%.2f".format(a.lastFadeProgress),
+                "fadeElapsedMs" to a.fadeStartedAtMs?.let { handoffStartedAtMs - it },
+                "effectiveCrossfadeMs" to a.effectiveCrossfadeMs,
+                "mainRemainingMs" to mainAudibleRemainingRealtimeMs(a),
+                "outgoingSourceMs" to outgoingSourcePositionMs(a),
+                "auxSourceMs" to auxSourcePositionMs(a),
+                "targetSourceMs" to targetSourcePositionMs,
+                "learnedSeekLagMs" to learnedSeekLagMs,
+                "handoffSpeed" to "%.4f".format(a.handoffSpeed),
+                "auxVolume" to "%.2f".format(auxPlayer.volume),
+                "auxRampMs" to a.handoffAuxRampMs,
+            ) + auxDiagnostics(),
+        )
+        // 主播放器即将改播下一首：先在静音中撤掉上一首的扫频，交接两侧都是直通。
+        mainFx.reset()
+        auxFx.reset()
         runCatching {
             mainPlayer.volume = 0f
             // A 与 B 在交接淡变期间保持同速，避免同一段音频以两个速度叠加产生拍频；
@@ -548,16 +1095,29 @@ internal class CrossfadeController(
     ) {
         if (active !== a) return
         if (!validateActivePair(a, "handoff_wait")) return
-        if (!auxIsAdvancing(a, SystemClock.elapsedRealtime())) {
+        if (a.stallFrozenAuxSourceMs == null && auxStalledTooLong(a, SystemClock.elapsedRealtime())) {
             cancel("aux-not-playing-during-handoff")
             return
         }
         val now = SystemClock.elapsedRealtime()
+        rampAuxAfterTakeover(a, now)
         val elapsedMs = now - handoffStartedAtMs
+        // 重新落点后的短暂 BUFFERING 不能算进首次接管的就绪超时。
         val ready = mainPlayer.currentMediaItemIndex == a.nextIndex &&
             mainPlayer.currentMediaItem?.mediaId == a.nextId &&
             mainPlayer.playbackState == Player.STATE_READY && mainPlayer.isPlaying
+        if (ready) {
+            a.mainNotReadySinceMs = null
+        } else if (a.mainNotReadySinceMs == null) {
+            a.mainNotReadySinceMs = now
+        }
+        val sinceSeekMs = now - maxOf(handoffStartedAtMs, a.lastInternalSeekAtMs, a.mainNotReadySinceMs ?: now)
         if (!ready) {
+            // 起播后又缓冲：恢复后会再冻结一次，重新检测起播；这次偏差测量不可信，不学习滞后。
+            if (a.alignPlayingSinceMs != null && !a.seekLagSampled) a.lagSampleTainted = true
+            a.alignPlayingSinceMs = null
+            a.alignStartPositionMs = -1L
+            a.alignWaitingSinceMs = null
             if (elapsedMs >= HANDOFF_READY_SOFT_TIMEOUT_MS && !a.handoffWaitExtendedLogged) {
                 a.handoffWaitExtendedLogged = true
                 DiagnosticsLogStore.record(
@@ -573,7 +1133,7 @@ internal class CrossfadeController(
                     ),
                 )
             }
-            if (elapsedMs >= HANDOFF_READY_HARD_TIMEOUT_MS ||
+            if (sinceSeekMs >= HANDOFF_READY_HARD_TIMEOUT_MS ||
                 auxPlayer.playbackState == Player.STATE_ENDED ||
                 auxPlayer.playerError != null
             ) {
@@ -589,30 +1149,146 @@ internal class CrossfadeController(
             return
         }
 
+        // isPlaying 不等于已出声：蓝牙等输出起播时位置会冻结几百毫秒，期间测的偏差全是假的。
+        // 位置真正开始走动才算出声（seek 后位置会先跳十几毫秒再冻结，所以门槛要高于这个跳变），
+        // 再等位置上报稳定后测偏差。
+        if (a.alignPlayingSinceMs == null) {
+            val positionMs = mainPlayer.currentPosition
+            if (a.alignStartPositionMs < 0L) {
+                a.alignStartPositionMs = positionMs
+                a.alignWaitingSinceMs = now
+            }
+            val advanced = positionMs - a.alignStartPositionMs >= START_ADVANCE_MIN_MS
+            val waitedMs = now - (a.alignWaitingSinceMs ?: now)
+            if (!advanced && waitedMs < MAIN_START_FREEZE_MAX_MS) {
+                scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
+                return
+            }
+            a.alignPlayingSinceMs = now
+            a.alignStartedByTimeout = !advanced
+        }
+        val alignElapsedMs = now - (a.alignPlayingSinceMs ?: now)
+
+        // B 卡住/播完时已经切到“主播放器追到冻结点再出声”：既不重放，也不回到对齐流程。
+        a.stallFrozenAuxSourceMs?.let { frozenMs ->
+            continueAfterAuxStall(a, reason, actualResumeMs, handoffStartedAtMs, frozenMs, now)
+            return
+        }
+        // 正在出声的 B 卡住或播完了，而主播放器已经在静音中播 B：主播放器在前或基本对齐就立刻淡入；
+        // 落后就继续静音，等它播到 B 停下的位置再淡入（停顿 = 落后的那一点，不重放已听过的内容）。
+        val auxGone = auxPlayer.playbackState == Player.STATE_ENDED || auxPlayer.playerError != null
+        val auxAdvancing = auxIsAdvancing(a, now, AUX_HANDOFF_SWITCH_STALL_MS)
+        // 短暂缓冲（几十毫秒）不切换：只有 B 播完/出错，或真的停了 350ms 以上才切。
+        if (auxGone || (!auxAdvancing && now - a.lastAuxProgressAtMs >= AUX_HANDOFF_SWITCH_STALL_MS)) {
+            if (a.alignStartedByTimeout) {
+                // 主播放器自己也没真正出声：交给只向前的续接逻辑。
+                cancel("aux-not-playing-main-not-started")
+                return
+            }
+            val frozenMs = auxSourcePositionMs(a)
+            DiagnosticsLogStore.record(
+                area = "automix",
+                event = "realtime_crossfade_handoff_aux_stalled_switch",
+                fields = mapOf(
+                    "nextId" to a.nextId,
+                    "pairKey" to a.pairKey,
+                    "auxStalledMs" to (now - a.lastAuxProgressAtMs),
+                    "alignElapsedMs" to alignElapsedMs,
+                    "auxSourcePositionMs" to frozenMs,
+                    "mainSourcePositionMs" to mainSourcePositionMs(a),
+                    "learnedSeekLagMs" to learnedSeekLagMs,
+                ) + auxDiagnostics(),
+            )
+            a.stallFrozenAuxSourceMs = frozenMs
+            a.stallSwitchAtMs = now
+            a.stallSwitchBehindMs = (frozenMs - (mainSourcePositionMs(a) ?: frozenMs)).coerceAtLeast(0L)
+            // 立即静音 B：它恢复后会从旧位置冒出来叠成重影。
+            auxPlayer.volume = 0f
+            mainPlayer.setPlaybackParameters(PlaybackParameters(a.handoffSpeed, a.basePlaybackParameters.pitch))
+            continueAfterAuxStall(a, reason, actualResumeMs, handoffStartedAtMs, frozenMs, now)
+            return
+        }
+        if (alignElapsedMs < HANDOFF_SETTLE_MS) {
+            scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
+            return
+        }
         val auxSourceMs = auxSourcePositionMs(a)
         val mainSourceMs = mainSourcePositionMs(a) ?: run {
             cancel("main-position-unavailable")
             return
         }
         val signedDriftMs = mainSourceMs - auxSourceMs
-        if (kotlin.math.abs(signedDriftMs) > HANDOFF_ALIGNMENT_TOLERANCE_MS &&
-            a.alignmentAttempts < MAX_HANDOFF_ALIGNMENT_ATTEMPTS
+        if (!a.seekLagSampled) {
+            // 落点 = 目标 + 0、B 走过了滞后 L：偏差 = 提前量 − L。用它更新本机 seek 滞后估计。
+            // 起播等待超时放行的那次位置其实没走，测量不可信，不学。
+            a.seekLagSampled = true
+            if (!a.alignStartedByTimeout && !a.lagSampleTainted) learnSeekLag(a.handoffLeadMs - signedDriftMs)
+        }
+        val auxRemainingMs = auxRemainingRealtimeMs()
+        // 主播放器静音，重新 seek 听不到；但每次 seek 要再花“起播滞后 + 稳定 + 淡变”的时间，
+        // 只有 B 剩余够这些时才允许，偏差稍大就按学到的滞后重新落点，比慢慢变速追快得多。
+        val reseekRoomMs = learnedSeekLagMs + HANDOFF_SETTLE_MS + HANDOFF_FADE_MS + RESEEK_ROOM_MARGIN_MS
+        if (kotlin.math.abs(signedDriftMs) > HANDOFF_RESEEK_DRIFT_MS &&
+            a.alignmentAttempts < MAX_HANDOFF_ALIGNMENT_ATTEMPTS &&
+            (auxRemainingMs ?: Long.MAX_VALUE) >= reseekRoomMs
         ) {
             a.alignmentAttempts += 1
+            a.handoffLeadMs = learnedSeekLagMs
+            a.alignPlayingSinceMs = null
+            a.alignStartPositionMs = -1L
+            a.alignWaitingSinceMs = null
+            a.alignStartedByTimeout = false
+            a.lagSampleTainted = false
+            a.seekLagSampled = false
+            a.stableAlignSamples = 0
+            a.lastInternalSeekAtMs = now
+            DiagnosticsLogStore.record(
+                area = "automix",
+                event = "realtime_crossfade_handoff_reseek",
+                fields = mapOf(
+                    "nextId" to a.nextId,
+                    "pairKey" to a.pairKey,
+                    "signedDriftMs" to signedDriftMs,
+                    "handoffLeadMs" to a.handoffLeadMs,
+                    "auxRemainingMs" to auxRemainingMs,
+                    "attempt" to a.alignmentAttempts,
+                ),
+            )
             runCatching {
-                seekMainToSourcePosition(a, auxSourceMs + HANDOFF_TARGET_LEAD_MS)
+                mainPlayer.setPlaybackParameters(PlaybackParameters(a.handoffSpeed, a.basePlaybackParameters.pitch))
+                seekMainToSourcePosition(a, auxSourceMs + a.handoffLeadMs)
                 mainPlayer.play()
             }.onFailure {
                 cancel("main-realign-failed-${it::class.java.simpleName}")
                 return
             }
-            handler.postDelayed(
-                { waitForMainReadyThenFinish(a, reason, actualResumeMs, handoffStartedAtMs) },
-                TICK_MS,
-            )
+            scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
             return
         }
-        if (kotlin.math.abs(signedDriftMs) > HANDOFF_ALIGNMENT_TOLERANCE_MS) {
+        a.stableAlignSamples = if (kotlin.math.abs(signedDriftMs) <= HANDOFF_ALIGNMENT_TOLERANCE_MS) {
+            a.stableAlignSamples + 1
+        } else {
+            0
+        }
+        // B（裁剪片段或渲染尾段）剩余有限：不够再微调时停止，按偏差方向收尾，
+        // 绝不能让 B 在主播放器还静音时播完。
+        val auxRoomLeft = (auxRemainingMs ?: Long.MAX_VALUE) > HANDOFF_MIN_AUX_REMAINING_MS
+        val withinBudget = alignElapsedMs < HANDOFF_ALIGN_BUDGET_MS
+        if (a.stableAlignSamples < HANDOFF_STABLE_SAMPLES && withinBudget && auxRoomLeft) {
+            nudgeMainToward(a, signedDriftMs)
+            scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
+            return
+        }
+        val aligned = kotlin.math.abs(signedDriftMs) <= HANDOFF_ACCEPTABLE_DRIFT_MS
+        // 收尾窗口：主播放器在前最多跳过一点；在后最多 100ms（再多就是听得出的重放）。
+        val forcedOk = signedDriftMs in -HANDOFF_FORCED_BEHIND_MS..HANDOFF_FORCED_AHEAD_MS
+        if (!aligned && !(forcedOk || (!auxRoomLeft && signedDriftMs > 0L))) {
+            if (!auxRoomLeft) {
+                // 主播放器还落后、B 快播完：继续变速追，B 停下后走“追到冻结点再出声”，不重放。
+                nudgeMainToward(a, signedDriftMs)
+                scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
+                return
+            }
             DiagnosticsLogStore.record(
                 area = "automix",
                 event = "realtime_crossfade_alignment_failed",
@@ -621,6 +1297,10 @@ internal class CrossfadeController(
                     "pairKey" to a.pairKey,
                     "signedDriftMs" to signedDriftMs,
                     "alignmentAttempts" to a.alignmentAttempts,
+                    "handoffLeadMs" to a.handoffLeadMs,
+                    "learnedSeekLagMs" to learnedSeekLagMs,
+                    "alignElapsedMs" to alignElapsedMs,
+                    "auxRemainingMs" to auxRemainingMs,
                     "auxSourcePositionMs" to auxSourceMs,
                     "mainSourcePositionMs" to mainSourceMs,
                 ),
@@ -630,7 +1310,7 @@ internal class CrossfadeController(
             cancel("handoff-drift-${signedDriftMs}ms")
             return
         }
-
+        mainPlayer.setPlaybackParameters(PlaybackParameters(a.handoffSpeed, a.basePlaybackParameters.pitch))
         fadeMainInAuxOut(
             a = a,
             reason = reason,
@@ -641,6 +1321,82 @@ internal class CrossfadeController(
         )
     }
 
+    private fun scheduleHandoffWait(a: Active, reason: String, actualResumeMs: Long, handoffStartedAtMs: Long) {
+        handler.postDelayed(
+            { waitForMainReadyThenFinish(a, reason, actualResumeMs, handoffStartedAtMs) },
+            TICK_MS,
+        )
+    }
+
+    /** 交权后 B 还要升多久到满：淡变剩余时间，限定在 [HANDOFF_AUX_RAMP_MIN_MS, HANDOFF_AUX_RAMP_MAX_MS]。 */
+    private fun handoffAuxRampMs(a: Active, now: Long): Long {
+        val fadeMs = a.effectiveCrossfadeMs ?: a.crossfadeMs
+        val elapsedMs = a.fadeStartedAtMs?.let { now - it } ?: fadeMs
+        return (fadeMs - elapsedMs).coerceIn(HANDOFF_AUX_RAMP_MIN_MS, HANDOFF_AUX_RAMP_MAX_MS)
+    }
+
+    /** 交权后对齐期间 B 继续升到满音量；B 卡住被静音后不再碰它。 */
+    private fun rampAuxAfterTakeover(a: Active, now: Long) {
+        if (a.handoffAuxRampMs <= 0L || a.stallFrozenAuxSourceMs != null) return
+        val q = ((now - a.handoffAuxRampStartMs).toFloat() / a.handoffAuxRampMs).coerceIn(0f, 1f)
+        auxPlayer.volume = a.handoffAuxVolumeFrom + (a.baseVolume - a.handoffAuxVolumeFrom) * q
+        if (q >= 1f) a.handoffAuxRampMs = 0L
+    }
+
+    /** 主播放器此时静音：微调它的速度追平偏差（听不到），B 照常出声。 */
+    private fun nudgeMainToward(a: Active, signedDriftMs: Long) {
+        val correction = (signedDriftMs / HANDOFF_NUDGE_HORIZON_MS).coerceIn(-MAX_HANDOFF_NUDGE, MAX_HANDOFF_NUDGE)
+        a.alignNudged = a.alignNudged || kotlin.math.abs(correction) > 0.001
+        nudgeSpeed(mainPlayer, (a.handoffSpeed * (1.0 - correction)).toFloat(), a.basePlaybackParameters.pitch)
+    }
+
+    /**
+     * B 已停（卡住或播完）且已静音：主播放器播到 B 停下的位置（容差内）就淡入；
+     * 落后太多（主播放器异常）交给只向前的续接。
+     */
+    private fun continueAfterAuxStall(
+        a: Active,
+        reason: String,
+        actualResumeMs: Long,
+        handoffStartedAtMs: Long,
+        frozenAuxSourceMs: Long,
+        now: Long,
+    ) {
+        auxPlayer.volume = 0f
+        val mainSourceMs = mainSourcePositionMs(a) ?: run {
+            cancel("aux-not-playing-main-position-unavailable")
+            return
+        }
+        val driftMs = mainSourceMs - frozenAuxSourceMs
+        // 落后超过“一次 seek 起播滞后”时，静音追赶比向前 seek 的空洞更长：交给只向前的续接。
+        val maxCatchUpMs = minOf(MAX_STALL_CATCH_UP_MS, learnedSeekLagMs + STALL_CATCH_UP_SEEK_MARGIN_MS)
+        if (driftMs < -maxCatchUpMs) {
+            cancel("aux-not-playing-main-behind-${driftMs}ms")
+            return
+        }
+        if (driftMs < -STALL_CATCH_UP_TOLERANCE_MS) {
+            // 按落后量应在这段时间内追上；超时说明主播放器自己也停了，不能两边静音地一直等。
+            val speed = mainPlayer.playbackParameters.speed.takeIf { it > 0f } ?: 1f
+            val deadlineMs = (a.stallSwitchBehindMs / speed).toLong() + learnedSeekLagMs + STALL_CATCH_UP_GRACE_MS
+            if (now - a.stallSwitchAtMs > deadlineMs) {
+                cancel("aux-not-playing-main-stalled")
+                return
+            }
+            scheduleHandoffWait(a, reason, actualResumeMs, handoffStartedAtMs)
+            return
+        }
+        mainPlayer.setPlaybackParameters(PlaybackParameters(a.handoffSpeed, a.basePlaybackParameters.pitch))
+        fadeMainInAuxOut(
+            a = a,
+            reason = "aux-stalled-switch",
+            actualResumeMs = actualResumeMs,
+            handoffStartedAtMs = handoffStartedAtMs,
+            fadeStartedAtMs = now,
+            initialDriftMs = kotlin.math.abs(driftMs),
+            auxStalledSwitch = true,
+        )
+    }
+
     private fun fadeMainInAuxOut(
         a: Active,
         reason: String,
@@ -648,9 +1404,11 @@ internal class CrossfadeController(
         handoffStartedAtMs: Long,
         fadeStartedAtMs: Long,
         initialDriftMs: Long,
+        auxStalledSwitch: Boolean = false,
     ) {
         if (active !== a) return
-        if (!auxIsAdvancing(a, SystemClock.elapsedRealtime())) {
+        // B 卡住后的切换：主播放器已确认在正常出声，不再因 B 停滞而取消。
+        if (!auxStalledSwitch && auxStalledTooLong(a, SystemClock.elapsedRealtime())) {
             cancel("aux-not-playing-during-handoff-fade")
             return
         }
@@ -659,14 +1417,24 @@ internal class CrossfadeController(
             mainPlayer.playbackState != Player.STATE_READY || !mainPlayer.isPlaying
         ) {
             mainPlayer.volume = 0f
-            auxPlayer.volume = a.baseVolume
+            // 卡住的 B 不能恢复音量：它恢复后会从旧位置满音量重播。
+            if (!auxStalledSwitch) auxPlayer.volume = a.baseVolume
+            a.handoffAuxRampMs = 0L
+            a.handoffFadeAuxFrom = null
             waitForMainReadyThenFinish(a, reason, actualResumeMs, handoffStartedAtMs)
             return
         }
         val elapsed = SystemClock.elapsedRealtime() - fadeStartedAtMs
-        val p = (elapsed.toFloat() / HANDOFF_FADE_MS.toFloat()).coerceIn(0f, 1f)
+        val fadeMs = if (a.rendered == null && !auxStalledSwitch && initialDriftMs > HANDOFF_ALIGNMENT_TOLERANCE_MS) {
+            SHORT_CONTINUATION_FADE_MS
+        } else {
+            HANDOFF_FADE_MS.toFloat()
+        }
+        val p = (elapsed.toFloat() / fadeMs).coerceIn(0f, 1f)
+        // B 从它此刻的实际音量淡出（交权后的续升可能还没到满），不跳回满音量。
+        val auxFrom = a.handoffFadeAuxFrom ?: auxPlayer.volume.also { a.handoffFadeAuxFrom = it }
         mainPlayer.volume = a.baseVolume * p
-        auxPlayer.volume = a.baseVolume * (1f - p)
+        auxPlayer.volume = if (auxStalledSwitch) 0f else auxFrom * (1f - p)
         val handoffSpeed = a.handoffSpeed + ((a.basePlaybackParameters.speed - a.handoffSpeed) * p)
         // 此时两边是同一首歌，必须一起回到基准速度，不能在重叠出声时仅让 A 变速。
         val parameters = PlaybackParameters(handoffSpeed, a.basePlaybackParameters.pitch)
@@ -682,13 +1450,15 @@ internal class CrossfadeController(
                         handoffStartedAtMs,
                         fadeStartedAtMs,
                         initialDriftMs,
+                        auxStalledSwitch,
                     )
                 },
-                TICK_MS,
+                if (a.rendered == null) RAMP_TICK_MS else TICK_MS,
             )
             return
         }
-        val finalDriftMs = mainSourcePositionMs(a)?.let { mainSourceMs ->
+        // 切换时 B 已冻结，结束时再比对它没有意义：记录切换那一刻的偏差。
+        val finalDriftMs = if (auxStalledSwitch) initialDriftMs else mainSourcePositionMs(a)?.let { mainSourceMs ->
             kotlin.math.abs(mainSourceMs - auxSourcePositionMs(a))
         } ?: initialDriftMs
         finishHandoff(
@@ -730,6 +1500,9 @@ internal class CrossfadeController(
                 "plannedResumeDriftMs" to kotlin.math.abs(actualResumeMs - a.resumePositionMs),
                 "handoffDriftMs" to handoffDriftMs,
                 "alignmentAttempts" to a.alignmentAttempts,
+                "alignNudged" to a.alignNudged,
+                "alignElapsedMs" to a.alignPlayingSinceMs?.let { now - it },
+                "learnedSeekLagMs" to learnedSeekLagMs,
                 "effectiveCrossfadeMs" to a.effectiveCrossfadeMs,
                 "handoffDurationMs" to (now - handoffStartedAtMs).coerceAtLeast(0L),
                 "beatPhaseTracking" to a.beatPhaseTracking,
@@ -768,6 +1541,15 @@ internal class CrossfadeController(
 
     private fun auxSourcePositionMs(a: Active): Long {
         val relativePositionMs = auxPlayer.currentPosition.coerceAtLeast(0L)
+        a.rendered?.let { bridge ->
+            // 尾段之后片段与下一首逐样本一致；过渡段内按入点→尾段起点线性近似（变速段）。
+            if (relativePositionMs >= bridge.tailStartMs) {
+                return (bridge.incomingTailStartSourceMs + (relativePositionMs - bridge.tailStartMs)).roundToLong()
+            }
+            val progress = ((relativePositionMs - bridge.leadInMs) / (bridge.tailStartMs - bridge.leadInMs))
+                .coerceIn(0.0, 1.0)
+            return (a.nextStartMs + (bridge.incomingTailStartSourceMs - a.nextStartMs) * progress).roundToLong()
+        }
         return (a.nextStartMs + relativePositionMs).coerceAtLeast(a.nextStartMs)
     }
 
@@ -799,6 +1581,9 @@ internal class CrossfadeController(
         val speed = mainPlayer.playbackParameters.speed.coerceAtLeast(0.1f)
         return (mediaRemainingMs / speed).toLong().coerceAtLeast(0L)
     }
+
+    private fun mainAudibleRemainingRealtimeMs(a: Active): Long? =
+        mainRemainingRealtimeMs()?.let { (it - a.outgoingTailTrimMs).coerceAtLeast(0L) }
 
     /**
      * 激活后的 transition 只依赖“当前曲 -> 下一曲”这一对。AI Radio 在尾部 append 队列时
@@ -896,8 +1681,21 @@ internal class CrossfadeController(
                 reason.startsWith("main-seek-failed") || reason.startsWith("main-error")) &&
                 hasExpectedQueuePair(a)
         }
-        if (continuationMs != null) {
+        // 主播放器已经在播下一首、只差几百毫秒：不再 seek（seek 会再停顿一次起播滞后），直接交叉接回。
+        // 主播放器在前（跳过一点可接受）或只落后一点：不再 seek；落后更多则向前 seek，避免重放。
+        val continuationOffsetMs = continuationMs?.let { cont -> mainSourcePositionMs(a)?.let { it - cont } }
+        val minContinuationOffsetMs = if (a.normalPlayback || (a.rendered == null && !a.takingOver)) {
+            0L
+        } else {
+            -HANDOFF_FORCED_BEHIND_MS
+        }
+        val mainAlreadyContinuing = continuationMs != null && mainPlayer.isPlaying &&
+            mainPlayer.currentMediaItemIndex == a.nextIndex && mainPlayer.currentMediaItem?.mediaId == a.nextId &&
+            continuationOffsetMs != null && continuationOffsetMs >= minContinuationOffsetMs
+        val mainFrom = if (a.rendered == null && mainAlreadyContinuing) mainPlayer.volume else 0f
+        if (continuationMs != null && !mainAlreadyContinuing) {
             runCatching {
+                if (a.rendered == null) mainPlayer.volume = 0f
                 seekMainToSourcePosition(a, maxOf(continuationMs, mainSourcePositionMs(a) ?: 0L))
                 if (mainPlayer.playbackState == Player.STATE_IDLE || mainPlayer.playbackState == Player.STATE_ENDED) {
                     mainPlayer.prepare()
@@ -905,10 +1703,20 @@ internal class CrossfadeController(
             }
             expectedMainSeek = null
         }
-        restorePlayers(a)
-        runCatching { auxPlayer.stop() }
-        runCatching { auxPlayer.clearMediaItems() }
         protectedNextMediaId = null
+        if (continuationMs != null && auxPlayer.isPlaying && auxPlayer.volume > 0f) {
+            // B 正在出声：主播放器接着同一位置淡入、B 同步淡出，不留音量空洞。
+            // 两边错位较大时交叉要短，否则同一段内容错开叠在一起很明显。
+            val offsetMs = if (mainAlreadyContinuing) kotlin.math.abs(continuationOffsetMs ?: 0L) else 0L
+            val fadeMs = if (offsetMs > HANDOFF_ACCEPTABLE_DRIFT_MS) SHORT_CONTINUATION_FADE_MS else CONTINUATION_FADE_IN_MS
+            crossfadeAuxIntoMain(a, fadeMs, mainFrom)
+        } else {
+            val restoredVolume = if (a.rendered == null && continuationMs != null) mainFrom else a.baseVolume
+            restorePlayers(a, restoredVolume)
+            runCatching { auxPlayer.stop() }
+            runCatching { auxPlayer.clearMediaItems() }
+            if (continuationMs != null && mainFrom < a.baseVolume) fadeInMainAfterContinuation(a.baseVolume, mainFrom)
+        }
         DiagnosticsLogStore.record(
             area = "automix",
             event = "realtime_crossfade_cancel",
@@ -917,8 +1725,10 @@ internal class CrossfadeController(
                 "pairKey" to a.pairKey,
                 "queueVersion" to a.queueVersion,
                 "reason" to reason,
+                "progress" to "%.2f".format(a.lastFadeProgress),
                 "preservedNextSourcePositionMs" to continuationMs,
-            ),
+                "mainAlreadyContinuing" to mainAlreadyContinuing,
+            ) + auxDiagnostics(),
         )
         onResult(
             TransitionResult(
@@ -933,8 +1743,10 @@ internal class CrossfadeController(
         )
     }
 
-    private fun restorePlayers(a: Active) {
-        mainPlayer.volume = a.baseVolume
+    private fun restorePlayers(a: Active, mainVolume: Float = a.baseVolume) {
+        mainFx.reset()
+        auxFx.reset()
+        mainPlayer.volume = mainVolume
         auxPlayer.volume = 0f
         runCatching { mainPlayer.setPlaybackParameters(a.basePlaybackParameters) }
         runCatching { auxPlayer.setPlaybackParameters(PlaybackParameters(1f)) }
@@ -943,7 +1755,7 @@ internal class CrossfadeController(
 
     fun release() {
         cancel("release")
-        runCatching { auxPlayer.release() }
+        if (auxiliary.isInitialized()) runCatching { auxPlayer.release() }
     }
 
     companion object {
@@ -953,26 +1765,88 @@ internal class CrossfadeController(
         /** Service 是唯一交接者，ViewModel 的自动恢复和预热不能同时重建下一首。 */
         val ownsTransition: Boolean get() = protectedNextMediaId != null
 
-        fun protectsMediaItem(mediaId: String): Boolean = protectedNextMediaId == mediaId
+        /** 只看实时双播放器交接（不含拼接提交）。 */
+        fun protectsRealtimeTransition(mediaId: String): Boolean = protectedNextMediaId == mediaId
+
+        fun protectsMediaItem(mediaId: String): Boolean =
+            protectedNextMediaId == mediaId || app.pipo.nativeapp.playback.splice.SpliceRuntime.protects(mediaId)
 
         private const val TICK_MS = 33L
         private const val START_TICK_MS = 8L
         private const val START_SCHEDULING_LEAD_MS = 100L
         private const val INTERNAL_SEEK_TOLERANCE_MS = 2L
-        private const val AUX_TAIL_PAD_MS = 4_000L
-        private const val AUX_READY_TIMEOUT_MS = 3_000L
-        private const val AUX_START_TIMEOUT_MS = 750L
+        // B 在交接点之后保留的素材：要容得下“起播冻结 + 稳定 + 微调 + 淡变”，否则 B 会在主播放器静音时播完。
+        private const val AUX_TAIL_PAD_MS = 12_000L
+        private const val AUX_READY_TIMEOUT_MS = 10_000L
+        // 蓝牙等输出设备起播时位置上报会冻结几百毫秒，给足起播确认时间。
+        private const val AUX_START_TIMEOUT_MS = 2_000L
         private const val AUX_PROGRESS_STALL_MS = 300L
-        private const val MIN_AUX_BUFFER_MS = 2_500L
+        private const val MIN_AUX_BUFFER_MS = 4_000L
+        private const val AUX_FADE_STALL_TOLERANCE_MS = 2_500L
+        // 交接对齐阶段 B 停住这么久就直接让主播放器出声（主播放器此时已在正常播 B）。
+        private const val AUX_HANDOFF_SWITCH_STALL_MS = 350L
+        // 起播后 A 可以在 B 持续出声时 seek，此处仅预留调度余量。
+        private const val REALTIME_HANDOFF_RESERVE_MS = 3L * TICK_MS
+        private const val REALTIME_RECOVERY_FADE_MS = 300L
+        private const val CONTINUATION_FADE_IN_MS = 450f
+        private const val CONTINUATION_WAIT_MS = 2_000L
+        private const val RAMP_TICK_MS = 16L
         private const val MIN_OUTGOING_BUFFER_MS = 3_500L
         private const val MIN_EFFECTIVE_CROSSFADE_MS = 1_500L
-        private const val HANDOFF_TAKEOVER_PROGRESS = 0.90f
-        private const val HANDOFF_TARGET_LEAD_MS = 0L
-        private const val HANDOFF_ALIGNMENT_TOLERANCE_MS = 20L
-        private const val MAX_HANDOFF_ALIGNMENT_ATTEMPTS = 3
+        private const val DEFAULT_HANDOFF_T = 0.90f
+        /** 音色保护：人声可闻时高通最多掐到这里（只去低音）；权重过渡时长。 */
+        private const val VOCAL_SAFE_HIGHPASS_HZ = 100f
+        private const val VOCAL_GUARD_RAMP_MS = 250f
+        private const val DEFAULT_BEAT_MS = 500.0
+        private const val RENDERED_MEDIA_ID_PREFIX = "automix-render:"
+        private const val RENDER_HANDOFF_IN_MS = 150f
+        private const val RENDER_ALIGN_TOLERANCE_MS = 10L
+        private const val MAX_RENDER_ALIGN_ATTEMPTS = 3
+        private const val RENDER_MIN_HANDOFF_ROOM_MS = 400L
+        private const val RENDER_TAIL_HANDOFF_DELAY_MS = 150L
+        // 实测 seek→出声滞后约 40ms；起始提前量按此设定，之后按偏差自适应。
+        private const val HANDOFF_SEEK_LEAD_MS = 40L
+        private const val MAX_HANDOFF_LEAD_MS = 800L
+        // 校准用尽后偏差仍在此范围内就照常 180ms 交接（轻微重影好过音量空洞）。
+        private const val HANDOFF_ACCEPTABLE_DRIFT_MS = 60L
+        // 刚出声后等位置上报稳定再测偏差；偏差小就静音微调速度追平，大才重新 seek。
+        private const val HANDOFF_SETTLE_MS = 300L
+        private const val HANDOFF_RESEEK_DRIFT_MS = 200L
+        /** 重新落点除“滞后 + 稳定 + 淡变”外再留的余量。 */
+        private const val RESEEK_ROOM_MARGIN_MS = 400L
+        /** 收尾窗口：主播放器最多落后 100ms（再多听得出重放）、最多领先 400ms（跳过一点）。 */
+        private const val HANDOFF_FORCED_BEHIND_MS = 100L
+        private const val HANDOFF_FORCED_AHEAD_MS = 400L
+        /** B 停下后主播放器追到冻结点的容差，以及最多等它追多远。 */
+        private const val STALL_CATCH_UP_TOLERANCE_MS = 30L
+        private const val MAX_STALL_CATCH_UP_MS = 1_500L
+        /** 落后超过“seek 滞后 + 这么多”就不静音追赶，改为向前 seek 续接。 */
+        private const val STALL_CATCH_UP_SEEK_MARGIN_MS = 200L
+        /** 追冻结点的超时余量（主播放器自己也卡住时放弃）。 */
+        private const val STALL_CATCH_UP_GRACE_MS = 300L
+        /** 续接时两边错位较大，交叉缩短到这么长。 */
+        private const val SHORT_CONTINUATION_FADE_MS = 120f
+        private const val KEY_SEEK_LAG_MS = "handoff-seek-lag-ms"
+        private const val HANDOFF_STABLE_SAMPLES = 3
+        // 实时模式下 B 一直在正常出声，主播放器静音追平可以慢慢来；渲染模式受尾段长度限制。
+        private const val HANDOFF_ALIGN_BUDGET_MS = 9_000L
+        private const val HANDOFF_NUDGE_HORIZON_MS = 700.0
+        private const val MAX_HANDOFF_NUDGE = 0.08
+        // 位置比起播点多走这么多才算真正出声。
+        private const val START_ADVANCE_MIN_MS = 60L
+        private const val MAIN_START_FREEZE_MAX_MS = 2_500L
+        private const val RENDER_RESEEK_DRIFT_MS = 150L
+        // 速度改变会让音频处理链排空一次：变化够大才下发，避免每帧都改。
+        private const val MIN_NUDGE_SPEED_STEP = 0.004f
+        private const val HANDOFF_MIN_AUX_REMAINING_MS = 900.0
+        private const val HANDOFF_ALIGNMENT_TOLERANCE_MS = 10L
+        private const val MAX_HANDOFF_ALIGNMENT_ATTEMPTS = 2
         private const val HANDOFF_READY_SOFT_TIMEOUT_MS = 900L
         private const val HANDOFF_READY_HARD_TIMEOUT_MS = 3_500L
         private const val HANDOFF_FADE_MS = 180L
+        /** 交权后 B 升到满音量的时长范围：按淡变剩余时间，最短不硬跳，最长别拖到对齐结束之后。 */
+        private const val HANDOFF_AUX_RAMP_MIN_MS = 200L
+        private const val HANDOFF_AUX_RAMP_MAX_MS = 1_500L
         private const val MAX_INITIAL_PHASE_ERROR_MS = 65.0
         private const val MAX_TRACKING_PHASE_ERROR_MS = 110.0
         private const val PHASE_DEADBAND_MS = 8.0

@@ -4,30 +4,49 @@ import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.PipoGraph
 import app.pipo.nativeapp.data.agent.domain.ArtistScope
 import app.pipo.nativeapp.data.agent.domain.MusicGoal
+import app.pipo.nativeapp.data.agent.domain.MusicSelectionMode
 import app.pipo.nativeapp.data.agent.domain.PlannedAction
 import app.pipo.nativeapp.data.agent.domain.PlayMode
 import app.pipo.nativeapp.data.agent.domain.QueueValidation
+import app.pipo.nativeapp.data.agent.domain.QueueRequirementIssue
 import app.pipo.nativeapp.data.agent.domain.TrackRequirement
 import app.pipo.nativeapp.data.agent.normalize.CatalogConstraintMatcher
 import app.pipo.nativeapp.data.agent.normalize.CommandTextSignals
 import app.pipo.nativeapp.data.agent.resolve.ArtistResolver
+import app.pipo.nativeapp.data.agent.resolve.TrackResolver
 
 class QueueValidator(
     private val metadataForTrack: (NativeTrack) -> TrackConstraintMetadata = ConstraintScorer::pipoMetadata,
     private val constraintScorer: ConstraintScorer = ConstraintScorer(metadataForTrack),
 ) {
+    @Suppress("UNUSED_PARAMETER")
     fun validateStructured(actions: List<PlannedAction>, userText: String = ""): QueueValidation {
-        val play = actions.filterIsInstance<PlannedAction.PlayTracks>().firstOrNull()
-        val tracks = play?.tracks.orEmpty()
-        val goal = play?.primaryGoal
-        val includeRequirements = goal?.mustInclude.orEmpty()
-        val closer = goal?.closer
-        val requiredArtists = goal?.primaryArtists.orEmpty()
-        val artistScope = goal?.artistScope ?: ArtistScope.Focus
-        val excludeTerms = goal?.excludeTerms.orEmpty() + goal?.styleProfile?.avoidTags.orEmpty() + goal?.aiAvoidStyles.orEmpty()
+        val validations = actions.filterIsInstance<PlannedAction.PlayTracks>().map(::validateStructuredPlay)
+        return QueueValidation(
+            passed = validations.all { it.passed },
+            messages = validations.flatMap { it.messages }.distinct(),
+            primarySatisfied = validations.all { it.primarySatisfied },
+            mustIncludeSatisfied = validations.all { it.mustIncludeSatisfied },
+            closerSatisfied = validations.all { it.closerSatisfied },
+            missingRequirements = validations.flatMap { it.missingRequirements },
+            matchedAcceptedIds = validations.flatMap { it.matchedAcceptedIds }.distinct(),
+        )
+    }
+
+    private fun validateStructuredPlay(play: PlannedAction.PlayTracks): QueueValidation {
+        val tracks = play.tracks
+        val goal = play.primaryGoal
+        val includeRequirements = goal.mustInclude
+        val closer = goal.closer
+        val requiredArtists = goal.primaryArtists
+        val artistScope = goal.artistScope
+        val excludeTerms = goal.excludeTerms + goal.styleProfile.avoidTags + goal.aiAvoidStyles
         val messages = mutableListOf<String>()
-        if (tracks.any { !app.pipo.nativeapp.data.FunctionalMusicFilter.acceptsCategory(it, userText) }) {
-            messages.add("religious_category_not_requested")
+        if (play.resolutionIssues.isNotEmpty()) {
+            messages.add("track_resolution_failed:" + play.resolutionIssues.joinToString("|") { "${it.requirement.title}:${it.stage}" })
+        }
+        play.desiredCount?.let { desired ->
+            if (desired <= 0 || tracks.size != desired) messages.add("track_count_mismatch:${tracks.size}/$desired")
         }
         var primarySatisfied = true
         var mustIncludeSatisfied = true
@@ -37,26 +56,29 @@ class QueueValidator(
 
         validateStructuredTarget(play, messages)
 
-        val primaryTracks = goal?.primaryTracks.orEmpty()
-        if (primaryTracks.isNotEmpty() && play != null) {
-            val missing = primaryTracks.filter { requirement ->
-                tracks.none { requirementMatches(it, requirement) }
+        val primaryTracks = goal.primaryTracks
+        if (goal.selectionMode == MusicSelectionMode.ExactTrack) {
+            val expectedCount = primaryTracks.size.takeIf { it > 0 } ?: if (play.target != null) 1 else 0
+            if (expectedCount == 0) messages.add("exact_track_target_missing")
+            if (tracks.size != expectedCount) messages.add("exact_track_count_mismatch:${tracks.size}/$expectedCount")
+        }
+        if (primaryTracks.isNotEmpty()) {
+            val missing = primaryTracks.filterIndexed { index, requirement ->
+                tracks.getOrNull(index)?.let { requirementMatches(it, requirement) } != true
             }
             if (missing.isNotEmpty()) {
-                messages.add("primary_tracks_missed:" + missing.take(3).joinToString("|") { it.title })
+                messages.add("primary_tracks_missing_or_out_of_order:" + missing.joinToString("|") { it.title })
                 primarySatisfied = false
             }
         }
 
-        if (requiredArtists.isNotEmpty() && play != null) {
-            val exceptionTitles = (includeRequirements + listOfNotNull(closer))
-                .map { CommandTextSignals.normalizeForMatch(it.title) }
-                .toSet()
+        if (requiredArtists.isNotEmpty()) {
+            val exceptions = includeRequirements + listOfNotNull(closer)
             primarySatisfied = primarySatisfied && validateArtistScope(
                 tracks = tracks,
                 requiredArtists = requiredArtists,
                 artistScope = artistScope,
-                exceptionTitles = exceptionTitles,
+                exceptions = exceptions,
                 messages = messages,
             )
         }
@@ -67,14 +89,14 @@ class QueueValidator(
                 mustIncludeSatisfied = false
             }
         }
-        if (closer != null && play?.mode != PlayMode.InsertNext && tracks.isNotEmpty()) {
-            closerSatisfied = requirementMatches(tracks.last(), closer)
+        if (closer != null && play.mode != PlayMode.InsertNext) {
+            closerSatisfied = tracks.lastOrNull()?.let { requirementMatches(it, closer) } == true
             if (!closerSatisfied) messages.add("closer_missed")
         }
         if (excludeTerms.isNotEmpty() && tracks.any { constraintScorer.hitsAvoidTerm(it, excludeTerms) }) {
             messages.add("exclude_term_hit")
         }
-        if (goal?.styleProfile?.energy == "low" && openingTooHighEnergy(tracks.firstOrNull())) {
+        if (goal.styleProfile.energy == "low" && openingTooHighEnergy(tracks.firstOrNull())) {
             messages.add("opening_energy_too_high")
         }
         return QueueValidation(
@@ -84,7 +106,14 @@ class QueueValidator(
             primarySatisfied = primarySatisfied,
             mustIncludeSatisfied = mustIncludeSatisfied,
             closerSatisfied = closerSatisfied,
-        )
+        ).withRequirementEvidence(
+            tracks, play.target, primaryTracks, includeRequirements,
+            closer.takeUnless { play.mode == PlayMode.InsertNext },
+            orderedPrimary = true,
+        ).let { validation ->
+            validation.copy(missingRequirements = (play.resolutionIssues + validation.missingRequirements)
+                .distinctBy { it.requirement to it.placement })
+        }
     }
 
     fun validate(userText: String, actions: List<PlannedAction>): QueueValidation {
@@ -122,14 +151,12 @@ class QueueValidator(
         }
 
         if (requiredArtists.isNotEmpty() && play != null) {
-            val exceptionTitles = (
-                play.primaryGoal.mustInclude + listOfNotNull(play.primaryGoal.closer)
-            ).map { CommandTextSignals.normalizeForMatch(it.title) }.toSet()
+            val exceptions = play.primaryGoal.mustInclude + listOfNotNull(play.primaryGoal.closer)
             primarySatisfied = primarySatisfied && validateArtistScope(
                 tracks = tracks,
                 requiredArtists = requiredArtists,
                 artistScope = artistScope,
-                exceptionTitles = exceptionTitles,
+                exceptions = exceptions,
                 messages = messages,
             )
         }
@@ -165,7 +192,65 @@ class QueueValidator(
             primarySatisfied = primarySatisfied,
             mustIncludeSatisfied = mustIncludeSatisfied,
             closerSatisfied = closerSatisfied,
+        ).withRequirementEvidence(
+            tracks, directTarget(userText, play), primaryTracks,
+            listOfNotNull(includeTitle?.let { TrackRequirement(it) }),
+            closerTitle?.takeUnless { play?.mode == PlayMode.InsertNext || tracks.isEmpty() }?.let { TrackRequirement(it) },
         )
+    }
+
+    private fun QueueValidation.withRequirementEvidence(
+        tracks: List<NativeTrack>,
+        target: TrackRequirement?,
+        primary: List<TrackRequirement>,
+        included: List<TrackRequirement>,
+        closer: TrackRequirement?,
+        orderedPrimary: Boolean = false,
+    ): QueueValidation {
+        if (passed) return this
+        val missing = mutableListOf<QueueRequirementIssue>()
+        val matched = linkedSetOf<String>()
+        fun check(requirement: TrackRequirement, placement: String, eligible: List<NativeTrack>) {
+            val matches = eligible.filter { requirementMatches(it, requirement) }
+            if (matches.isNotEmpty()) {
+                matched.addAll(matches.map { it.id })
+                return
+            }
+            val wrongPosition = tracks.filter { requirementMatches(it, requirement) }
+            val sameTitle = tracks.filter { titleMatches(it, requirement.title) }
+            val relatedVersions = tracks.filter { track ->
+                val actual = versionBaseKey(track.title)
+                actual.isNotBlank() && actual == versionBaseKey(requirement.title)
+            }
+            val (stage, candidates) = when {
+                wrongPosition.isNotEmpty() -> "position_mismatch" to (wrongPosition + eligible)
+                sameTitle.isNotEmpty() -> "artist_mismatch" to sameTitle
+                relatedVersions.isNotEmpty() -> "version_mismatch" to relatedVersions
+                else -> "title_not_found" to (eligible.ifEmpty { tracks })
+            }
+            missing.add(QueueRequirementIssue(requirement, placement, stage, candidates.distinctBy { it.id }.take(3)))
+        }
+        target?.let { check(it, "target", tracks.take(1)) }
+        primary.forEachIndexed { index, requirement ->
+            check(requirement, if (orderedPrimary) "primary[$index]" else "primary", if (orderedPrimary) tracks.drop(index).take(1) else tracks)
+        }
+        included.forEach { check(it, "must_include", tracks) }
+        closer?.let { check(it, "closer", tracks.takeLast(1)) }
+        return copy(missingRequirements = missing, matchedAcceptedIds = matched.take(32))
+    }
+
+    // Used for evidence only. Removing a version suffix here never accepts a track.
+    private fun versionBaseKey(title: String): String =
+        CommandTextSignals.normalizeForMatch(title.replace(VERSION_SUFFIX, ""))
+
+    private fun directTarget(userText: String, play: PlannedAction.PlayTracks?): TrackRequirement? {
+        if (play == null) return null
+        return when (play.mode) {
+            PlayMode.PlayNow -> CommandTextSignals.artistTrackTarget(userText) ?: CommandTextSignals.connectiveLeadTrack(userText)
+            // Only parse a direct title for a single-track insertion.
+            PlayMode.InsertNext -> if (play.tracks.size > 1) null else CommandTextSignals.insertNextTrack(userText)
+            PlayMode.ReplaceQueue -> null
+        }
     }
 
     private fun validateDirectTarget(
@@ -174,14 +259,7 @@ class QueueValidator(
         messages: MutableList<String>,
     ) {
         if (play == null) return
-        val target: TrackRequirement? = when (play.mode) {
-            PlayMode.PlayNow -> CommandTextSignals.artistTrackTarget(userText) ?: CommandTextSignals.connectiveLeadTrack(userText)
-            // 批量插播（“这首听完放 X 的歌/下一首开始听 Y”）原话里没有具体歌名，
-            // 正则会把“开始听taylor”这类短语误当歌名 → 首曲必然对不上而被阻断。
-            // 只对单曲插播做文本目标校验；结构化 target 的校验在 validateStructuredTarget 不受影响。
-            PlayMode.InsertNext -> if (play.tracks.size > 1) null else CommandTextSignals.insertNextTrack(userText)
-            PlayMode.ReplaceQueue -> null
-        }
+        val target = directTarget(userText, play)
         val first = play.tracks.firstOrNull()
         if (target != null && first?.let { requirementMatches(it, target) } != true) {
             messages.add(if (play.mode == PlayMode.InsertNext) "insert_target_missed" else "direct_target_missed")
@@ -266,9 +344,9 @@ class QueueValidator(
         val unknown = evidence.count { it == ConstraintEvidence.Unknown }
         if (unknown > 0 || evidence.isEmpty()) {
             messages.add("${label}_unknown:$unknown/${tracks.size}")
-        } else {
-            messages.add("${label}_mismatch")
         }
+        val mismatched = evidence.count { it == ConstraintEvidence.Mismatch }
+        if (mismatched > 0) messages.add("${label}_mismatch:$mismatched/${tracks.size}")
         return false
     }
 
@@ -277,24 +355,20 @@ class QueueValidator(
     }
 
     private fun requirementMatches(track: NativeTrack, requirement: TrackRequirement): Boolean =
-        titleMatches(track, requirement.title) &&
-            (requirement.artist.isNullOrBlank() || artistMatchesAny(track.artist, listOf(requirement.artist)))
+        TrackResolver.matchesRequirement(track, requirement)
 
     private fun validateArtistScope(
         tracks: List<NativeTrack>,
         requiredArtists: List<String>,
         artistScope: ArtistScope,
-        exceptionTitles: Set<String>,
+        exceptions: List<TrackRequirement>,
         messages: MutableList<String>,
     ): Boolean {
         if (requiredArtists.isEmpty()) return true
         val artistKeys = requiredArtists
             .map(CommandTextSignals::normalizeForMatch)
             .filter { it.isNotBlank() }
-        val scopedTracks = tracks.filterNot { track ->
-            val title = CommandTextSignals.normalizeForMatch(track.title)
-            exceptionTitles.any { it.isNotBlank() && (title == it || title.contains(it) || it.contains(title)) }
-        }
+        val scopedTracks = tracks.filterNot { track -> exceptions.any { requirementMatches(track, it) } }
         return when (artistScope) {
             ArtistScope.Strict -> {
                 val illegal = scopedTracks.filterNot { artistMatchesAny(it.artist, artistKeys) }
@@ -332,16 +406,8 @@ class QueueValidator(
             else -> true
         }
 
-    private fun artistMatchesAny(actualRaw: String, artistKeys: List<String>): Boolean {
-        return actualRaw.split("/", "&", ",", "、")
-            .map(ArtistResolver::identityKey)
-            .filter { it.isNotBlank() }
-            .any { actual ->
-                artistKeys.any { expected ->
-                    actual == ArtistResolver.identityKey(expected)
-                }
-            }
-    }
+    private fun artistMatchesAny(actualRaw: String, artistKeys: List<String>): Boolean =
+        ArtistResolver.matchesAnyCredit(actualRaw, artistKeys)
 
     private fun trackLanguage(track: NativeTrack): String? {
         return constraintScorer.verifiedLanguage(track)
@@ -363,5 +429,11 @@ class QueueValidator(
             if (run >= 3) return true
         }
         return false
+    }
+
+    private companion object {
+        private const val VERSION_LABEL =
+            """(?:\blive\b|现场|現場|演唱会|演唱會|remaster|重制|\bcover\b|翻唱|伴奏|karaoke|instrumental|remix|混音|acoustic|unplugged|不插电|demo)"""
+        val VERSION_SUFFIX = Regex("""(?:\s*[（(\[【][^()（）\[\]【】]*$VERSION_LABEL[^()（）\[\]【】]*[）)\]】]|\s+[-–—]\s+[^-–—]*$VERSION_LABEL[^-–—]*)\s*$""", RegexOption.IGNORE_CASE)
     }
 }

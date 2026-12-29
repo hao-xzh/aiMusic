@@ -27,16 +27,29 @@ class LastPlaybackStore(context: Context) {
      *  之前裸 `var` 会让两个线程同时通过 `now - lastSavedAtMs < THROTTLE` 判断,都赋值同一个 now,
      *  都 launch 写盘 → 浪费一次 IO。CAS 保证只有"第一个抢到节流窗口的"会写。 */
     private val lastSavedAtMs = AtomicLong(0L)
-    private val writeRevision = AtomicLong(0L)
+    // A restored mixed queue can update its position before its next structure change.
+    private var activeMixedRevision = prefs.getLong(MIXED_REVISION_KEY, 0L)
+    private val writeRevision = AtomicLong(activeMixedRevision)
     private val writeLock = Any()
     private var metadataLoaded = false
     private var continuationJson: String? = null
     private var playbackMode: String? = null
+    private var latestSnapshot: Snapshot? = null
+    private val retiredTrackIds = mutableSetOf<String>()
+
+    data class MixedState(
+        val originals: Map<Int, NativeTrack>,
+        val automatic: Set<Int>,
+        val requested: Set<Int>,
+        val removed: Set<String>,
+    )
 
     data class Snapshot(
         val queue: List<NativeTrack>,
         val currentIndex: Int,
         val positionMs: Long,
+        val currentTrackId: String? = queue.getOrNull(currentIndex)?.id,
+        val mixed: MixedState? = null,
     )
 
     @Synchronized
@@ -103,18 +116,44 @@ class LastPlaybackStore(context: Context) {
     }
 
     fun load(): Snapshot? {
-        val raw = prefs.getString(KEY, null) ?: return null
         return try {
+            val (raw, mixedRevision, mixedPosition) = synchronized(writeLock) {
+                val raw = prefs.getString(KEY, null) ?: return null
+                Triple(raw, prefs.getLong(MIXED_REVISION_KEY, 0L), prefs.getLong(MIXED_POSITION_KEY, -1L))
+            }
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("queue") ?: return null
+            val mixed = if (obj.has("mixed")) obj.getJSONObject("mixed") else null
             val queue = mutableListOf<NativeTrack>()
+            val originalIndices = mutableListOf<Int>()
             for (i in 0 until arr.length()) {
                 val t = arr.optJSONObject(i) ?: continue
-                queue.add(decodeTrack(t) ?: continue)
+                val track = if (mixed == null) decodeTrack(t) else NativeTrackJson.decode(t)
+                queue.add(track ?: continue)
+                originalIndices.add(i)
             }
             if (queue.isEmpty()) return null
-            val idx = obj.optInt("currentIndex", 0).coerceIn(0, queue.size - 1)
-            val pos = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            val savedPosition = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            if (mixed != null) {
+                // Mixed metadata addresses queue slots, including repeated track IDs.
+                val index = obj.opt("currentIndex") as? Int ?: return null
+                val trackId = obj.opt("currentTrackId") as? String ?: return null
+                if (queue.size != arr.length() || queue.getOrNull(index)?.id != trackId) return null
+                val position = mixedPosition.takeIf {
+                    it >= 0L && mixedRevision > 0L && mixedRevision == obj.optLong("mixedRevision")
+                } ?: savedPosition
+                return Snapshot(queue, index, position, mixed = decodeMixed(mixed, queue.size))
+            }
+            val originalIndex = obj.optInt("currentIndex", 0).coerceIn(0, arr.length() - 1)
+            val trackId = obj.optString("currentTrackId").takeIf { it.isNotBlank() }
+                ?: arr.optJSONObject(originalIndex)?.optString("id")?.takeIf { it.isNotBlank() }
+            val exactIndex = originalIndices.indexOf(originalIndex)
+            val matchingIndex = exactIndex.takeIf { it >= 0 && queue[it].id == trackId }
+                ?: queue.indexOfFirst { it.id == trackId }
+            val idx = matchingIndex.takeIf { it >= 0 }
+                ?: originalIndices.indexOfFirst { it >= originalIndex }.takeIf { it >= 0 }
+                ?: return null
+            val pos = if (matchingIndex >= 0) savedPosition else 0L
             Snapshot(queue = queue, currentIndex = idx, positionMs = pos)
         } catch (_: Exception) {
             null
@@ -133,40 +172,175 @@ class LastPlaybackStore(context: Context) {
         if (!lastSavedAtMs.compareAndSet(prev, now)) return
         // 主线程只做一次窗口浅拷贝：长歌单保留当前曲附近，而不是永远截前 200 首。
         val (snap, snapIndex) = snapshotWindow(queue, currentIndex)
-        enqueueSnapshot(snap, snapIndex, positionMs)
+        enqueueSnapshot(Snapshot(snap, snapIndex, if (snap.isEmpty()) 0L else positionMs.coerceAtLeast(0L)))
     }
 
     /** 强制落盘（用户主动切歌 / 应用进入后台时调）—— 同样异步，不阻塞调用方 */
     fun save(queue: List<NativeTrack>, currentIndex: Int, positionMs: Long) {
         if (queue.isEmpty()) return
         val (snap, snapIndex) = snapshotWindow(queue, currentIndex)
-        enqueueSnapshot(snap, snapIndex, positionMs)
+        enqueueSnapshot(Snapshot(snap, snapIndex, positionMs.coerceAtLeast(0L)))
+    }
+
+    /** The caller supplies a stable, complete logical queue and its current slot. */
+    @Synchronized
+    fun saveMixed(
+        queue: List<NativeTrack>,
+        currentIndex: Int,
+        positionMs: Long,
+        mixed: MixedState,
+        mode: String,
+        continuation: AiQueueContinuationSnapshot?,
+    ) {
+        if (currentIndex !in queue.indices) return
+        metadataLoaded = true
+        continuationJson = continuation?.toJson()?.toString()
+        playbackMode = mode
+        enqueueSnapshot(Snapshot(queue, currentIndex, positionMs.coerceAtLeast(0L), mixed = mixed))
     }
 
     @Synchronized
-    private fun enqueueSnapshot(queue: List<NativeTrack>, currentIndex: Int, positionMs: Long) {
+    fun updateMixedPosition(positionMs: Long) {
+        val revision = activeMixedRevision
+        if (revision == 0L || revision != writeRevision.get()) return
+        val position = positionMs.coerceAtLeast(0L)
+        latestSnapshot?.let { snapshot ->
+            if (snapshot.positionMs == position) return
+            latestSnapshot = snapshot.copy(positionMs = position)
+        }
+        synchronized(writeLock) {
+            // A pending structure write will include the latest position when it publishes.
+            if (prefs.getLong(MIXED_REVISION_KEY, 0L) != revision) return
+            if (prefs.getLong(MIXED_POSITION_KEY, -1L) != position) {
+                prefs.edit().putLong(MIXED_POSITION_KEY, position).apply()
+            }
+        }
+    }
+
+    @Synchronized
+    private fun enqueueSnapshot(snapshot: Snapshot) {
+        val updated = withoutRetiredTracks(snapshot)
+        latestSnapshot = updated
         val metadata = metadata()
         val revision = writeRevision.incrementAndGet()
-        ioScope.launch { writeSnapshot(queue, currentIndex, positionMs, metadata, revision) }
+        activeMixedRevision = if (updated.mixed != null && !snapshot.isRetired(snapshot.currentIndex)) revision else 0L
+        ioScope.launch { writeSnapshot(updated, metadata, revision) }
+    }
+
+    /** Called on IO after the live timeline has retired this owned, expired audio. */
+    @Synchronized
+    fun pruneExpiredTracks(persistMetadata: Boolean = false, matches: (NativeTrack) -> Boolean): Int = synchronized(writeLock) {
+        val snapshot = latestSnapshot ?: load() ?: if (persistMetadata) Snapshot(emptyList(), 0, 0L) else return@synchronized 0
+        val removed = snapshot.queue.filter(matches) + snapshot.mixed?.originals?.values.orEmpty().filter(matches)
+        if (removed.isEmpty() && !persistMetadata) return@synchronized 0
+        retiredTrackIds.addAll(removed.map { it.id })
+        val tracksCurrentSlot = activeMixedRevision != 0L && !snapshot.isRetired(snapshot.currentIndex)
+        val revision = writeRevision.incrementAndGet() // An older queued IO write cannot resurrect retired entries.
+        val updated = withoutRetiredTracks(snapshot)
+        latestSnapshot = updated
+        activeMixedRevision = if (updated.mixed != null && tracksCurrentSlot) revision else 0L
+        val raw = encodeSnapshot(updated, metadata(), revision)
+        check(snapshotEditor(raw, updated, revision).commit()) { "Playback retirement could not be persisted" }
+        if (snapshot.mixed == null) removed.size else snapshot.queue.size - updated.queue.size
+    }
+
+    private fun Snapshot.isRetired(index: Int): Boolean {
+        val displayed = queue.getOrNull(index) ?: return false
+        val original = mixed?.originals?.get(index)
+        return displayed.id in retiredTrackIds || (original != null && original.id in retiredTrackIds)
+    }
+
+    private fun withoutRetiredTracks(snapshot: Snapshot): Snapshot {
+        if (retiredTrackIds.isEmpty()) return snapshot
+        val kept = snapshot.queue.withIndex().filterNot { snapshot.isRetired(it.index) }
+        if (kept.size == snapshot.queue.size) return snapshot
+        val index = kept.indexOfFirst { it.index >= snapshot.currentIndex }
+            .let { if (it < 0) (kept.size - 1).coerceAtLeast(0) else it }
+        val position = if (kept.getOrNull(index)?.index == snapshot.currentIndex) snapshot.positionMs else 0L
+        val mixed = snapshot.mixed?.takeIf { kept.isNotEmpty() }?.let { previous ->
+            val originals = mutableMapOf<Int, NativeTrack>()
+            val automatic = mutableSetOf<Int>()
+            val requested = mutableSetOf<Int>()
+            kept.forEachIndexed { newIndex, (oldIndex, _) ->
+                previous.originals[oldIndex]?.let { originals[newIndex] = it }
+                if (oldIndex in previous.automatic) automatic.add(newIndex)
+                if (oldIndex in previous.requested) requested.add(newIndex)
+            }
+            MixedState(originals, automatic, requested, previous.removed)
+        }
+        return Snapshot(kept.map { it.value }, index, position, mixed = mixed)
     }
 
     private fun writeSnapshot(
-        queue: List<NativeTrack>, currentIndex: Int, positionMs: Long,
-        metadata: Pair<String?, String?>, revision: Long,
+        snapshot: Snapshot, metadata: Pair<String?, String?>, revision: Long,
     ) {
+        val raw = encodeSnapshot(snapshot, metadata, revision)
+        synchronized(this) {
+            synchronized(writeLock) {
+                if (writeRevision.get() != revision) return
+                snapshotEditor(raw, latestSnapshot ?: snapshot, revision).apply()
+            }
+        }
+    }
+
+    private fun encodeSnapshot(snapshot: Snapshot, metadata: Pair<String?, String?>, revision: Long): String {
+        val mixed = snapshot.mixed
         val arr = JSONArray()
-        queue.forEach { arr.put(encodeTrack(it)) }
-        val safeIndex = if (queue.isEmpty()) 0 else currentIndex.coerceIn(0, queue.size - 1)
+        snapshot.queue.forEach { arr.put(if (mixed == null) encodeTrack(it) else NativeTrackJson.encode(it)) }
         val obj = JSONObject()
             .put("queue", arr)
-            .put("currentIndex", safeIndex)
-            .put("positionMs", positionMs.coerceAtLeast(0))
+            .put("currentIndex", snapshot.currentIndex)
+            .put("currentTrackId", snapshot.currentTrackId)
+            .put("positionMs", snapshot.positionMs)
             .put("savedAtMs", System.currentTimeMillis())
+        mixed?.let { obj.put("mixed", encodeMixed(it)).put("mixedRevision", revision) }
         metadata.first?.let { obj.put("continuation", it) }
         metadata.second?.let { obj.put("playbackMode", it) }
-        synchronized(writeLock) {
-            if (writeRevision.get() != revision) return
-            prefs.edit().putString(KEY, obj.toString()).apply()
+        return obj.toString()
+    }
+
+    private fun snapshotEditor(raw: String, snapshot: Snapshot, revision: Long) = prefs.edit().putString(KEY, raw).apply {
+        if (snapshot.mixed == null) {
+            remove(MIXED_REVISION_KEY).remove(MIXED_POSITION_KEY)
+        } else {
+            putLong(MIXED_REVISION_KEY, revision).putLong(MIXED_POSITION_KEY, snapshot.positionMs)
+        }
+    }
+
+    private fun encodeMixed(mixed: MixedState): JSONObject {
+        val originals = JSONObject()
+        mixed.originals.forEach { (index, track) -> originals.put(index.toString(), NativeTrackJson.encode(track)) }
+        return JSONObject()
+            .put("originals", originals)
+            .put("automatic", JSONArray(mixed.automatic))
+            .put("requested", JSONArray(mixed.requested))
+            .put("removed", JSONArray(mixed.removed))
+    }
+
+    private fun decodeMixed(obj: JSONObject, queueSize: Int): MixedState {
+        val originals = obj.getJSONObject("originals")
+        val removed = obj.getJSONArray("removed")
+        return MixedState(
+            originals = buildMap {
+                for (key in originals.keys()) {
+                    val index = key.toInt()
+                    require(index in 0 until queueSize)
+                    put(index, requireNotNull(NativeTrackJson.decode(originals.getJSONObject(key))))
+                }
+            },
+            automatic = obj.getJSONArray("automatic").decodeIndices(queueSize),
+            requested = obj.getJSONArray("requested").decodeIndices(queueSize),
+            removed = buildSet {
+                for (i in 0 until removed.length()) add(removed.get(i) as String)
+            },
+        )
+    }
+
+    private fun JSONArray.decodeIndices(queueSize: Int): Set<Int> = buildSet {
+        for (i in 0 until length()) {
+            val index = get(i) as Int
+            require(index in 0 until queueSize)
+            add(index)
         }
     }
 
@@ -181,23 +355,29 @@ class LastPlaybackStore(context: Context) {
 
     @Synchronized
     fun clear() {
+        latestSnapshot = null
+        activeMixedRevision = 0L
         continuationJson = null
         playbackMode = null
         metadataLoaded = true
         synchronized(writeLock) {
             writeRevision.incrementAndGet()
-            prefs.edit().remove(KEY).apply()
+            prefs.edit().remove(KEY).remove(MIXED_REVISION_KEY).remove(MIXED_POSITION_KEY).apply()
         }
     }
 
-    // 故意不持久化 streamUrl：直链有时效，恢复后必须由上层重新签名。
-    private fun encodeTrack(t: NativeTrack): JSONObject = NativeTrackJson.encode(t)
+    // Online signatures expire; immutable local Mixtape paths must survive process restart.
+    private fun encodeTrack(t: NativeTrack): JSONObject = NativeTrackJson.encode(t,
+        includeStreamUrl = t.id.startsWith("studio-mixtape:") && t.streamUrl.startsWith("file:"))
 
-    private fun decodeTrack(o: JSONObject): NativeTrack? = NativeTrackJson.decode(o)
+    private fun decodeTrack(o: JSONObject): NativeTrack? = NativeTrackJson.decode(o,
+        includeStreamUrl = o.optString("id").startsWith("studio-mixtape:"))
 
     companion object {
         private const val PREFS_NAME = "claudio_last_playback"
         private const val KEY = "v1"
+        private const val MIXED_REVISION_KEY = "mixed_revision"
+        private const val MIXED_POSITION_KEY = "mixed_position_ms"
         private const val THROTTLE_MS = 3000L
         private const val MAX_QUEUE = 200
     }

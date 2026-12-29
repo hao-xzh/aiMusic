@@ -385,15 +385,21 @@ class _AiSettingsState extends State<_AiSettings> {
         Row(
           children: [
             Expanded(child: _entryLabel('模型')),
-            _EntryPress(
-              label: '刷新模型与能力',
-              onTap: _hasKey && !_fetching && !_busy
-                  ? () => _loadModels(force: true)
-                  : null,
-              padding: EdgeInsets.zero,
-              child: Text(
-                _fetching ? '获取中…' : '刷新模型与能力',
-                style: const TextStyle(fontSize: 13),
+            Flexible(
+              flex: 3,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: _EntryPress(
+                  label: '刷新模型与能力',
+                  onTap: _hasKey && !_fetching && !_busy
+                      ? () => _loadModels(force: true)
+                      : null,
+                  padding: EdgeInsets.zero,
+                  child: Text(
+                    _fetching ? '获取中…' : '刷新模型与能力',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
               ),
             ),
           ],
@@ -592,7 +598,11 @@ class _AiSettingsState extends State<_AiSettings> {
     onBack: widget.app.back,
     body: LayoutBuilder(
       builder: (context, viewport) {
-        final provider = [_providerSection(), _modelSection()];
+        final provider = [
+          if (phoneLayout(context)) const SizedBox(height: 18),
+          _providerSection(),
+          _modelSection(),
+        ];
         final connection = [
           _connection(),
           if (_provider == 'openai' && _model.isNotEmpty) _liveVoice(),

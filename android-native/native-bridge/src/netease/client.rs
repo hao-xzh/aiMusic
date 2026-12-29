@@ -128,6 +128,22 @@ impl NeteaseClient {
         Ok(())
     }
 
+    /// Flutter 的扫码轮询只写临时客户端。页面确认本次登录仍有效后再一次性接管。
+    pub(crate) fn accept_qr_login(&self, mut pending: Self) -> Result<()> {
+        let mut current = self
+            .cookies
+            .lock()
+            .map_err(|_| anyhow!("cookie store poisoned"))?;
+        pending.persist_path = self.persist_path.clone();
+        pending.persist()?;
+        let mut confirmed = pending
+            .cookies
+            .lock()
+            .map_err(|_| anyhow!("cookie store poisoned"))?;
+        std::mem::swap(&mut *current, &mut *confirmed);
+        Ok(())
+    }
+
     /// 退出登录：清空网易云登录 cookie 和磁盘持久化，只保留 PC 身份种子 cookie。
     pub fn logout(&self) -> Result<()> {
         {

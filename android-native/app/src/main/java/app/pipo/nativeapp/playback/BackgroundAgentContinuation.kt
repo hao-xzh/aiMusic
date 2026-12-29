@@ -1,12 +1,18 @@
 package app.pipo.nativeapp.playback
 
+import android.content.Context
 import android.os.Looper
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import app.pipo.nativeapp.DiagnosticsLogStore
+import app.pipo.nativeapp.apple.MixedPlayback
 import app.pipo.nativeapp.data.ContinuousQueueSource
 import app.pipo.nativeapp.data.NativeTrack
+import app.pipo.nativeapp.data.QueueContinuationExclusions
+import app.pipo.nativeapp.data.TrackDedupe
 import app.pipo.nativeapp.data.agent.domain.MusicGoal
+import app.pipo.nativeapp.data.dj.DjMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,10 +31,12 @@ import kotlinx.coroutines.withContext
  */
 @UnstableApi
 internal object BackgroundAgentContinuation {
+    private var applicationContext: Context? = null
     private var scope: CoroutineScope? = null
     private var player: Player? = null
     private var resolver: PlaybackUrlResolver? = null
     private var mediaFactory: PlayerMediaFactory? = null
+    private var trackForMediaItem: ((MediaItem) -> NativeTrack)? = null
     private var source: ContinuousQueueSource? = null
     private var enabled = false
     private var goal: MusicGoal? = null
@@ -39,18 +47,23 @@ internal object BackgroundAgentContinuation {
     private var ownsQueue = false
     private var retryNotBeforeMs = 0L
     private val pendingRetryNotBeforeMs = mutableMapOf<String, Long>()
+    private val removedSongKeys = linkedSetOf<String>()
 
     fun bind(
+        context: Context,
         scope: CoroutineScope,
         player: Player,
         resolver: PlaybackUrlResolver,
         mediaFactory: PlayerMediaFactory,
+        trackForMediaItem: (MediaItem) -> NativeTrack,
     ) {
         requireMainThread()
+        this.applicationContext = context.applicationContext
         this.scope = scope
         this.player = player
         this.resolver = resolver
         this.mediaFactory = mediaFactory
+        this.trackForMediaItem = trackForMediaItem
         preparationJob?.cancel()
         preparationJob = scope.launch {
             PlaybackPreparationGate.snapshots
@@ -61,7 +74,7 @@ internal object BackgroundAgentContinuation {
     }
 
     /** BackgroundPlayerAgentExecutor 在成功替换主队列前调用；null 清掉 source 但保留队列所有权。 */
-    fun install(source: ContinuousQueueSource?, goal: MusicGoal) {
+    fun install(source: ContinuousQueueSource?, goal: MusicGoal, handoffSongKeys: Set<String>? = null) {
         requireMainThread()
         generation += 1L
         appendJob?.cancel()
@@ -69,6 +82,12 @@ internal object BackgroundAgentContinuation {
         retryJob?.cancel()
         retryJob = null
         this.source = source
+        // 交接同一条队列时保留已跳过的候选；只有换主队列才清空。
+        if (handoffSongKeys == null) {
+            removedSongKeys.clear()
+        } else if (!ownsQueue) {
+            removedSongKeys.addAll(handoffSongKeys)
+        }
         enabled = source?.startsAutomatically() == true
         this.goal = goal
         ownsQueue = true
@@ -103,6 +122,7 @@ internal object BackgroundAgentContinuation {
         retryJob?.cancel()
         retryJob = null
         source = null
+        removedSongKeys.clear()
         enabled = false
         goal = null
         ownsQueue = false
@@ -124,6 +144,14 @@ internal object BackgroundAgentContinuation {
         else -> null
     }
 
+    /** 和前台队列一致，本轮手动移除的歌不能马上由后台补回。 */
+    fun onManualRemoval(track: NativeTrack) {
+        requireMainThread()
+        if (!ownsQueue) return
+        removedSongKeys.add(TrackDedupe.songKey(track))
+        if (removedSongKeys.size > 512) removedSongKeys.remove(removedSongKeys.first())
+    }
+
     fun onPlayerEvent() {
         requireMainThread()
         maybeExtend()
@@ -134,10 +162,12 @@ internal object BackgroundAgentContinuation {
         preparationJob?.cancel()
         preparationJob = null
         clear()
+        applicationContext = null
         scope = null
         player = null
         resolver = null
         mediaFactory = null
+        trackForMediaItem = null
     }
 
     private fun maybeExtend() {
@@ -147,6 +177,7 @@ internal object BackgroundAgentContinuation {
         val livePlayer = player ?: return
         val activeResolver = resolver ?: return
         val factory = mediaFactory ?: return
+        val readTrack = trackForMediaItem ?: return
         if (appendJob?.isActive == true) return
         // 后台接管的 AI 队列也要给切歌缓冲让路，不能与新主曲同时批量取流。
         if (!livePlayer.isPlaying || livePlayer.playbackState != Player.STATE_READY ||
@@ -155,38 +186,57 @@ internal object BackgroundAgentContinuation {
         val currentIndex = livePlayer.currentMediaItemIndex
         if (currentIndex !in 0 until livePlayer.mediaItemCount) return
         val remaining = livePlayer.mediaItemCount - currentIndex - 1
-        val timelineIds = timelineIds(livePlayer)
-        val excludedNeteaseIds = timelineIds.mapNotNull(String::toLongOrNull).toSet()
+        val threshold = extendThreshold()
+        val pendingTracks = activeSource.pendingTracks()
+        if (remaining > threshold && pendingTracks.isEmpty()) return
+
+        val timeline = List(livePlayer.mediaItemCount) { livePlayer.getMediaItemAt(it) }
+        val timelineIds = timeline.map { it.mediaId }
+        val tracks = timeline.map(readTrack)
+        val exclusions = QueueContinuationExclusions(
+            neteaseIds = tracks.mapNotNullTo(HashSet()) { it.neteaseId },
+            mediaIds = tracks.mapTo(timelineIds.toHashSet()) { it.id },
+            songKeys = tracks.mapTo(removedSongKeys.toHashSet(), TrackDedupe::songKey),
+        )
         val nowMs = android.os.SystemClock.elapsedRealtime()
         pendingRetryNotBeforeMs.entries.removeAll { it.value <= nowMs }
-        val pending = activeSource.pendingTracks().filter {
-            it.id !in timelineIds && it.id !in pendingRetryNotBeforeMs &&
-                (it.neteaseId == null || it.neteaseId !in excludedNeteaseIds)
+        val pending = pendingTracks.filter {
+            it.id !in pendingRetryNotBeforeMs && !exclusions.excludes(it)
         }
-        if (remaining > EXTEND_THRESHOLD && pending.isEmpty()) return
+        if (remaining > threshold && pending.isEmpty()) return
 
         val expectedGeneration = generation
         val currentGoal = goal
         val workerScope = scope ?: return
+        val context = applicationContext ?: return
+        suspend fun adoptRadio(candidates: List<NativeTrack>): Boolean {
+            if (candidates.isEmpty() || !MixedPlayback.eligible(tracks)) return false
+            return MixedPlayback.adoptRadio(context, tracks, currentIndex, activeSource, candidates, exclusions) {
+                generation == expectedGeneration && source === activeSource && player === livePlayer &&
+                    livePlayer.currentMediaItemIndex == currentIndex && timelineIds(livePlayer) == timelineIds
+            }
+        }
         appendJob = workerScope.launch {
             try {
+                if (adoptRadio(pending)) return@launch
                 val resolvedPending = if (pending.isEmpty()) emptyList() else withContext(Dispatchers.IO) {
                     activeResolver.resolvePlayableQueue(pending)
                 }
                 if (generation != expectedGeneration || source !== activeSource || player !== livePlayer) return@launch
                 deferPendingRetry(pending)
-                var append = dedupeNew(resolvedPending, timelineIds, activeSource)
+                var append = dedupeNew(resolvedPending, exclusions, activeSource)
                 // 无法播放的待入队曲目不能一直挡住新的推荐召回。
-                if (append.isEmpty() && remaining <= EXTEND_THRESHOLD) {
+                if (append.isEmpty() && remaining <= threshold) {
                     val candidates = withContext(Dispatchers.IO) {
-                        activeSource.fetchMore(excludedNeteaseIds)
+                        activeSource.fetchMore(exclusions)
                     }
                     if (generation != expectedGeneration || source !== activeSource || player !== livePlayer) return@launch
+                    if (adoptRadio(candidates)) return@launch
                     val resolved = withContext(Dispatchers.IO) {
                         activeResolver.resolvePlayableQueue(candidates)
                     }
                     if (generation != expectedGeneration || source !== activeSource || player !== livePlayer) return@launch
-                    append = dedupeNew(resolved, timelineIds, activeSource)
+                    append = dedupeNew(resolved, exclusions, activeSource)
                 }
                 if (append.isEmpty()) {
                     scheduleRetry(EXHAUSTED_BACKOFF_MS, expectedGeneration, activeSource, livePlayer)
@@ -259,20 +309,27 @@ internal object BackgroundAgentContinuation {
 
     private fun dedupeNew(
         tracks: List<NativeTrack>,
-        existingIds: List<String>,
+        exclusions: QueueContinuationExclusions,
         activeSource: ContinuousQueueSource,
     ): List<NativeTrack> {
-        val seenIds = existingIds.toMutableSet()
-        val seenNeteaseIds = existingIds.mapNotNull(String::toLongOrNull).toMutableSet()
+        val seenIds = HashSet<String>()
+        val seenNeteaseIds = HashSet<Long>()
+        val seenSongKeys = HashSet<String>()
         return tracks.filter { track ->
             track.streamUrl.isNotBlank() &&
                 activeSource.acceptsResolved(track) &&
+                !exclusions.excludes(track) &&
                 seenIds.add(track.id) &&
-                (track.neteaseId == null || seenNeteaseIds.add(track.neteaseId))
+                (track.neteaseId == null || seenNeteaseIds.add(track.neteaseId)) &&
+                seenSongKeys.add(TrackDedupe.songKey(track))
         }
     }
 
+    /** 与前台一致：DJ set 剩 6 首就补，留出分析和编排的时间。 */
+    private fun extendThreshold(): Int = if (DjMode.isActive()) DJ_EXTEND_THRESHOLD else EXTEND_THRESHOLD
+
     private const val EXTEND_THRESHOLD = 3
+    private const val DJ_EXTEND_THRESHOLD = 6
     private const val EXHAUSTED_BACKOFF_MS = 60_000L
     private const val FAILURE_BACKOFF_MS = 15_000L
     private const val PENDING_RETRY_BACKOFF_MS = 300_000L

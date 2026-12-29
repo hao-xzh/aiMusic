@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.HapticFeedbackConstants
 import app.pipo.nativeapp.data.AiPetCommandBus
+import app.pipo.nativeapp.data.voice.LiveVoiceCallService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -19,6 +20,7 @@ import androidx.core.content.ContextCompat
 import app.pipo.nativeapp.ui.PipoNativeApp
 
 class MainActivity : ComponentActivity() {
+    private val playerRequest = androidx.compose.runtime.mutableIntStateOf(0)
     private val wakeHandler = Handler(Looper.getMainLooper())
     private var wakeEvent: MotionEvent? = null
     private var wakeConsumed = false
@@ -93,11 +95,30 @@ class MainActivity : ComponentActivity() {
         if (!lyricSandbox) requestNotificationPermissionIfNeeded()
         setContent {
             PipoNativeApp(
+                playerRequest = playerRequest.intValue,
                 lyricSandbox = lyricSandbox,
                 lyricSandboxPositionMs = lyricSandboxPositionMs,
                 lyricSandboxPlaying = lyricSandboxPlaying,
                 lyricSandboxProbe = lyricSandboxProbe,
             )
+        }
+        handleLaunchIntent(launchIntent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent?.action == "app.pipo.nativeapp.action.OPEN_PLAYER" && BuildConfig.THREE_CHANNELS) {
+            playerRequest.intValue++
+            intent.action = null
+        }
+        if (intent?.action == LiveVoiceCallService.ACTION_OPEN_CALL) {
+            AiPetCommandBus.openAssistant()
+            intent.action = null
         }
     }
 

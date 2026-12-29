@@ -1,0 +1,2704 @@
+{
+  "version": 1,
+  "notes": "智能切歌风格目录。结构借鉴 Apple AutoMix TransitionStyles：每轨效果链 input→lowpass→highpass→(dry|echo|reverb)→gain，自动化按过渡进度 t∈[0,1]。tempo：0=本曲原速，1=对齐对方速度。curve 描述到达该点的这一段曲线。log=true 的频率在对数域插值。 DJ 长融合（dj-bass-swap / dj-long-blend / dj-vinyl-blend）的三段 EQ 是“换声切换”：换低音点之前下一首只透高频，旋律（中频）为 0；换低音那一刻低/中/高一起进，上一首的中高频随即退掉——两首歌的旋律不叠在一起，叠的只有节奏。",
+  "styles": [
+    {
+      "id": "blend-bass-swap",
+      "name": "等功率融合 + 低频交换",
+      "engines": [
+        "realtime",
+        "render"
+      ],
+      "beatmatch": "optional",
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 2,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 1.0,
+      "outgoing": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 1,
+              "v": 400,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 20
+            },
+            {
+              "t": 0.45,
+              "v": 20
+            },
+            {
+              "t": 0.65,
+              "v": 280,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 1200
+            },
+            {
+              "t": 0.45,
+              "v": 250,
+              "curve": "linear"
+            },
+            {
+              "t": 0.65,
+              "v": 20,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "plain-crossfade",
+      "name": "等功率交叉（无滤波）",
+      "engines": [
+        "realtime",
+        "render"
+      ],
+      "beatmatch": "never",
+      "outroVocal": false,
+      "keyClash": false,
+      "ambientOnly": true,
+      "bars": {
+        "min": 1,
+        "max": 8,
+        "preferred": 4
+      },
+      "weight": 0.6,
+      "outgoing": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "echo-out",
+      "name": "回声送出（上一首唱到最后）",
+      "engines": [
+        "realtime",
+        "render"
+      ],
+      "beatmatch": "optional",
+      "outroVocal": true,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.25,
+      "bars": {
+        "min": 2,
+        "max": 4,
+        "preferred": 4
+      },
+      "weight": 0.9,
+      "fx": {
+        "echoBeats": 0.75,
+        "echoFeedback": 0.55,
+        "echoLowpassHz": 3500
+      },
+      "outgoing": {
+        "input": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.25,
+              "v": 1
+            },
+            {
+              "t": 0.28,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "echo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.2,
+              "v": 0.7,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 0.125,
+              "v": 20000
+            },
+            {
+              "t": 0.25,
+              "v": 3500,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.6,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 5200
+            },
+            {
+              "t": 0.19,
+              "v": 5200
+            },
+            {
+              "t": 0.44,
+              "v": 20,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.19,
+              "v": 0
+            },
+            {
+              "t": 0.375,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "filter-high-to-low",
+      "name": "节拍对齐 · 滤波高转低",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "outroVocal": false,
+      "keyClash": false,
+      "energetic": true,
+      "bars": {
+        "min": 4,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 1.1,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 1,
+              "v": 200,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.96,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "highpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 8000
+            },
+            {
+              "t": 1,
+              "v": 20,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1200
+            },
+            {
+              "t": 1,
+              "v": 20000,
+              "curve": "ease-in-4"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.04,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "beatmatched-long-blend",
+      "name": "节拍对齐 · 长融合",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 8,
+        "max": 32,
+        "preferred": 16
+      },
+      "weight": 1.0,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.75,
+              "v": 0.7,
+              "curve": "linear"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 20
+            },
+            {
+              "t": 0.75,
+              "v": 20
+            },
+            {
+              "t": 0.85,
+              "v": 300,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.6,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 300
+            },
+            {
+              "t": 0.75,
+              "v": 300
+            },
+            {
+              "t": 0.85,
+              "v": 20,
+              "curve": "smooth"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "no-vocal-clash",
+      "name": "人声避让 · 混响尾巴",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "outroVocal": true,
+      "keyClash": true,
+      "bars": {
+        "min": 4,
+        "max": 12,
+        "preferred": 8
+      },
+      "weight": 1.0,
+      "fx": {
+        "reverbSeconds": 3.5
+      },
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 1,
+              "v": 60,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "highpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20
+            },
+            {
+              "t": 0.8,
+              "v": 300,
+              "curve": "ease-out-0.5"
+            }
+          ]
+        },
+        "reverb": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.6,
+              "v": 0
+            },
+            {
+              "t": 0.8,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        },
+        "dry": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.6,
+              "v": 1
+            },
+            {
+              "t": 0.8,
+              "v": 0,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.8,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "lowpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 250
+            },
+            {
+              "t": 0.6,
+              "v": 500,
+              "curve": "linear"
+            },
+            {
+              "t": 0.8,
+              "v": 20000,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 150
+            },
+            {
+              "t": 0.7,
+              "v": 150
+            },
+            {
+              "t": 0.8,
+              "v": 20,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.1,
+              "v": 0.75,
+              "curve": "linear"
+            },
+            {
+              "t": 0.65,
+              "v": 0.75
+            },
+            {
+              "t": 0.7,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "reverb-wash",
+      "name": "混响冲刷",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "outroVocal": true,
+      "keyClash": true,
+      "bars": {
+        "min": 2,
+        "max": 8,
+        "preferred": 4
+      },
+      "weight": 0.8,
+      "fx": {
+        "reverbSeconds": 4.0
+      },
+      "outgoing": {
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 0.5,
+              "v": 2500,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "reverb": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.4,
+              "v": 0.8,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "dry": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.4,
+              "v": 1
+            },
+            {
+              "t": 0.55,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.7,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 2000
+            },
+            {
+              "t": 0.35,
+              "v": 2000
+            },
+            {
+              "t": 0.7,
+              "v": 20,
+              "curve": "ease-out-2"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.3,
+              "v": 0
+            },
+            {
+              "t": 0.55,
+              "v": 1,
+              "curve": "linear"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dj-bass-swap",
+      "name": "DJ · 对拍长融合 + 换声切换",
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 8,
+        "max": 32,
+        "preferred": 16
+      },
+      "weight": 1.25,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.53,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.12,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.3,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.85,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.46,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.1
+            },
+            {
+              "t": 0.4,
+              "v": 0.45,
+              "curve": "ease-out-2"
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.25,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dj-long-blend",
+      "name": "DJ · 长融合 + 换声切换",
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "djOnly": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 8,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 1.1,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.53,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.12,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.3,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.85,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.46,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.1
+            },
+            {
+              "t": 0.4,
+              "v": 0.45,
+              "curve": "ease-out-2"
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.25,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dj-stem-swap",
+      "name": "DJ · 分层交接（换段前只透下一首和声层的高频，换段那一拍整组换鼓、贝斯和人声，上一首半小节内退出）",
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "djOnly": true,
+      "stemLayers": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 4,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 1.3,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.53,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.12,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.58,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.56,
+              "v": 0.3,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.58,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.58,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.46,
+              "v": 0
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.1
+            },
+            {
+              "t": 0.4,
+              "v": 0.45,
+              "curve": "ease-out-2"
+            },
+            {
+              "t": 0.53,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.25,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mixtape-harmony-handoff",
+      "name": "Mixtape · 和声渐进",
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "never",
+      "djOnly": true,
+      "stemLayers": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 1,
+        "max": 4,
+        "preferred": 2
+      },
+      "weight": 1.0,
+      "outgoing": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.35,
+              "v": 0.94,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.78,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0.48,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.78,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mixtape-melody-vocal",
+      "name": "Mixtape · 旋律接唱",
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "engines": ["render"],
+      "beatmatch": "never",
+      "djOnly": true,
+      "stemLayers": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": { "min": 1, "max": 4, "preferred": 2 },
+      "weight": 1.0,
+      "outgoing": {
+        "gain": {
+          "points": [
+            { "t": 0, "v": 1 },
+            { "t": 0.22, "v": 0.9, "curve": "smooth" },
+            { "t": 0.55, "v": 0.63, "curve": "smooth" },
+            { "t": 0.90, "v": 0, "curve": "equal-power-out" }
+          ]
+        }
+      },
+      "incoming": {
+        "gain": {
+          "points": [
+            { "t": 0, "v": 0 },
+            { "t": 0.20, "v": 0.85, "curve": "smooth" },
+            { "t": 0.45, "v": 1, "curve": "smooth" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dj-filter-sweep",
+      "name": "DJ · 共振滤波扫频",
+      "anchor": "incoming-section",
+      "anchorT": 0.6,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "energetic": true,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 4,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 1.1,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "highpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20
+            },
+            {
+              "t": 0.3,
+              "v": 20
+            },
+            {
+              "t": 0.85,
+              "v": 900,
+              "curve": "ease-in-2"
+            }
+          ],
+          "log": true
+        },
+        "resonance": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.707
+            },
+            {
+              "t": 0.3,
+              "v": 0.707
+            },
+            {
+              "t": 0.6,
+              "v": 1.8,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.85,
+              "v": 1.8
+            },
+            {
+              "t": 1,
+              "v": 0.707,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.8,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 250
+            },
+            {
+              "t": 0.2,
+              "v": 250
+            },
+            {
+              "t": 0.8,
+              "v": 20000,
+              "curve": "ease-in-2"
+            }
+          ],
+          "log": true
+        },
+        "resonance": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1.6
+            },
+            {
+              "t": 0.7,
+              "v": 1.6
+            },
+            {
+              "t": 0.85,
+              "v": 0.707,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.6,
+              "v": 0
+            },
+            {
+              "t": 0.63,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.3,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-echo-freeze",
+      "name": "DJ · 回声冻结后落拍",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "djOnly": true,
+      "outroVocal": true,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.5,
+      "bars": {
+        "min": 2,
+        "max": 4,
+        "preferred": 4
+      },
+      "weight": 1.0,
+      "fx": {
+        "echoBeats": 0.5,
+        "echoFeedback": 0.6,
+        "echoLowpassHz": 4000
+      },
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "echo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.375,
+              "v": 0
+            },
+            {
+              "t": 0.48,
+              "v": 1,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "feedback": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.6
+            },
+            {
+              "t": 0.48,
+              "v": 0.6
+            },
+            {
+              "t": 0.5,
+              "v": 0.93,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.8,
+              "v": 0.93
+            },
+            {
+              "t": 1,
+              "v": 0.3,
+              "curve": "linear"
+            }
+          ]
+        },
+        "input": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.48,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 0.6,
+              "v": 20000
+            },
+            {
+              "t": 1,
+              "v": 1200,
+              "curve": "ease-out-2"
+            }
+          ],
+          "log": true
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.85,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.505,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-loop-roll",
+      "name": "DJ · 循环滚动加速后落拍",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "energetic": true,
+      "outroVocal": true,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.5,
+      "bars": {
+        "min": 2,
+        "max": 2,
+        "preferred": 2
+      },
+      "weight": 0.95,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "roll": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.25,
+              "v": 1,
+              "curve": "step"
+            },
+            {
+              "t": 0.375,
+              "v": 0.5,
+              "curve": "step"
+            },
+            {
+              "t": 0.4375,
+              "v": 0.25,
+              "curve": "step"
+            },
+            {
+              "t": 0.46875,
+              "v": 0.125,
+              "curve": "step"
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "step"
+            }
+          ]
+        },
+        "highpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20
+            },
+            {
+              "t": 0.25,
+              "v": 20
+            },
+            {
+              "t": 0.5,
+              "v": 700,
+              "curve": "ease-in-2"
+            }
+          ],
+          "log": true
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.495,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.505,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-brake",
+      "name": "DJ · 唱机刹车后落拍",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "djOnly": true,
+      "outroVocal": true,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.5,
+      "bars": {
+        "min": 2,
+        "max": 2,
+        "preferred": 2
+      },
+      "weight": 0.85,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "speed": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.375,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "ease-in-2"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 0.4,
+              "v": 20000
+            },
+            {
+              "t": 0.5,
+              "v": 2500,
+              "curve": "ease-in-2"
+            }
+          ],
+          "log": true
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.49,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.505,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-backspin",
+      "name": "DJ · 倒带后落拍",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "optional",
+      "djOnly": true,
+      "energetic": true,
+      "outroVocal": true,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.5,
+      "bars": {
+        "min": 2,
+        "max": 2,
+        "preferred": 2
+      },
+      "weight": 0.8,
+      "fx": {
+        "reverbSeconds": 2.0
+      },
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "speed": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.375,
+              "v": 1
+            },
+            {
+              "t": 0.4,
+              "v": -3.0,
+              "curve": "ease-out-2"
+            },
+            {
+              "t": 0.5,
+              "v": -0.4,
+              "curve": "linear"
+            }
+          ]
+        },
+        "lowpass": {
+          "points": [
+            {
+              "t": 0,
+              "v": 20000
+            },
+            {
+              "t": 0.375,
+              "v": 20000
+            },
+            {
+              "t": 0.5,
+              "v": 1500,
+              "curve": "ease-out-2"
+            }
+          ],
+          "log": true
+        },
+        "reverb": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.375,
+              "v": 0
+            },
+            {
+              "t": 0.45,
+              "v": 0.4,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.49,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 0
+            },
+            {
+              "t": 0.505,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-beat-cut",
+      "name": "DJ · 在“一拍”上硬切",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "outroVocal": false,
+      "keyClash": true,
+      "anchor": "outgoing-cut",
+      "anchorT": 0.5,
+      "bars": {
+        "min": 2,
+        "max": 2,
+        "preferred": 2
+      },
+      "weight": 0.9,
+      "fx": {
+        "echoBeats": 0.5,
+        "echoFeedback": 0.45,
+        "echoLowpassHz": 3000
+      },
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "echo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.4375,
+              "v": 0
+            },
+            {
+              "t": 0.49,
+              "v": 0.8,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.495,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.495,
+              "v": 0
+            },
+            {
+              "t": 0.5,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-loop-bed",
+      "name": "DJ · 循环床（上一首末两小节循环，垫住下一首无鼓前奏）",
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "loopBed": true,
+      "anchor": "incoming-section",
+      "anchorT": 0.5,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 4,
+        "max": 8,
+        "preferred": 8
+      },
+      "weight": 1.0,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "roll": {
+          "points": [
+            {
+              "t": 0,
+              "v": 8
+            },
+            {
+              "t": 1,
+              "v": 8
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.5,
+              "v": 1
+            },
+            {
+              "t": 0.53,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.2,
+              "v": 0.55,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.9,
+              "v": 0.55
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.2,
+              "v": 0.45,
+              "curve": "smooth"
+            },
+            {
+              "t": 0.9,
+              "v": 0.45
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.85,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "highpass": {
+          "log": true,
+          "points": [
+            {
+              "t": 0,
+              "v": 600
+            },
+            {
+              "t": 0.5,
+              "v": 600
+            },
+            {
+              "t": 0.53,
+              "v": 20,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.2,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        }
+      },
+      "obvious": true
+    },
+    {
+      "id": "dj-vinyl-blend",
+      "name": "DJ · 唱机式变速换声（不锁调）",
+      "anchor": "incoming-section",
+      "anchorT": 0.55,
+      "engines": [
+        "render"
+      ],
+      "beatmatch": "required",
+      "djOnly": true,
+      "incomingKeyLock": true,
+      "maxTempoDelta": 0.03,
+      "outroVocal": false,
+      "keyClash": false,
+      "bars": {
+        "min": 8,
+        "max": 16,
+        "preferred": 8
+      },
+      "weight": 0.8,
+      "outgoing": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 1,
+              "v": 0
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.55,
+              "v": 1
+            },
+            {
+              "t": 0.58,
+              "v": 0,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.7,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "equal-power-out"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.55,
+              "v": 1
+            },
+            {
+              "t": 0.61,
+              "v": 0.12,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 0.55,
+              "v": 1
+            },
+            {
+              "t": 0.61,
+              "v": 0.3,
+              "curve": "smooth"
+            },
+            {
+              "t": 1,
+              "v": 0,
+              "curve": "linear"
+            }
+          ]
+        }
+      },
+      "incoming": {
+        "tempo": {
+          "points": [
+            {
+              "t": 0,
+              "v": 1
+            },
+            {
+              "t": 1,
+              "v": 1
+            }
+          ]
+        },
+        "eqLow": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.55,
+              "v": 0
+            },
+            {
+              "t": 0.58,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "gain": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.4,
+              "v": 1,
+              "curve": "equal-power-in"
+            }
+          ]
+        },
+        "eqMid": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0
+            },
+            {
+              "t": 0.51,
+              "v": 0
+            },
+            {
+              "t": 0.58,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        },
+        "eqHigh": {
+          "points": [
+            {
+              "t": 0,
+              "v": 0.1
+            },
+            {
+              "t": 0.45,
+              "v": 0.45,
+              "curve": "ease-out-2"
+            },
+            {
+              "t": 0.58,
+              "v": 1,
+              "curve": "smooth"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -14,8 +14,10 @@ object NativeTrackJson {
         if (includeStreamUrl) put("streamUrl", track.streamUrl)
         track.artworkUrl?.let { put("artworkUrl", it) }
         put("durationMs", track.durationMs)
+        track.studioPlayback?.let { put("studioPlayback", it.json()) }
         track.sourceRef?.let { put("sourceRef", encodeSource(it)) }
         track.recordingId?.let { put("recordingId", it) }
+        track.appleAlbumId?.let { put("appleAlbumId", it) }
         if (track.alternateSources.isNotEmpty()) {
             put("alternateSources", JSONArray().also { array ->
                 track.alternateSources.forEach { array.put(encodeSource(it)) }
@@ -25,6 +27,8 @@ object NativeTrackJson {
 
     fun decode(json: JSONObject, includeStreamUrl: Boolean = false): NativeTrack? = try {
         val id = json.optionalString("id") ?: throw IllegalArgumentException("Missing track ID")
+        val studioPlayback = app.pipo.nativeapp.data.studio.StudioPlaybackSlice.decode(json.optJSONObject("studioPlayback"))
+        require(!json.has("studioPlayback") || studioPlayback != null)
         NativeTrack(
             id = id,
             neteaseId = decodeNeteaseId(json),
@@ -34,9 +38,11 @@ object NativeTrackJson {
             streamUrl = if (includeStreamUrl) json.optionalString("streamUrl").orEmpty() else "",
             artworkUrl = json.optionalString("artworkUrl"),
             durationMs = json.optLong("durationMs", 0L),
+            studioPlayback = studioPlayback,
             sourceRef = json.optJSONObject("sourceRef")?.let(::decodeSource),
             recordingId = json.nullableString("recordingId"),
             alternateSources = decodeSources(json.optJSONArray("alternateSources")),
+            appleAlbumId = json.optionalString("appleAlbumId"),
         )
     } catch (_: Exception) {
         null

@@ -1,8 +1,14 @@
-# Pipo · Apple
+# Pipo · Flutter
 
-Pipo 是一款以唱片为浏览入口的音乐播放器。它把歌单、逐字歌词、播放队列和音乐助手放在同一个工作区，界面使用简体中文。iPhone 和 iPad 共用 iOS Runner，Mac 使用原生窗口和相同的 Flutter 组件。
+Pipo 是一款以唱片为浏览入口的音乐播放器。它把歌单、逐字歌词、播放队列和音乐助手放在同一个工作区，界面使用简体中文。iPhone、iPad、Android、Mac 和 Windows 共用本目录的 Flutter 工程。桌面端复用同一组页面，平台入口处理窗口、媒体控制、文件选择和登录。原生 Android 应用保留在 [android-native](../android-native/)。
 
-## 本地调试
+## Windows 10 / 11 x64
+
+请下载或克隆完整的 [aiMusic](https://github.com/hao-xzh/aiMusic) 仓库，保留 `apple/` 和 `android-native/` 的相对目录。打开 `apple/`，双击 [Install-Windows.cmd](Install-Windows.cmd)。首次从源码安装需要准备工具链。详见 [Windows 构建和安装](docs/windows.md) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
+Windows 入口从 Pipo-Mac 并入。后续在本工程维护，保留同一应用目录、账号存储和播放器操作。安装脚本从共享源码生成音频 DLL，构建时在临时目录应用播放插件补丁。
+
+## Apple 平台本地调试
 
 在完整的 Claudio 工作区中使用 Flutter 3.41.6、Rust、CocoaPods 和 Xcode。此次使用 Apple Silicon。iOS 部署目标为 15.0，macOS 部署目标为 13.0。桌面版按最新设置仅展示网易云和 QQ 音乐。调试标识为 `app.pipo.flutter`，未绑定开发团队。
 
@@ -21,21 +27,44 @@ flutter build ios --debug --simulator --no-pub --no-codesign
 
 本仓库的 Mac 桌面入口在 `apple/`。网易云、音频分析和 AI 的共享 Rust 源码集中在 `../android-native/native-bridge/src`，原生服务复用该桥接库和 Cargo.lock，不能只复制 apple 子目录构建。iOS 通过本地 Podspec 直接取微软 NuGet 内的 ONNX Runtime 1.15.1 XCFramework，避免使用已经失效的旧 Pod 下载地址。运行时模型取自本地 assets/models。
 
+### Flutter 手机界面 Android 试用包
+
+[Android 入口](android/app/src/main/AndroidManifest.xml)与 iPhone 共用 `lib/main.dart` 和手机组件。试用包名为 `app.pipo.flutter.preview`，手机桌面名称为 `pipo`，使用本地 Android 调试签名。可与原生 Pipo 并存，账号与缓存各自独立。本次试用目标为小米 17 Ultra，只生成 arm64-v8a 包。Android 最低版本为 8.0，不启用 Apple Music。Android 14 起，逐字歌词会在支持 HDR 且有亮度余量时叠加原生增益图高光。其余情况下保留 Flutter 歌词。
+
+在 `apple/` 下使用 JDK 21、Android SDK 36、NDK 29.0.14206865、cargo-ndk 和 Rust 的 `aarch64-linux-android` 目标。首次构建、清理构建目录或更新共享 Rust 源码后，先生成 Android 动态库。本批只传入本机已配置的 QQ 客户端 ID，构建号只覆盖 Android 产物。
+
+```sh
+flutter pub get
+bash tool/build_android_bridge.sh
+qq_id=$(python3 -c 'import json; print(json.load(open(".pipo.local.json"))["PIPO_QQ_CLIENT_ID"])')
+flutter build apk --release --target-platform android-arm64 --no-pub --build-number=67 --dart-define=PIPO_QQ_CLIENT_ID="$qq_id"
+```
+
+「设置 → 播放 → 允许与其他应用同时播放」默认关闭。Android [音频焦点插件](packages/pipo_playback_focus/android/src/main/kotlin/app/pipo/flutter/focus/PlaybackFocusPlugin.kt)跟随播放引擎注册。开启并播时不向其他媒体申请独占播放，仍处理系统报告的语音录制、来电、闹钟和耳机断开。iPhone 使用同一个开关控制音乐会话的混音选项。手动暂停或断开耳机后，音乐不会因中断结束而自行恢复。
+
+产物位于 `build/app/outputs/flutter-apk/app-release.apk`。Release 提供优化编译，签名仅供本地试用。Android 动态库和 Xcode 静态库使用独立的构建目录。
+
 ### 登录与一起听的本地配置
 
 在 `apple/.pipo.local.json` 中按需填写以下字段，构建时追加 `--dart-define-from-file=.pipo.local.json`。该文件已被 Git 忽略。也可以用 Flutter 的 `--dart-define` 单独传入各项。
 
-- `PIPO_QQ_CLIENT_ID` 是已获授权的 QQ 登录客户端 ID，请以字符串填写。只配置此项时，QQ 音乐登录页只显示 QQ 扫码。
+- `PIPO_QQ_CLIENT_ID` 是已获授权的 QQ 登录客户端 ID，请以字符串填写。Android 手机直接编译原生 Pipo 的 [QQ 扫码实现](../android-native/app/src/main/java/app/pipo/nativeapp/data/qqnative/QqHttpQrLogin.kt)，用当前工程已核对一致的客户端配置。切到 QQ 时暂停查询，三分钟内切回 Pipo 继续检查同一张码，过期后手动刷新。二维码和扫码会话仅存于内存。iPhone 和桌面保留网页扫码。手机已隐藏无法可靠回跳的一键登录。账号验证和本地保存完成后才算登录成功。
 - `PIPO_WECHAT_APP_ID` 用于开启微信扫码。两种登录方式都未配置时，应用会提示 QQ 音乐登录未配置。
-- `PIPO_ROOM_ORIGIN` 是一起听服务的 HTTPS 地址。未设置时，可在加入或创建房间时手动填写。
+- `PIPO_ROOM_ORIGIN` 是一起听服务的 HTTPS 地址。iPad 保留原有房间入口。手机和桌面端不显示一起听，本次 Android 包不包含该服务配置。
 
 这些配置会编入应用。请勿在这里填写登录凭据、应用密钥、访问令牌或房主口令。
+
+### 手机显示和播放
+
+- [手机导航](lib/phone_navigation.dart)与[播放器](lib/player/phone.dart)使用同一物理屏幕短边规则，横屏保留手机操作。封面背景延伸到系统栏，标题、索引和按钮按系统安全区内收。欢迎、登录、设置、空态和资料库共用桌面组件、矢量图和主题。
+- 首页与迷你条选歌后先完成唱片转场，再从下方展开控制区。自动跟唱时，当前句始终落在歌词区第一行。点歌词或唱片聚焦时，唱片下移，底部露出更多后续歌词和一小段可点的唱片上缘。迷你条上的队列从原位置展开，播放器内的队列在全屏封面上显示。浏览只改变焦点，点歌才切换，返回前对齐正在播放的唱片。
+- [系统媒体会话](lib/engine/media.dart)把封面、歌曲、进度和播放动作交给 iOS 正在播放与 Android 媒体通知。岛上是否展示、可用按钮和尺寸取决于设备、系统设置和后台策略。小米按[媒体通知接入规则](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=2131)由系统展示。
 
 ## 维护边界
 
 - `lib/core.dart` 定义共用数据及接口。账号、播放源、歌单和导航由 `lib/app_state.dart` 汇总。大歌单在 `lib/catalog_cache.dart` 分开存储，按需加载。
 - `lib/main.dart` 和 `lib/navigation.dart` 负责视口、路由与迷你播放条。iOS 宽度达到 760 逻辑像素显示侧栏，达到 1020 展开文字。横屏或宽度达到 680 时播放页分栏。Mac 使用固定左侧栏，窄窗口播放页将进度条移到控制区第一行。
-- `lib/player/` 共用歌词时序解析、封面取色与唱片架渲染。播放时钟只通知需要更新的组件。HDR 通过 `darwin/PipoHDR.swift` 合成，有效亮度余量不足时保留 Flutter 图层。
+- `lib/player/` 共用歌词时序解析、封面取色与唱片架渲染。播放时钟只通知需要更新的组件。Apple 平台 HDR 通过 `darwin/PipoHDR.swift` 合成，Android 逐字高光通过 [LyricHdrSurface.kt](android/app/src/main/kotlin/app/pipo/flutter/preview/LyricHdrSurface.kt) 合成。两端在亮度余量不足时保留 Flutter 图层。
 - `lib/engine/` 处理音频、缓存、推荐、衔接与 Studio。`lib/assistant/` 和 `lib/room/` 接入会话、工具、语音和一起听。原生接口位于 `darwin/PipoChannels.swift` 与 `native/src/lib.rs`。
 - iOS 实机需要对应的 Rust 切片、签名、应用标识及实际使用的能力配置。模拟器和本机调试结果不代表真机 HDR、受订阅约束的播放、后台恢复和发行签名已通过。
 
@@ -55,7 +84,7 @@ flutter build ios --debug --simulator --no-pub --no-codesign
 - [Mac 歌单详情](lib/browse/desktop_playlist_detail.dart)打开时盒盖始终闭合，一叠 CD 从封面右侧水平抽出。首张到达主位后保持原位、角度和大小。数字环绕进度走完，后续 CD 从前一张背后逐张向右上滑出。抽出时主盘后按曲目数最多露出四层盘边，详情未返回时沿用歌单封面。后盘跟随正在滑出的唱片，到达最后一个可见位置时多余的盘边收拢。歌单封面铺满背景，只在文字和刻度附近加深，光色随浏览的歌曲变化。左上用细线分隔歌曲资料。不同宽度的 Mac 歌单详情均让 [CD](lib/desktop_disc.dart) 从右上往左下沿弧线排列，窗口变窄时缩短焦距。当前唱片轻微晃动，鼠标命中按未晃动的盘面投影计算。滚动、拖动、刻度和左右键翻看，点击唱片或按回车播放，右击操作歌曲。点「曲目」可直接定位歌曲。环绕数字表示载入与选歌的动画进度，完成段等待实际请求返回，数值不代表网络下载百分比。切歌、打开队列时保留详情，返回歌单架时才收起背景。 登录网易云后点击云盘图标直接进入同款横向唱片详情。「曲目」里可以按歌名、歌手搜索，结果保留原曲序。刷新重读云盘，返回保留之前的歌单架位置。
 - [桌面播放器](lib/player/desktop.dart)复用[手机播放页](lib/player/screen.dart)的封面、取色、视频、歌词时钟和 HDR。选歌后 CD 移到歌词区下半部，旋转盘面遮住与它相交的后排歌词。Flutter 和原生 EDR 高光均按同一层次绘制。播放页使用较浅的独立角度，以可见上半圈的弦中点对齐歌词，盘面保持左远右近的倾斜，播放时约 45 秒转一圈。[Metal 背景](macos/Runner/PlayerBackdrop.metal)把同一封面以四种比例缓慢旋转、扭转、柔化并调色，切歌时交叉淡化。背景没有歌名水印。白色歌词用透明度和逐字高亮区分进度，暂停或开启减少动态效果时停止移动。暂停保留角度，继续播放时从原位转动。控制区与悬浮小播放条共用上沿，毛玻璃延伸到窗口底边，窄窗口把进度条放在控制区第一行。退出时播放页沿上沿整体缩回小播放条，唱片单独飞回当前曲目的实际缩略位置。
 - 点击唱片或歌词聚焦键切换聚焦状态，双击唱片打开助手。聚焦时按 Esc 返回合并页，再按一次退出播放器。小播放条和播放页共用[弹性进度条](lib/player/elastic_controls.dart)。悬停显示时间和对应歌词。拖动时抓点按指针纵向位移等量弯起，不设高度上限，整条线随之拉伸，靠近两端仍能带起端头。松手后按横向位置跳转一次，线条阻尼回弹。
-- [逐字歌词](lib/player/lyric_view.dart)复用手机时间轴。播放时当前句在歌词区首行居中放大，未唱的几行逐渐淡出到盘面后方。手动浏览可回看之前的歌词。[扫色](lib/player/lyric_sweep.dart)按实际换行和文字方向逐段推进。完成的歌词保持白色直到滚出可视区，拖回先前时间点会重新计算高亮。跟随播放时按[逐行错时滚动](lib/player/lyric_cascade.dart)依次启动各行，快句缩短间隔，手动浏览时保持整列跟手。单击歌词暂缓跟随，在 2.8 秒内再点同一句跳转。
+- [逐字歌词](lib/player/lyric_view.dart)复用手机时间轴。播放时当前句在歌词区首行居中放大。手机和桌面都将歌词排到 CD 后方，盘面按实际轮廓遮住相交的部分，弧线两侧继续显示。手机的 HDR 高亮同步避开盘面并保留中孔。手动浏览可回看之前的歌词。[扫色](lib/player/lyric_sweep.dart)按实际换行和文字方向逐段推进。完成的歌词保持白色直到滚出可视区，拖回先前时间点会重新计算高亮。跟随播放时按[逐行错时滚动](lib/player/lyric_cascade.dart)依次启动各行，快句缩短间隔，手动浏览时保持整列跟手。单击歌词暂缓跟随，在 2.8 秒内再点同一句跳转。
 - 播放页和播放条复用同一份封面采样。Mac 将不同分辨率共用的压缩封面暂存在内存中，最多 128 份、合计 12 MiB。歌词亮部和扫色使用同一进度。支持 EDR 的屏幕在背景两侧叠加线性扩展亮度层，避开歌词和主唱片，输出随系统可用亮度变化。缩放窗口时复用同尺寸的 Metal 纹理和像素缓冲池。暂停时仅调整色调或屏幕亮度可沿用已模糊的背景。无 Metal 时回退到封面渐变。
 - [播放队列](lib/player/queue.dart)从当前迷你播放条或播放页底栏上沿向上展开，下方原控制区保持可用。[横向唱片架](lib/player/shelf.dart)直接使用歌单详情的同一条三维弧线、透视、翻动节奏、指针命中和信息布局。唱片大小由展开区尺寸决定。队列以在播封面铺底，沿用专辑色玻璃，预览相邻唱片时更新歌曲资料和光色。滚动、拖动、方向键或点邻盘预览，点中央唱片或按回车播放。点「曲目」查看可排序列表，收起面板保留当前浏览位置。再次点队列键、点外侧或按 Esc 收起。
 - 打开、预览、收起队列和点选当前歌曲时保留播放页封面。选中另一首后，[单向封面转场](lib/player/queue_flight.dart)从唱片架的实际投影飞向播放页，时长 770 毫秒。开启减少动态效果时跳过飞行动画。

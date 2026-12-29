@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.ThreadLocalRandom
 
 /** Anonymous QQ Music QRC word-lyrics lookup for already-known local/cloud tracks. */
 internal class QqLyricsSource {
@@ -19,9 +20,10 @@ internal class QqLyricsSource {
         val query = "${track.artist} ${track.title}".trim()
         val knownId = track.musicSource?.takeIf { it.providerId == MusicProviders.QQ }?.numericId
             ?: track.alternateSources.firstOrNull { it.providerId == MusicProviders.QQ }?.numericId
-        val candidates = (knownId?.let {
+        val searched = knownId?.let {
             listOf(QqCandidate(it, track.title, track.artist.split('/', '&', ',', '、'), track.album, track.durationMs))
-        } ?: search(query))
+        } ?: search(query)
+        val candidates = searched
             .mapNotNull { candidate ->
                 OnlineLyricSupport.matchScore(
                     track = track,
@@ -34,6 +36,7 @@ internal class QqLyricsSource {
             .sortedByDescending { it.second }
             .take(MAX_CANDIDATES)
 
+        var lineFallback: OnlineLyrics? = null
         for ((candidate, _) in candidates) {
             val response = request(
                 method = "GetPlayLyricInfo",
@@ -61,7 +64,9 @@ internal class QqLyricsSource {
             if (primaryPayload.isEmpty()) continue
 
             val primary = try {
-                parseQrc(QrcDecoder.decode(primaryPayload), PipoLyricRole.Primary)
+                val decoded = QrcDecoder.decode(primaryPayload)
+                if (QRC_CONTENT.containsMatchIn(decoded)) parseQrc(decoded, PipoLyricRole.Primary)
+                else LrcParser.parse(decoded)
             } catch (_: QrcWordTimingException) {
                 continue
             }
@@ -70,14 +75,18 @@ internal class QqLyricsSource {
             val translations = optionalSidecar(response.optString("trans"), PipoLyricRole.Translation)
             val romanizations = optionalSidecar(response.optString("roma"), PipoLyricRole.Romaji)
             val lines = LyricCredits.stripLeading(attachCompanions(primary, translations, romanizations))
-            if (!OnlineLyricSupport.usableWordLyrics(lines, track.durationMs)) continue
-
-            return OnlineLyrics(
+            val document = OnlineLyrics(
                 source = SOURCE,
                 sourceTrackId = candidate.id.toString(),
                 lines = lines,
             )
+            if (OnlineLyricSupport.usableWordLyrics(lines, track.durationMs)) return document
+            if (lineFallback == null && OnlineLyricSupport.usableLyricsDocument(lines, track.durationMs)) {
+                lineFallback = document
+            }
         }
+        if (lineFallback != null) return lineFallback
+        OnlineLyricSupport.recordMiss(track, SOURCE, searched.size, candidates.size, candidates.size)
         return null
     }
 
@@ -86,7 +95,7 @@ internal class QqLyricsSource {
             method = "DoSearchForQQMusicLite",
             module = "music.search.SearchCgiService",
             param = JSONObject().apply {
-                put("search_id", "1")
+                put("search_id", searchId())
                 put("remoteplace", "search.android.keyboard")
                 put("query", query)
                 put("search_type", 0)
@@ -100,6 +109,19 @@ internal class QqLyricsSource {
         )
         val songs = data.optJSONObject("body")?.optJSONArray("item_song") ?: return emptyList()
         return songs.mapNotNull { item -> item.toCandidateOrNull() }
+    }
+
+    /**
+     * QQ 音乐客户端的 search_id（随机段 + 当日毫秒）。写死的 "1" 会被反爬过滤：
+     * request code 2001、meta.is_filter=-12、item_song 为空，诊断里表现为 failed_QqApiException。
+     */
+    private fun searchId(): String {
+        val random = ThreadLocalRandom.current()
+        return (
+            random.nextLong(1L, 21L) * 18_014_398_509_481_984L +
+                random.nextLong(0L, 4_194_305L) * 4_294_967_296L +
+                System.currentTimeMillis() % 86_400_000L
+            ).toString()
     }
 
     private suspend fun request(method: String, module: String, param: JSONObject): JSONObject {
@@ -282,17 +304,13 @@ internal class QqLyricsSource {
         romanizations: List<PipoLyricLine>,
     ): List<PipoLyricLine> {
         return primary.map { line ->
-            // QQ translation is commonly centisecond LRC, while the original is millisecond QRC.
-            // End times differ because LRC ends at the next stamp; only a unique rounded start
-            // establishes the association. Do not align translated text by row number.
+            // 逐行译文和逐字正文的起点可能略有偏移；要求互为唯一最近邻，不按行号串配。
             val companions = listOf(translations, romanizations).mapNotNull { supplements ->
-                val candidate = supplements.singleOrNull {
-                    kotlin.math.abs(it.startMs - line.startMs) <= SIDECAR_START_TOLERANCE_MS
-                } ?: return@mapNotNull null
-                if (primary.count {
-                        kotlin.math.abs(it.startMs - candidate.startMs) <= SIDECAR_START_TOLERANCE_MS
-                    } != 1
-                ) return@mapNotNull null
+                val candidate = OnlineLyricSupport.nearestLine(supplements, line.startMs, SIDECAR_START_TOLERANCE_MS)
+                    ?: return@mapNotNull null
+                if (OnlineLyricSupport.nearestLine(primary, candidate.startMs, SIDECAR_START_TOLERANCE_MS) !== line) {
+                    return@mapNotNull null
+                }
                 if (candidate.chars.isEmpty()) candidate.copy(startMs = line.startMs, durationMs = line.durationMs)
                 else candidate
             }
@@ -343,7 +361,8 @@ internal class QqLyricsSource {
         val durationMs: Long,
     )
 
-    private class QqApiException(topCode: Int, requestCode: Int, detail: String) : IOException("QQ lyrics API rejected the request") {
+    private class QqApiException(topCode: Int, requestCode: Int, detail: String) :
+        IOException("QQ lyrics API rejected the request ($topCode/$requestCode)") {
         val isSessionFailure = detail.contains("session", ignoreCase = true) ||
             detail.contains("sid", ignoreCase = true) ||
             topCode == SESSION_FAILURE_CODE || requestCode == SESSION_FAILURE_CODE
@@ -359,7 +378,7 @@ internal class QqLyricsSource {
         const val MAX_CANDIDATES = 2
         const val SESSION_TTL_MS = 20L * 60 * 1000
         const val SESSION_FAILURE_CODE = 1000
-        const val SIDECAR_START_TOLERANCE_MS = 10L
+        const val SIDECAR_START_TOLERANCE_MS = 200L
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val QRC_CONTENT = Regex("""<Lyric_1\s+[^>]*\bLyricContent="(.*?)"\s*/>""", setOf(RegexOption.DOT_MATCHES_ALL))
         val LINE_HEADER = Regex("""^\[(\d+),(\d+)]""")

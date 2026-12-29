@@ -36,7 +36,7 @@ class _LoginState extends State<_Login> {
   bool get _phoneOk => _validPhone.hasMatch(_phone.text);
   bool get _captchaOk => _captcha.text.length >= 4 && _captcha.text.length <= 6;
   bool get _busy => _sending || _loggingIn || _openingQq;
-  bool get _desktop => defaultTargetPlatform == TargetPlatform.macOS;
+  bool get _desktop => isDesktop;
 
   int _remaining(DateTime? expiry) => expiry == null
       ? 0
@@ -72,6 +72,7 @@ class _LoginState extends State<_Login> {
 
   bool _canShowQr(int request) =>
       mounted &&
+      widget.app.page == PageId.login &&
       _provider == _LoginProvider.netease &&
       _showQr &&
       request == _qrRequest;
@@ -85,6 +86,7 @@ class _LoginState extends State<_Login> {
   }
 
   Future<void> _qrFlow() async {
+    if (_busy) return;
     final request = ++_qrRequest;
     final app = widget.app;
     _qrState(request, '正在请求二维码…');
@@ -97,22 +99,48 @@ class _LoginState extends State<_Login> {
     }
     final key = _entryString(start['key']);
     final content = _entryString(start['qrContent']);
-    if (content == null || key == null) {
+    if (key == null) {
       _qrState(request, '二维码加载失败，请检查网络后刷新');
       return;
     }
+    Json? confirmed;
+    if (content == null) {
+      _qrState(request, '二维码加载失败，请检查网络后刷新');
+    } else {
+      try {
+        confirmed = await _pollQr(request, key, content);
+      } catch (_) {
+        _qrState(request, '登录状态获取失败，请刷新二维码');
+      }
+    }
+    if (!_canShowQr(request)) confirmed = null;
+    if (confirmed != null) setState(() => _loggingIn = true);
+    try {
+      await Bridge.call('netease_qr_finish', {
+        'key': key,
+        'commit': confirmed != null,
+      });
+      if (confirmed == null) return;
+      final name = _entryString(confirmed['nickname']);
+      _qrState(request, name == null ? '登录成功' : '已登录 · $name');
+      await app.refreshAccounts(
+        connectedProvider: _canShowQr(request) ? 'netease' : null,
+      );
+    } catch (_) {
+      if (confirmed != null) _qrState(request, '账号状态刷新失败，请重试');
+    } finally {
+      if (confirmed != null && mounted) setState(() => _loggingIn = false);
+    }
+  }
+
+  Future<Json?> _pollQr(int request, String key, String content) async {
     _qrState(request, _qrAwaitingScan, content);
     for (var check = 0; check < 30 && _canShowQr(request); check++) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      if (!_canShowQr(request)) return;
-      final Json result;
-      try {
-        result = await Bridge.call('netease_qr_check', {'key': key}) as Json;
-      } catch (_) {
-        _qrState(request, '登录状态获取失败，请刷新二维码');
-        return;
-      }
-      if (_desktop && !_canShowQr(request)) return;
+      if (!_canShowQr(request)) return null;
+      final result =
+          await Bridge.call('netease_qr_check', {'key': key}) as Json;
+      if (!_canShowQr(request)) return null;
       final code = result['code'] as int?;
       switch (code) {
         case 801:
@@ -120,27 +148,21 @@ class _LoginState extends State<_Login> {
         case 802:
           _qrState(request, '已扫码，请在手机上确认', content);
         case 803:
-          final name = _entryString(result['nickname']);
-          _qrState(request, name == null ? '登录成功' : '已登录 · $name');
-          try {
-            await app.refreshAccounts(connectedProvider: 'netease');
-          } catch (_) {
-            _qrState(request, '账号状态刷新失败，请重试');
-          }
-          return;
+          return result;
         case 800:
           _qrState(request, '二维码已过期，请刷新');
-          return;
+          return null;
         default:
           _qrState(
             request,
             _entryString(result['message']) ?? '登录状态异常，请刷新二维码',
             code == null || code < 0 ? null : content,
           );
-          if (code == null || code < 0) return;
+          if (code == null || code < 0) return null;
       }
     }
     _qrState(request, '二维码已过期，请刷新');
+    return null;
   }
 
   bool _restricted(int? code, String? message) =>
@@ -297,18 +319,25 @@ class _LoginState extends State<_Login> {
 
   @override
   Widget build(BuildContext context) =>
-      _desktop ? _desktopPage() : _mobilePage();
+      _desktopEntry ? _desktopPage() : _mobilePage();
 
   Widget _desktopPage() => ColoredBox(
     color: DesktopPalette.background,
     child: SafeArea(
       child: LayoutBuilder(
         builder: (context, viewport) {
-          final wide = viewport.maxWidth >= 800;
+          final phone = phoneLayout(context);
+          final wide = viewport.maxWidth >= (phone ? 600 : 800);
           final inset = (viewport.maxWidth * .065).clamp(20.0, 88.0);
-          final compact = viewport.maxHeight < 620;
-          final gutter = compact ? 24.0 : 40.0;
-          final headingSize = wide
+          final compact = phone || viewport.maxHeight < 620;
+          final gutter = phone
+              ? (wide ? 12.0 : 18.0)
+              : compact
+              ? 24.0
+              : 40.0;
+          final headingSize = phone
+              ? (viewport.maxWidth * (wide ? .053 : .096)).clamp(28.0, 42.0)
+              : wide
               ? (viewport.maxWidth * .05).clamp(38.0, compact ? 48.0 : 60.0)
               : 42.0;
           final intro = _desktopIntro(
@@ -316,7 +345,12 @@ class _LoginState extends State<_Login> {
             compact: compact,
           );
           final feature = _provider == _LoginProvider.netease
-              ? _desktopQrPanel()
+              ? phone
+                    ? ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 400),
+                        child: _neteaseForm(),
+                      )
+                    : _desktopQrPanel()
               : ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 640),
                   child: const AspectRatio(
@@ -325,6 +359,9 @@ class _LoginState extends State<_Login> {
                   ),
                 );
           return SingleChildScrollView(
+            keyboardDismissBehavior: phone
+                ? ScrollViewKeyboardDismissBehavior.onDrag
+                : null,
             padding: EdgeInsets.fromLTRB(inset, 8, inset, gutter),
             child: Center(
               child: ConstrainedBox(
@@ -365,7 +402,7 @@ class _LoginState extends State<_Login> {
                             ? Row(
                                 children: [
                                   Expanded(flex: 5, child: intro),
-                                  const SizedBox(width: 36),
+                                  SizedBox(width: phone ? 20 : 36),
                                   Expanded(
                                     flex: 7,
                                     child: Center(child: feature),
@@ -392,53 +429,53 @@ class _LoginState extends State<_Login> {
     ),
   );
 
-  Widget _desktopIntro({required double headingSize, required bool compact}) =>
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _desktopIntro({
+    required double headingSize,
+    required bool compact,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        '把两份喜欢，\n放在一起。',
+        style: DesktopPalette.heading(headingSize).copyWith(height: 1.25),
+      ),
+      SizedBox(height: compact ? 14 : 22),
+      const Text(
+        '登录网易云音乐和 QQ 音乐，两边的歌单和喜欢的歌曲会合并到资料库',
+        style: TextStyle(
+          color: DesktopPalette.muted,
+          fontSize: 16,
+          height: 1.6,
+        ),
+      ),
+      SizedBox(height: compact ? 18 : 32),
+      Wrap(
+        spacing: 12,
+        runSpacing: 10,
         children: [
-          Text(
-            '把两份喜欢，\n放在一起。',
-            style: DesktopPalette.heading(headingSize).copyWith(height: 1.25),
+          _desktopProvider(
+            provider: _LoginProvider.netease,
+            title: '网易云音乐',
+            onTap: _selectNetease,
           ),
-          SizedBox(height: compact ? 14 : 22),
-          const Text(
-            '登录网易云音乐和 QQ 音乐，两边的歌单和喜欢的歌曲会合并到资料库',
-            style: TextStyle(
-              color: DesktopPalette.muted,
-              fontSize: 16,
-              height: 1.6,
-            ),
+          _desktopProvider(
+            provider: _LoginProvider.qq,
+            title: 'QQ 音乐',
+            onTap: _qqLogin,
           ),
-          SizedBox(height: compact ? 18 : 32),
-          Wrap(
-            spacing: 12,
-            runSpacing: 10,
-            children: [
-              _desktopProvider(
-                provider: _LoginProvider.netease,
-                title: '网易云音乐',
-                onTap: _selectNetease,
-              ),
-              _desktopProvider(
-                provider: _LoginProvider.qq,
-                title: 'QQ 音乐',
-                onTap: _qqLogin,
-              ),
-            ],
-          ),
-          if (_provider == null || _status.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 14),
-              child: Text(
-                _provider == null ? '选择要登录的平台' : _status,
-                style: const TextStyle(
-                  color: DesktopPalette.muted,
-                  fontSize: 14,
-                ),
-              ),
-            ),
         ],
-      );
+      ),
+      if (_provider == null ||
+          (_status.isNotEmpty && (_desktop || _provider == _LoginProvider.qq)))
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: Text(
+            _provider == null ? '选择要登录的平台' : _status,
+            style: const TextStyle(color: DesktopPalette.muted, fontSize: 14),
+          ),
+        ),
+    ],
+  );
 
   Widget _desktopProvider({
     required _LoginProvider provider,
@@ -462,7 +499,10 @@ class _LoginState extends State<_Login> {
               ? DesktopPalette.paper
               : Colors.transparent,
           minimumSize: const Size(0, 56),
-          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: _desktop ? 22 : 14,
+            vertical: 8,
+          ),
           shape: const StadiumBorder(),
           side: BorderSide(
             color: filled ? DesktopPalette.paper : DesktopPalette.line,
@@ -493,50 +533,11 @@ class _LoginState extends State<_Login> {
 
   Widget _desktopQrPanel() {
     final qr = _qr;
-    return Container(
-      width: 400,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 26),
-      decoration: BoxDecoration(
-        color: DesktopPalette.rail,
-        borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: DesktopPalette.line),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('扫码登录', style: DesktopPalette.heading(28)),
-          if (qr != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 20),
-              child: SizedBox(
-                width: 200,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: _qrImage(qr, size: null),
-                ),
-              ),
-            ),
-          const SizedBox(height: 14),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              _qrStatus == _qrAwaitingScan ? _qrInstruction : _qrStatus,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: DesktopPalette.paper, fontSize: 14),
-            ),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton(
-            onPressed: _qrFlow,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: DesktopPalette.paper,
-              shape: const StadiumBorder(),
-              side: const BorderSide(color: DesktopPalette.line),
-            ),
-            child: const Text('刷新二维码'),
-          ),
-        ],
-      ),
+    return LoginQrPanel(
+      image: qr == null ? null : _qrImage(qr, size: null),
+      status: _qrStatus == _qrAwaitingScan ? _qrInstruction : _qrStatus,
+      onRefresh: _busy ? null : _qrFlow,
+      desktop: _desktop,
     );
   }
 
@@ -657,29 +658,34 @@ class _LoginState extends State<_Login> {
 
   Widget _neteaseForm() {
     final name = _entryAccountName(widget.app, 'netease');
+    final active = _desktopEntry ? DesktopPalette.gold : ink;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (name != null) _entryNotice('已登录 · $name'),
-        const SizedBox(height: 18),
+        if (!_desktopEntry) const SizedBox(height: 18),
         Wrap(
           spacing: 20,
           children: [
             _EntryPress(
               label: '手机号登录',
-              foreground: !_showQr ? ink : muted,
+              foreground: !_showQr ? active : _entryMuted,
+              padding: EdgeInsets.symmetric(horizontal: _desktopEntry ? 8 : 16),
               onTap: _busy ? null : () => _changeMode(false),
               child: const Text('手机号登录'),
             ),
             _EntryPress(
               label: '扫码登录',
-              foreground: _showQr ? ink : muted,
+              foreground: _showQr ? active : _entryMuted,
+              padding: EdgeInsets.symmetric(horizontal: _desktopEntry ? 8 : 16),
               onTap: _busy ? null : () => _changeMode(true),
               child: const Text('扫码登录'),
             ),
           ],
         ),
-        if (_showQr) ...[
+        if (_showQr && _desktopEntry)
+          _desktopQrPanel()
+        else if (_showQr) ...[
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 24),
             child: Center(
@@ -691,7 +697,7 @@ class _LoginState extends State<_Login> {
           Text(_qrStatus, style: const TextStyle(color: muted)),
           Align(
             alignment: Alignment.centerLeft,
-            child: _entryAction('刷新二维码', _qrFlow),
+            child: _entryAction('刷新二维码', _busy ? null : _qrFlow),
           ),
         ] else
           ..._phoneForm(),
@@ -729,7 +735,7 @@ class _LoginState extends State<_Login> {
         keyboardType: TextInputType.phone,
         hint: '手机号',
         length: 11,
-        prefix: const Text('+86  ', style: TextStyle(color: ink)),
+        prefix: Text('+86  ', style: TextStyle(color: _entryInk)),
       ),
       const SizedBox(height: 18),
       _outlinedField(
@@ -741,7 +747,7 @@ class _LoginState extends State<_Login> {
           onPressed: _phoneOk && !_busy && resend == 0 && login == 0
               ? _sendCaptcha
               : null,
-          style: TextButton.styleFrom(foregroundColor: ink),
+          style: TextButton.styleFrom(foregroundColor: _entryInk),
           child: Text(sendLabel, style: const TextStyle(fontSize: 12)),
         ),
       ),
@@ -751,17 +757,18 @@ class _LoginState extends State<_Login> {
         onTap: _phoneOk && _captchaOk && !_busy && login == 0
             ? _phoneLogin
             : null,
-        color: ink,
-        foreground: Colors.black,
+        color: _entryInk,
+        foreground: _desktopEntry ? DesktopPalette.background : Colors.black,
+        radius: _desktopEntry ? 40 : 14,
         height: 52,
         child: Text(loginLabel),
       ),
       if (_status.isNotEmpty) _entryNotice(_status),
-      const Padding(
-        padding: EdgeInsets.only(top: 14),
+      Padding(
+        padding: const EdgeInsets.only(top: 14),
         child: Text(
           '仅支持已注册的网易云音乐账号',
-          style: TextStyle(color: muted, fontSize: 13),
+          style: TextStyle(color: _entryMuted, fontSize: 13),
         ),
       ),
     ];
@@ -796,16 +803,16 @@ class _LoginState extends State<_Login> {
         fillColor: const Color(0x06ffffff),
         enabledBorder: border,
         focusedBorder: border.copyWith(
-          borderSide: const BorderSide(color: muted),
+          borderSide: BorderSide(color: _entryMuted),
         ),
         border: border,
         hintText: hint,
-        hintStyle: const TextStyle(color: muted),
+        hintStyle: TextStyle(color: _entryMuted),
         prefix: prefix,
         suffixIcon: suffix,
       ),
-      cursorColor: mint,
-      style: const TextStyle(color: ink, fontSize: 16),
+      cursorColor: _entryAccent,
+      style: TextStyle(color: _entryInk, fontSize: 16),
     );
   }
 }

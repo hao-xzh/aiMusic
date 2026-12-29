@@ -9,6 +9,7 @@ package app.pipo.nativeapp.data
  * 不主动叫 AI —— LLM 索引由 SemanticIndexer 后台跑。这里只拿现有 profile。
  */
 object TagRecall {
+    private val whitespace = Regex("\\s+")
 
     data class Hit(val track: NativeTrack, val score: Double)
 
@@ -71,14 +72,14 @@ object TagRecall {
             !includesAny(intent.hardVocalTypes, listOf(profile.vocalType.key))
         ) return false
 
-        if (includesAny(intent.excludeLanguages, listOf(profile.language.key))) return false
-        if (includesAny(intent.excludeRegions, listOf(profile.region.key))) return false
-        if (includesAny(intent.excludeGenres, profile.genres + profile.subGenres)) return false
-        if (profile.vocalType != VocalType.Unknown &&
+        if (intent.excludeLanguages.isNotEmpty() && includesAny(intent.excludeLanguages, listOf(profile.language.key))) return false
+        if (intent.excludeRegions.isNotEmpty() && includesAny(intent.excludeRegions, listOf(profile.region.key))) return false
+        if (intent.excludeGenres.isNotEmpty() && includesAny(intent.excludeGenres, profile.genres + profile.subGenres)) return false
+        if (intent.excludeVocalTypes.isNotEmpty() && profile.vocalType != VocalType.Unknown &&
             includesAny(intent.excludeVocalTypes, listOf(profile.vocalType.key))
         ) return false
-        if (includesAny(intent.excludeArtists, profile.artists)) return false
-        if (includesAny(
+        if (intent.excludeArtists.isNotEmpty() && includesAny(intent.excludeArtists, profile.artists)) return false
+        if (intent.excludeTags.isNotEmpty() && includesAny(
                 intent.excludeTags,
                 profile.negativeTags + profile.moods + profile.scenes + profile.textures + profile.genres + profile.subGenres,
             )
@@ -134,7 +135,7 @@ object TagRecall {
     }
 
     private fun normalize(value: String): String {
-        val compact = value.lowercase().replace(Regex("\\s+"), "")
+        val compact = value.lowercase().replace(whitespace, "")
             .replace("节奏布鲁斯", "r&b").replace("rnb", "r&b")
         return when (compact) {
             "忧郁", "伤感", "emo", "难过", "失恋", "心碎", "丧",

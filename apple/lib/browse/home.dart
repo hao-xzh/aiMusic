@@ -29,7 +29,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   bool _pointerDown = false, _dragging = false, _selecting = false;
   bool _refreshing = false, _reduceMotion = false, _cascade = false;
   String? _refreshError;
-  Track? _preview, _selected, _dismissed;
+  Track? _preview, _selected;
+  ({String owner, Track track})? _dismissal;
+  Track? get _dismissed => _dismissal?.track;
   (int, int)? _focus, _hero;
   // Keep outgoing cases above their neighbours until the title has faded.
   final _liftOrder = <(int, int)>{};
@@ -49,7 +51,8 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   _ExtractedDisc? _extracted;
   int? _openingIndex;
   _WallGrid? _latestGrid;
-  bool get _mac => defaultTargetPlatform == TargetPlatform.macOS;
+  bool _phone = false;
+  bool get _cases => _phone || isDesktop;
   late bool _hasWall = _canFillWall(_tracks);
   final _hover = ValueNotifier<Track?>(null);
 
@@ -71,13 +74,16 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _flip.addListener(_repaint);
-    if (_mac) _hover.addListener(_updateTicker);
+    if (isDesktop) {
+      _hover.addListener(_updateTicker);
+    }
     app.addListener(_recommendationsChanged);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _phone = phoneLayout(context);
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
     _updateTicker();
   }
@@ -97,7 +103,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     app.removeListener(_recommendationsChanged);
     _ticker.dispose();
     _flip.dispose();
-    if (_mac) _extract.dispose();
+    if (_cases) _extract.dispose();
     _frames.dispose();
     _wallOffset.dispose();
     _rhythmTime.dispose();
@@ -110,9 +116,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   void _updateTicker() {
     final size = MediaQuery.sizeOf(context);
     final needsFrames =
-        (_tracks.length > 1 && (!_mac || _hover.value == null)) ||
+        (_tracks.length > 1 && (!_cases || _hover.value == null)) ||
         (app.playing && _trackKeys.contains(app.current?.key));
-    final wallOnScreen = _mac
+    final wallOnScreen = _cases
         ? _hasWall
         : size.width >= 760 || size.height > size.width;
     if (wallOnScreen &&
@@ -147,7 +153,12 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       setState(() => _extracted = null);
     }
     final next = app.home;
-    if (_mac &&
+    if (!identical(_tracks, next) &&
+        _dismissal != null &&
+        _dismissal!.owner != _libraryOwner(app)) {
+      setState(() => _dismissal = null);
+    }
+    if (_cases &&
         !identical(_tracks, next) &&
         (_wallPointers.isNotEmpty || _selecting || _showingMenu)) {
       _wallUpdatePending = true;
@@ -162,7 +173,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     setState(() {
       _outgoing = _tracks;
       _tracks = next;
-      if (_mac) {
+      if (_cases) {
         _hasWall = _canFillWall(next);
         _liftOrder.clear();
         _caseFaces.clear();
@@ -177,19 +188,19 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         if (_outgoing[i].key != _tracks[i].key) changed++;
       }
       _cascade = _outgoing.length != _tracks.length || changed > 1;
-      if (_mac) {
+      if (_cases) {
         _previousOrigin = _wallOrigin;
         if (_cascade && _dismissed == null) _wallOrigin = _step;
       }
       if (_tracks.isEmpty ||
           _outgoing.isEmpty ||
           _reduceMotion ||
-          (_mac && !_hasWall && _tracks.length == 1)) {
+          (_cases && !_hasWall && _tracks.length == 1)) {
         _flip.stop();
         _flip.value = 1;
       } else {
         _velocity = Offset.zero;
-        if (!_mac) _position = _position % _tracks.length.toDouble();
+        if (!_cases) _position = _position % _tracks.length.toDouble();
         _wallOffset.value = _position % 1.0;
         _flip.duration = Duration(milliseconds: _cascade ? 860 : 540);
         _flip.forward(from: 0);
@@ -209,7 +220,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         _tracks.length > 1 &&
         !_pointerDown &&
         !_dragging &&
-        (!_mac || _hover.value == null) &&
+        (!_cases || _hover.value == null) &&
         !_selecting &&
         !_flip.isAnimating;
     if (rotation) _tickWall(elapsed);
@@ -231,7 +242,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     }
     _idle = math.min(1.0, _idle + seconds);
     final ramp = ((_idle - .25) / .35).clamp(0.0, 1.0);
-    if (ramp > 0) _advance(Offset(seconds * ramp / (_mac ? 9.5 : 11), 0));
+    if (ramp > 0) _advance(Offset(seconds * ramp / (_cases ? 9.5 : 11), 0));
   }
 
   void _advance(Offset delta) {
@@ -245,7 +256,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
 
   void _stopGlide() {
     _velocity = Offset.zero;
-    if (_mac) _idle = 0;
+    if (_cases) _idle = 0;
   }
 
   void _beginDrag(DragStartDetails _) {
@@ -346,7 +357,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   }
 
   Future<void> _playTile(Track track, (int, int)? cell) async {
-    if (_selecting || (_mac && _flip.isAnimating)) return;
+    if (_selecting || (_cases && _flip.isAnimating)) return;
     final index = _tracks.indexWhere((item) => item.key == track.key);
     if (index < 0) return;
     final queue = [..._tracks.skip(index), ..._tracks.take(index)];
@@ -354,11 +365,11 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     _stopGlide();
     setState(() {
       _hero = cell;
-      if (_mac) _openingIndex = index;
+      if (_cases) _openingIndex = index;
       _selecting = true;
       _selected = null;
       _preview = null;
-      _focus = _mac ? cell : null;
+      _focus = _cases ? cell : null;
     });
     var opened = false;
     try {
@@ -368,7 +379,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       // Local playback publishes the selected track before resolving its
       // stream. Don't leave the extracted CD parked outside the case while
       // waiting for the network. A room still needs its remote confirmation.
-      if (_mac && !app.externalPlayback && app.current?.key == track.key) {
+      if (_cases && !app.externalPlayback && app.current?.key == track.key) {
         unawaited(
           playback.catchError((Object _) {
             if (mounted && app.current?.key == track.key) {
@@ -380,7 +391,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       } else {
         await Future.wait([
           playback,
-          if (_mac && !_reduceMotion) _pullFromCase(track),
+          if (_cases && !_reduceMotion) _pullFromCase(track),
         ]);
       }
       if (mounted && app.page == oldPage && app.current?.key == track.key) {
@@ -397,7 +408,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
           _selecting = false;
           _openingIndex = null;
           if (!opened) _extracted = null;
-          if (_mac) {
+          if (_cases) {
             _focus = null;
             _hover.value = null;
           }
@@ -409,8 +420,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
 
   Future<void> _more(Track track, {Offset? at}) async {
     if (_showingMenu) return;
-    final button = _mac ? _moreAnchor.currentContext : null;
-    if (button != null) {
+    final owner = _libraryOwner(app);
+    final button = !_phone && _cases ? _moreAnchor.currentContext : null;
+    if (button != null || _phone) {
       _showingMenu = true;
       _stopGlide();
       _updateTicker();
@@ -422,10 +434,11 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         track,
         menuAnchor: button == null ? null : (button: button, point: at),
         onNotInterested: () {
+          if (!mounted || owner != _libraryOwner(app)) return;
           app.dislike(track);
           if (mounted) {
             setState(() {
-              _dismissed = track;
+              _dismissal = (owner: owner, track: track);
               _selected = null;
               _focus = null;
             });
@@ -442,10 +455,12 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   }
 
   void _undoDismissal() {
-    final track = _dismissed;
-    if (track == null) return;
-    app.restoreRecommendation(track);
-    setState(() => _dismissed = null);
+    final dismissal = _dismissal;
+    if (dismissal == null) return;
+    if (dismissal.owner == _libraryOwner(app)) {
+      app.restoreRecommendation(dismissal.track);
+    }
+    setState(() => _dismissal = null);
   }
 
   Widget _homeNotices() => Column(
@@ -509,7 +524,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      if (_mac) {
+      if (_cases) {
         return Listener(
           onPointerDown: (event) => _wallPointers.add(event.pointer),
           onPointerUp: (event) => _releasePointer(event.pointer),
@@ -806,6 +821,11 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
                 onLongPressStart: (event) {
                   final hit = _hit(grid, event.localPosition);
                   if (hit == null) return;
+                  if (_phone) {
+                    _pointerDown = false;
+                    unawaited(_more(hit.$1));
+                    return;
+                  }
                   setState(() {
                     _pointerDown = true;
                     _preview = hit.$1;
@@ -1159,9 +1179,12 @@ class _WallGrid {
   _WallGrid(
     this.size, {
     this.desktop = false,
+    this.phone = false,
     this.origin = (0, 0),
     this.previousOrigin = (0, 0),
-  }) : pitch = desktop
+  }) : pitch = phone
+           ? (size.shortestSide / 2.85).clamp(108.0, 167.0)
+           : desktop
            ? (size.width / 4.35).clamp(114.0, 234.0)
            : math.max(1, math.min(size.width / 3.35, 142)),
        plane = _projection(size) {
@@ -1169,7 +1192,7 @@ class _WallGrid {
   }
 
   final Size size;
-  final bool desktop;
+  final bool desktop, phone;
   final (int, int) origin, previousOrigin;
   final double pitch;
   final Matrix4 plane;
@@ -1261,13 +1284,15 @@ class _WallGrid {
   late final _oddOrder = _frontOrder(1);
 
   List<int> _frontOrder(int parity) {
-    final centre = Offset(
-      (size.width + desktopRailWidth) / 2,
-      (size.height +
-              desktopTitleInset -
-              desktopDockExtent(size.width - desktopRailWidth)) /
-          2,
-    );
+    final centre = phone
+        ? Offset(size.width / 2, size.height * .43)
+        : Offset(
+            (size.width + desktopRailWidth) / 2,
+            (size.height +
+                    desktopTitleInset -
+                    desktopDockExtent(size.width - desktopRailWidth)) /
+                2,
+          );
     final scores = <double>[];
     for (var row = firstRow; row <= rows; row++) {
       for (var col = firstColumn; col <= columns; col++) {

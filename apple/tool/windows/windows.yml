@@ -1,0 +1,52 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: Base64 DER public certificate for the encrypted installer
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read recipient public certificate
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          $der = [Convert]::FromBase64String($env:RECIPIENT)
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\recipient.der", $der)
+          # -checkend writes a status message instead of a PEM certificate.
+          openssl x509 -inform DER -in "$env:RUNNER_TEMP\recipient.der" -out "$env:RUNNER_TEMP\recipient.pem"
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid public certificate' }
+          openssl x509 -in "$env:RUNNER_TEMP\recipient.pem" -noout -checkend 0
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid or expired certificate' }
+      - name: Build the desktop app and installer
+        shell: powershell
+        working-directory: apple
+        run: .\tool\windows\build.ps1
+      - name: Seal the package for the requested recipient
+        working-directory: apple/build/windows-installer
+        run: |
+          $archive = "$env:RUNNER_TEMP\payload.zip"
+          Compress-Archive -LiteralPath Pipo-Setup-x64.exe,Pipo-Setup-x64.exe.sha256,inventory.json -DestinationPath $archive -CompressionLevel NoCompression
+          openssl cms -encrypt -binary -aes-256-gcm -in $archive -outform DER -out Pipo-x64.cms "$env:RUNNER_TEMP\recipient.pem"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to encrypt the installer' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Pipo-Windows-encrypted
+          path: apple/build/windows-installer/Pipo-x64.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

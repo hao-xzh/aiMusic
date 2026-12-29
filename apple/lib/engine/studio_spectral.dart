@@ -133,9 +133,7 @@ extension _StudioSpectral on _Studio {
     int frames,
   ) async {
     _checkJob(request);
-    _active[request] = 'transform';
-    final result = await Bridge.call('studio_transform', {
-      'request_id': request,
+    final result = await _nativeStep(request, 'studio_transform', {
       'input': input.path,
       'output': output.path,
       'speed': speed,
@@ -316,6 +314,172 @@ List<_WarpMarker> _parseWarpMarkers(Object raw, int count, int max) {
 }
 
 const _spectralBlock = 16384;
+
+// Same source-frame coordinates and rhythm estimator as LocalStudioAnalysis.
+// Keep one 20 ms flux value per step and only the current batch of PCM.
+List<int> _rhythmMarkers(
+  _PcmWave source,
+  int start,
+  int count, {
+  required bool beats,
+  required File cancel,
+}) {
+  final rate = source.rate, channels = source.channels;
+  final hop = math.max(1, (rate * .02).round());
+  final width = hop * 4;
+  final steps = 1 + (count - 1) ~/ hop;
+  if (steps < 3 || rate > 192000) return const [];
+  if (steps > 0x7fffffff ~/ 512) {
+    throw ArgumentError('分析特征超出手机当前内存，请缩短选区。');
+  }
+  final size = 1 << (width * 2 - 1).bitLength;
+  final fft = _Radix2FFT(size);
+  final window = Float64List(width);
+  var normalizer = 0.0;
+  for (var i = 0; i < width; i++) {
+    window[i] = .5 - .5 * math.cos(2 * math.pi * i / width);
+    normalizer += window[i];
+  }
+  normalizer *= channels;
+  final binHz = rate / size;
+  final low = math.max(1, (35 / binHz).ceil());
+  final high = math.min(size ~/ 2, (10000 / binHz).floor());
+  final real = Float64List(size), imaginary = Float64List(size);
+  final spectrum = Float64List(high + 1), previous = Float64List(high + 1);
+  final flux = Float64List(steps);
+  for (var first = 0; first < steps; first += 48) {
+    _checkStudioCancellation(cancel);
+    final end = math.min(steps, first + 48);
+    final offset = first * hop;
+    final frames = math.min(count - offset, (end - first - 1) * hop + width);
+    final pcm = source.read(start + offset, frames);
+    for (var step = first; step < end; step++) {
+      _checkStudioCancellation(cancel);
+      final local = (step - first) * hop;
+      final available = math.min(width, frames - local);
+      spectrum.fillRange(low, high + 1, 0);
+      for (var channel = 0; channel < channels; channel++) {
+        for (var i = 0; i < available; i++) {
+          real[i] = pcm[(local + i) * channels + channel] * window[i];
+        }
+        real.fillRange(available, size, 0);
+        imaginary.fillRange(0, size, 0);
+        fft.run(real, imaginary, inverse: false);
+        for (var bin = low; bin <= high; bin++) {
+          final x = real[bin], y = imaginary[bin];
+          spectrum[bin] += math.sqrt(x * x + y * y) / normalizer;
+        }
+      }
+      for (var bin = low; bin <= high; bin++) {
+        final logged = math.log(1 + 40 * spectrum[bin]);
+        if (step > 0) flux[step] += math.max(0.0, logged - previous[bin]);
+        previous[bin] = logged;
+      }
+    }
+  }
+
+  final stepRate = rate / hop;
+  final radius = math.max(1, (.1 * stepRate).round());
+  final prefix = Float64List(steps + 1);
+  for (var i = 0; i < steps; i++) {
+    prefix[i + 1] = prefix[i] + flux[i];
+  }
+  // Once the prefix sum is complete, reuse the flux storage for activation.
+  final activation = flux;
+  var strongest = 0.0, total = 0.0;
+  for (var i = 0; i < steps; i++) {
+    final first = math.max(0, i - radius);
+    final last = math.min(steps, i + radius + 1);
+    final mean = (prefix[last] - prefix[first]) / (last - first);
+    activation[i] = math.max(0.0, flux[i] - mean);
+    strongest = math.max(strongest, activation[i]);
+    total += activation[i];
+  }
+  _checkStudioCancellation(cancel);
+  final sorted = Float64List.sublistView(prefix, 0, steps)
+    ..setAll(0, activation)
+    ..sort();
+  final threshold = math.max(
+    1e-8,
+    math.max(strongest * .075, sorted[(steps * .9).floor()] * .8),
+  );
+  final distance = math.max(1, (.065 * stepRate).round());
+  final peaks = <int>[];
+  for (var i = 1; i < steps - 1; i++) {
+    if (activation[i] < threshold ||
+        activation[i] <= activation[i - 1] ||
+        activation[i] < activation[i + 1]) {
+      continue;
+    }
+    if (peaks.isEmpty || i - peaks.last >= distance) {
+      peaks.add(i);
+    } else if (activation[i] > activation[peaks.last]) {
+      peaks.last = i;
+    }
+  }
+  int position(num step) =>
+      start + math.min(count - 1, (step * hop + width / 2).round());
+  List<int> sample(List<int> points, int limit) => points.length <= limit
+      ? points
+      : List.generate(
+          limit,
+          (i) => points[i * (points.length - 1) ~/ (limit - 1)],
+        );
+  if (!beats) return sample(peaks, 512).map(position).toList();
+
+  final shortest = (stepRate * 60 / 200).ceil();
+  final longest = (stepRate * 60 / 55).floor();
+  if (peaks.length < 4 || steps <= longest * 2) return const [];
+  final mean = total / steps;
+  var power = 0.0;
+  for (final value in activation) {
+    power += (value - mean) * (value - mean);
+  }
+  if (power <= 1e-12) return const [];
+  final correlation = Float64List(longest + 2);
+  var lag = shortest;
+  for (var k = shortest - 1; k <= longest + 1; k++) {
+    _checkStudioCancellation(cancel);
+    var sum = 0.0;
+    for (var i = k; i < steps; i++) {
+      sum += (activation[i] - mean) * (activation[i - k] - mean);
+    }
+    correlation[k] = sum / power;
+    if (k > shortest && k <= longest && correlation[k] > correlation[lag]) {
+      lag = k;
+    }
+  }
+  final score = correlation[lag];
+  if (score < .12) return const [];
+  final left = correlation[lag - 1], right = correlation[lag + 1];
+  final curvature = left - 2 * score + right;
+  final adjustment = curvature < 0
+      ? (.5 * (left - right) / curvature).clamp(-.5, .5)
+      : 0.0;
+  final period = (lag + adjustment).clamp(
+    shortest.toDouble(),
+    longest.toDouble(),
+  );
+  var phaseX = 0.0, phaseY = 0.0, weight = 0.0;
+  for (final index in peaks) {
+    final angle = 2 * math.pi * index / period;
+    phaseX += activation[index] * math.cos(angle);
+    phaseY += activation[index] * math.sin(angle);
+    weight += activation[index];
+  }
+  if (math.sqrt(phaseX * phaseX + phaseY * phaseY) / weight < .1) {
+    return const [];
+  }
+  var phase = math.atan2(phaseY, phaseX) * period / (2 * math.pi);
+  if (phase < 0) phase += period;
+  final grid = <int>[];
+  while (phase * hop + width / 2 < count) {
+    if (grid.length % 512 == 0) _checkStudioCancellation(cancel);
+    grid.add(position(phase));
+    phase += period;
+  }
+  return sample(grid, 2048);
+}
 
 void _streamWaveRange(
   _PcmWave input,

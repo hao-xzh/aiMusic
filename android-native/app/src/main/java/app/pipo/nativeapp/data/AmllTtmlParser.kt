@@ -7,7 +7,7 @@ import java.io.StringReader
 /**
  * AMLL TTML 歌词解析器。
  *
- * 输入是 amll-dev/amll-ttml-db 的 `ncm-lyrics/<网易云ID>.ttml` 内容，
+ * 输入来自 amll-dev/amll-ttml-db 的网易云索引或 Apple Music ID 索引，
  * 关键结构（命名空间略）：
  * ```xml
  *   <tt>
@@ -29,8 +29,7 @@ import java.io.StringReader
  * ```
  *
  * 输出按既有 [PipoLyricLine] 模型组装：
- *   · `<p>` → 一行 Primary；同一位非 group 演唱者保持当前侧，歌手变化时左右交替，
- *     group 保持主侧且不改变交替状态，对齐 AMLL 的多歌手 Apple Music 风格转换。
+ *   · `<p>` → 一行 Primary；单人声部按首次出现交替分侧，同一声部保持同侧，组合靠左。
  *   · `<span begin end>` → [PipoLyricChar]（字级 timing）
  *   · `<span ttm:role="x-translation">` → 一条 `role = Translation` 的 companion
  *   · `<span ttm:role="x-bg">` → 一条 `role = Companion` 的副词（"和声 / backing vocal"），
@@ -41,25 +40,27 @@ import java.io.StringReader
  */
 object AmllTtmlParser {
 
-    fun parse(ttml: String): List<PipoLyricLine> {
+    fun parse(
+        ttml: String, expectedAppleId: String? = null, preferChinese: Boolean = expectedAppleId != null,
+    ): List<PipoLyricLine> {
         if (ttml.isBlank()) return emptyList()
         val parser = Xml.newPullParser().apply {
             setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
             setInput(StringReader(ttml))
         }
-        val primaries = mutableListOf<PipoLyricLine>()
-        val agents = mutableMapOf<String, AgentInfo>()
-        val sidecars = mutableMapOf<String, SidecarExtras>()
-        // AMLL 官方的 Apple Music 风格转换不是把“v1 之外的所有人”都挤在右边：
-        // 连续同一位演唱者保持当前侧，换成另一位非 group 演唱者时左右翻转。
-        // 因此三人及以上也能让相邻的不同歌手分居两侧；group 始终在主侧且不打断交替状态。
-        var lastPersonAgentId: String? = null
-        var lastPersonAlignment = PipoLyricAlignment.Start
+        val parsedLines = mutableListOf<ParsedP>()
+        val agents = mutableMapOf<String, String?>()
+        val sidecars = mutableMapOf<String, MutableList<SupplementaryEntry>>()
+        var matchedId = expectedAppleId == null
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             if (event == XmlPullParser.START_TAG) {
                 when (parser.name) {
-                    "agent" -> parseAgent(parser)?.let { agents[it.id] = it }
+                    "meta" -> if (expectedAppleId != null &&
+                        parser.getAttributeValue(null, "key") == "appleMusicId" &&
+                        parser.getAttributeValue(null, "value") == expectedAppleId
+                    ) matchedId = true
+                    "agent" -> parseAgent(parser, agents)
                     "translation" -> parseSidecarContainer(
                         parser = parser,
                         role = PipoLyricRole.Translation,
@@ -70,309 +71,259 @@ object AmllTtmlParser {
                         role = PipoLyricRole.Romaji,
                         sidecars = sidecars,
                     )
-                    "p" -> {
-                        val parsed = parseP(parser)
-                        if (parsed != null) {
-                            val agentId = parsed.agent ?: DEFAULT_AGENT_ID
-                            val agent = agents[agentId]
-                            val isGroup = agent?.type == AGENT_TYPE_GROUP
-                            val alignment = if (isGroup) {
-                                PipoLyricAlignment.Start
-                            } else {
-                                val nextAlignment = when {
-                                    lastPersonAgentId == null -> {
-                                        if (agent?.type == AGENT_TYPE_OTHER) {
-                                            PipoLyricAlignment.End
-                                        } else {
-                                            PipoLyricAlignment.Start
-                                        }
-                                    }
-                                    lastPersonAgentId == agentId -> lastPersonAlignment
-                                    lastPersonAlignment == PipoLyricAlignment.Start -> PipoLyricAlignment.End
-                                    else -> PipoLyricAlignment.Start
-                                }
-                                lastPersonAgentId = agentId
-                                lastPersonAlignment = nextAlignment
-                                nextAlignment
-                            }
-                            val primary = parsed.toPipoLine(
-                                role = PipoLyricRole.Primary,
-                                alignment = alignment,
-                            )
-                            primaries.add(attachSidecar(primary, parsed.key?.let(sidecars::get)))
-                        }
-                    }
+                    "p" -> parseP(parser)?.let(parsedLines::add)
                 }
             }
             event = parser.next()
         }
-        return primaries.sortedBy { it.startMs }
+        if (!matchedId) return emptyList()
+        val singerIds = buildSet {
+            for (line in parsedLines) {
+                line.agent?.let(::add)
+                for (background in line.backgrounds) background.target.agent?.let(::add)
+            }
+        }
+        val singerAlignments = singerIds.filter { agents[it] != AGENT_TYPE_GROUP }
+            .mapIndexed { index, id ->
+                id to if (index % 2 == 0) PipoLyricAlignment.Start else PipoLyricAlignment.End
+            }.toMap()
+        return parsedLines.flatMap { line ->
+            val primary = line.toPipoLine(
+                sidecar = line.key?.let(sidecars::get).orEmpty(),
+                singerAlignments = singerAlignments,
+                hasMultipleSingers = singerIds.size > 1,
+                preferChinese = preferChinese,
+            )
+            // 只有 x-bg 的段落没有可附着的主句，保留人声和自己的译文，避免整段被空行清洗掉。
+            if (primary.text.isNotBlank()) listOf(primary) else primary.companionLines
+                .filter { it.role == PipoLyricRole.Companion }
+                .map { it.copy(role = PipoLyricRole.Primary) }
+        }.sortedBy { it.startMs }
     }
 
-    private fun parseAgent(parser: XmlPullParser): AgentInfo? {
+    private fun parseAgent(parser: XmlPullParser, agents: MutableMap<String, String?>) {
         val id = parser.getAttributeValue(XML_NS, "id")
             ?: parser.getAttributeValue(null, "xml:id")
             ?: parser.getAttributeValue(null, "id")
-            ?: return null
-        val type = parser.getAttributeValue(null, "type")
+            ?: return
+        agents[id] = parser.getAttributeValue(null, "type")
             ?: parser.getAttributeValue(TTM_NS, "type")
             ?: parser.getAttributeValue(null, "ttm:type")
-        return AgentInfo(id = id, type = type)
     }
 
-    /** 解析单个 `<p>` 元素 —— 返回 null 表示该 p 没拿到有效 begin/end，直接跳过。 */
     private fun parseP(parser: XmlPullParser): ParsedP? {
-        val pBegin = parseTimeAttr(parser, "begin") ?: return null
-        val pEnd = parseTimeAttr(parser, "end") ?: return null
-        val pAgent = parser.getAttributeValue(TTM_NS, "agent")
-            ?: parser.getAttributeValue(null, "ttm:agent")
-        val pKey = parser.getAttributeValue(ITUNES_NS, "key")
-            ?: parser.getAttributeValue(null, "itunes:key")
-            ?: parser.getAttributeValue(null, "key")
-            ?: parser.attributeValueByLocalName("key")
-        val chars = mutableListOf<PipoLyricChar>()
-        // companions：翻译 (x-translation) + 背景人声 (x-bg) 都挂到当前 p 的 companionLines。
-        // 渲染层按 role 区分 Translation 行（小字翻译）与 Companion 行（合唱 / 副词）。
-        val companions = mutableListOf<PipoLyricLine>()
-        val backgroundSupplementaries = mutableListOf<PipoLyricLine>()
-        val mainTextBuilder = StringBuilder()
-        // 同步读取 p 的纯文本（用于没有字级 span 时的回落）。
-        // span 文本会另外存进 chars 并拼到 mainTextBuilder 里。
+        val begin = parseTimeAttr(parser, "begin") ?: return null
+        val end = parseTimeAttr(parser, "end") ?: return null
+        val explicitAgent = readAgentId(parser)
+        val key = readLineKey(parser)
+        val vocals = mutableListOf<VocalSegment>()
+        val supplementaries = mutableListOf<SupplementaryEntry>()
+        val backgrounds = mutableListOf<ParsedBackground>()
         var event = parser.next()
         while (!(event == XmlPullParser.END_TAG && parser.name == "p")) {
             when (event) {
                 XmlPullParser.START_TAG -> {
                     if (parser.name == "span") {
-                        val role = parser.getAttributeValue(TTM_NS, "role")
-                            ?: parser.getAttributeValue(null, "ttm:role")
-                        when (role) {
-                            "x-translation" -> {
-                                val content = parseSupplementaryContent(parser)
-                                addSupplementaryContent(
-                                    content = content,
-                                    role = PipoLyricRole.Translation,
-                                    startMs = pBegin,
-                                    endMs = pEnd,
-                                    mainDestination = companions,
-                                    backgroundDestination = backgroundSupplementaries,
-                                )
+                        when (val role = readRole(parser)) {
+                            "x-translation", "x-roman" -> {
+                                supplementaries.addAll(parseSupplementaryContent(parser, supplementaryRole(role)))
                             }
-                            "x-roman" -> {
-                                val content = parseSupplementaryContent(parser)
-                                addSupplementaryContent(
-                                    content = content,
-                                    role = PipoLyricRole.Romaji,
-                                    startMs = pBegin,
-                                    endMs = pEnd,
-                                    mainDestination = companions,
-                                    backgroundDestination = backgroundSupplementaries,
-                                )
-                            }
-                            "x-bg" -> {
-                                // 背景人声 / 合唱：x-bg span 自己带 begin/end，内部嵌套字级 <span> 子节点。
-                                // 解析成一条独立的 Companion line，让渲染层走和 yrc mergeSimultaneousYrcLines
-                                // 产出的副唱完全相同的展示通道。
-                                val bgBegin = parseTimeAttr(parser, "begin") ?: pBegin
-                                val bgEnd = parseTimeAttr(parser, "end") ?: pEnd
-                                val bgLine = parseBackgroundVocalSpan(parser, bgBegin, bgEnd)
-                                if (bgLine != null) companions.add(bgLine)
-                            }
-                            null -> {
-                                if (isRubyContainer(parser)) {
-                                    parseRubyContainer(parser, pBegin, pEnd)?.let { rubyChar ->
-                                        mainTextBuilder.append(rubyChar.text)
-                                        chars.add(rubyChar)
-                                    }
-                                } else {
-                                    // 字级 timing 的 span
-                                    val spanBegin = parseTimeAttr(parser, "begin")
-                                    val spanEnd = parseTimeAttr(parser, "end")
-                                    val text = readSpanText(parser)
-                                    if (text.isNotEmpty()) {
-                                        mainTextBuilder.append(text)
-                                        if (spanBegin != null && spanEnd != null && spanEnd > spanBegin) {
-                                            chars.add(
-                                                PipoLyricChar(
-                                                    startMs = spanBegin,
-                                                    durationMs = spanEnd - spanBegin,
-                                                    text = text,
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            "x-bg" -> parseBackground(parser, begin, end)?.let(backgrounds::add)
+                            null -> readVocalSpan(parser, vocals)
                             else -> skipElement(parser)
                         }
                     } else {
                         skipElement(parser)
                     }
                 }
-                XmlPullParser.TEXT -> {
-                    // span 之间的空格 / 标点会以 <p> 的直接 TEXT 节点出现，例如
-                    //     <span>DON'T</span> <span>ACT</span>
-                    // 中间那个空格。如果只拼到 mainTextBuilder 而不进 chars，
-                    // line.text 比 sum(chars[].text.length) 长，lyricDrawUnits 的 cursor
-                    // 偏移会错位，末尾字符拿不到 draw unit、active 时直接消失。
-                    // 这里把 TEXT 附到上一个 char 的尾部（空格不影响 sweep 节奏，
-                    // 绘制时 isWhitespace 会跳过它的浮动 / emphasis）。
-                    val txt = parser.text
-                    if (txt.isNotEmpty()) {
-                        mainTextBuilder.append(txt)
-                        if (chars.isNotEmpty()) {
-                            val last = chars[chars.size - 1]
-                            chars[chars.size - 1] = last.copy(text = last.text + txt)
-                        }
-                    }
-                }
-                else -> Unit
+                XmlPullParser.TEXT -> vocals.add(VocalSegment(parser.text))
+                XmlPullParser.END_DOCUMENT -> return null
             }
             event = parser.next()
         }
-        val mergedChars = mergeAdjacentAsciiLyricChars(chars)
         return ParsedP(
-            beginMs = pBegin,
-            endMs = pEnd,
-            key = pKey,
-            agent = pAgent,
-            text = mainTextBuilder.toString(),
-            chars = mergedChars,
-            companions = attachBackgroundSupplementaries(companions, backgroundSupplementaries),
+            beginMs = begin,
+            endMs = end,
+            key = key,
+            agent = explicitAgent ?: singleSpanSinger(vocals),
+            text = vocals.joinToString("") { it.text },
+            chars = lyricChars(vocals, begin, end),
+            supplementaries = supplementaries,
+            backgrounds = backgrounds,
         )
     }
 
-    /**
-     * 解析 `<span ttm:role="x-bg" begin end>` 内部的字级子 span，构造一条 Companion line。
-     * 进入时 parser 在 `<span ttm:role="x-bg">` 的 START_TAG 上，
-     * 退出时 parser 已经消费完对应的 END_TAG。
-     */
-    private fun parseBackgroundVocalSpan(
-        parser: XmlPullParser,
-        bgBegin: Long,
-        bgEnd: Long,
-    ): PipoLyricLine? {
-        val bgChars = mutableListOf<PipoLyricChar>()
-        val supplementaries = mutableListOf<PipoLyricLine>()
-        val textBuilder = StringBuilder()
+    private fun parseBackground(parser: XmlPullParser, parentBegin: Long, parentEnd: Long): ParsedBackground? {
+        val explicitBegin = parseTimeAttr(parser, "begin")
+        val explicitEnd = parseTimeAttr(parser, "end")
+        val explicitAgent = readAgentId(parser)
+        val key = readLineKey(parser)
+        val vocals = mutableListOf<VocalSegment>()
+        val supplementaries = mutableListOf<SupplementaryEntry>()
         var event = parser.next()
         while (!(event == XmlPullParser.END_TAG && parser.name == "span")) {
-            if (event == XmlPullParser.END_DOCUMENT) return null
             when (event) {
                 XmlPullParser.START_TAG -> {
                     if (parser.name == "span") {
-                        val role = parser.getAttributeValue(TTM_NS, "role")
-                            ?: parser.getAttributeValue(null, "ttm:role")
-                        when (role) {
-                            null -> {
-                                if (isRubyContainer(parser)) {
-                                    parseRubyContainer(parser, bgBegin, bgEnd)?.let { rubyChar ->
-                                        textBuilder.append(rubyChar.text)
-                                        bgChars.add(rubyChar)
-                                    }
-                                } else {
-                                    val spanBegin = parseTimeAttr(parser, "begin")
-                                    val spanEnd = parseTimeAttr(parser, "end")
-                                    val text = readSpanText(parser)
-                                    if (text.isNotEmpty()) {
-                                        textBuilder.append(text)
-                                        if (spanBegin != null && spanEnd != null && spanEnd > spanBegin) {
-                                            bgChars.add(
-                                                PipoLyricChar(
-                                                    startMs = spanBegin,
-                                                    durationMs = spanEnd - spanBegin,
-                                                    text = text,
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        when (val role = readRole(parser)) {
                             "x-translation", "x-roman" -> {
-                                val content = parseSupplementaryContent(parser)
-                                val supplementaryRole = if (role == "x-translation") {
-                                    PipoLyricRole.Translation
-                                } else {
-                                    PipoLyricRole.Romaji
-                                }
-                                addSupplementaryContent(
-                                    content = content,
-                                    role = supplementaryRole,
-                                    startMs = bgBegin,
-                                    endMs = bgEnd,
-                                    mainDestination = supplementaries,
-                                    backgroundDestination = supplementaries,
-                                )
+                                supplementaries.addAll(parseSupplementaryContent(parser, supplementaryRole(role)))
                             }
+                            null -> readVocalSpan(parser, vocals)
                             else -> skipElement(parser)
                         }
                     } else {
                         skipElement(parser)
                     }
                 }
-                XmlPullParser.TEXT -> {
-                    // 同 parseP：x-bg 内部 span 之间的空格 / 标点也要附到上一个 char 末尾，
-                    // 否则末尾字符在 active 时同样会消失。
-                    val txt = parser.text
-                    if (txt.isNotEmpty()) {
-                        textBuilder.append(txt)
-                        if (bgChars.isNotEmpty()) {
-                            val last = bgChars[bgChars.size - 1]
-                            bgChars[bgChars.size - 1] = last.copy(text = last.text + txt)
-                        }
-                    }
-                }
-                else -> Unit
+                XmlPullParser.TEXT -> vocals.add(VocalSegment(parser.text))
+                XmlPullParser.END_DOCUMENT -> return null
             }
             event = parser.next()
         }
-        val finalText = if (textBuilder.isNotEmpty()) {
-            textBuilder.toString()
-        } else {
-            bgChars.joinToString("") { it.text }
-        }
-        if (finalText.isBlank()) return null
-        val mergedBgChars = mergeAdjacentAsciiLyricChars(bgChars)
-        return PipoLyricLine(
-            startMs = bgBegin,
-            durationMs = (bgEnd - bgBegin).coerceAtLeast(1L),
-            text = finalText,
-            chars = mergedBgChars,
-            timing = if (mergedBgChars.isNotEmpty()) PipoLyricTiming.Word else PipoLyricTiming.Line,
-            companionLines = distinctSupplementaries(supplementaries),
-            role = PipoLyricRole.Companion,
+        val text = vocals.joinToString("") { it.text }
+        if (text.isBlank()) return null
+        val wordTimings = vocals.mapNotNull { vocal -> vocal.interval?.takeIf { vocal.text.isNotBlank() } }
+        val sourceBegin = explicitBegin ?: wordTimings.minOfOrNull { it.startMs }
+            ?.takeIf { explicitEnd == null || it < explicitEnd }
+        val begin = sourceBegin ?: parentBegin
+        val sourceEnd = explicitEnd ?: wordTimings.maxOfOrNull { it.endMs }?.takeIf { it > begin }
+        val end = sourceEnd ?: parentEnd
+        return ParsedBackground(
+            target = BackgroundTarget(
+                key = key,
+                agent = explicitAgent ?: singleSpanSinger(vocals),
+                beginMs = sourceBegin,
+                endMs = sourceEnd,
+            ),
+            line = PipoLyricLine(
+                startMs = begin,
+                durationMs = (end - begin).coerceAtLeast(1L),
+                text = text,
+                chars = lyricChars(vocals, begin, end),
+                role = PipoLyricRole.Companion,
+            ),
+            supplementaries = supplementaries,
         )
     }
 
-    /**
-     * 读取 x-translation / x-roman（以及 head sidecar 的 text）。
-     * AMLL 规范允许其内嵌 x-bg：普通文本属于主唱，x-bg 文本属于背景人声。
-     */
-    private fun parseSupplementaryContent(parser: XmlPullParser): ParsedSupplementaryContent {
-        val rootName = parser.name
+    private fun readVocalSpan(
+        parser: XmlPullParser,
+        vocals: MutableList<VocalSegment>,
+        inheritedAgent: String? = null,
+        inheritedInterval: Interval? = null,
+    ) {
+        val agent = readAgentId(parser) ?: inheritedAgent
+        val start = parseTimeAttr(parser, "begin")
+        val end = parseTimeAttr(parser, "end")
+        val interval = if (start != null && end != null && end > start) Interval(start, end) else inheritedInterval
+        if (isRubyContainer(parser)) {
+            parseRubyContainer(parser, agent, interval)?.let(vocals::add)
+            return
+        }
+        val text = StringBuilder()
+        while (true) {
+            when (parser.next()) {
+                XmlPullParser.START_TAG -> {
+                    if (text.isNotEmpty()) {
+                        vocals.add(VocalSegment(text.toString(), agent, interval))
+                        text.clear()
+                    }
+                    if (parser.name == "span" && readRole(parser) == null) {
+                        readVocalSpan(parser, vocals, agent, interval)
+                    } else {
+                        skipElement(parser)
+                    }
+                }
+                XmlPullParser.TEXT -> text.append(parser.text)
+                XmlPullParser.END_TAG, XmlPullParser.END_DOCUMENT -> {
+                    if (text.isNotEmpty()) vocals.add(VocalSegment(text.toString(), agent, interval))
+                    return
+                }
+            }
+        }
+    }
+
+    private fun singleSpanSinger(vocals: List<VocalSegment>): String? {
+        // 忽略字间空格和标点。所有有词的片段必须指向同一位歌手。
+        return vocals.asSequence()
+            .filter { segment -> segment.text.any(Char::isLetterOrDigit) }
+            .map { it.agent }
+            .distinct()
+            .toList()
+            .singleOrNull()
+    }
+
+    private fun lyricChars(vocals: List<VocalSegment>, begin: Long, end: Long): List<PipoLyricChar> {
+        val chars = mutableListOf<PipoLyricChar>()
+        val prefix = StringBuilder()
+        for (vocal in vocals) {
+            val interval = vocal.interval ?: if (vocal.isRuby) Interval(begin, end) else null
+            if (interval != null) {
+                val text = if (prefix.isEmpty()) vocal.text else prefix.append(vocal.text).toString()
+                prefix.clear()
+                val duration = (interval.endMs - interval.startMs).coerceAtLeast(1L)
+                chars.add(
+                    PipoLyricChar(
+                        startMs = interval.startMs,
+                        durationMs = duration,
+                        text = text,
+                        timingParts = if (vocal.isRuby) {
+                            listOf(PipoLyricTimingPart(interval.startMs, duration, text))
+                        } else {
+                            emptyList()
+                        },
+                    )
+                )
+            } else if (vocal.text.any(Char::isLetterOrDigit)) {
+                // 部分词缺时间时仅本行降级，不能因文字和时间片不一致丢掉整首逐字文档。
+                return emptyList()
+            } else if (chars.isEmpty()) {
+                prefix.append(vocal.text)
+            } else {
+                val last = chars.last()
+                val text = last.text + vocal.text
+                chars[chars.lastIndex] = last.copy(text = text, timingParts = last.timingParts.map { it.copy(text = text) })
+            }
+        }
+        return mergeAdjacentAsciiLyricChars(chars)
+    }
+
+    /** 直接文本属于主唱。内嵌 x-bg 保留各自的文本和来源标记。 */
+    private fun parseSupplementaryContent(
+        parser: XmlPullParser,
+        role: PipoLyricRole,
+        inheritedLanguage: String? = null,
+    ): List<SupplementaryEntry> {
+        val language = parser.attributeValueByLocalName("lang") ?: inheritedLanguage
         val main = StringBuilder()
-        val background = StringBuilder()
+        val backgrounds = mutableListOf<SupplementaryEntry>()
+        val rootDepth = parser.depth
         var event = parser.next()
-        while (!(event == XmlPullParser.END_TAG && parser.name == rootName)) {
+        while (!(event == XmlPullParser.END_TAG && parser.depth == rootDepth)) {
             if (event == XmlPullParser.END_DOCUMENT) break
             when (event) {
                 XmlPullParser.START_TAG -> {
-                    val role = parser.getAttributeValue(TTM_NS, "role")
-                        ?: parser.getAttributeValue(null, "ttm:role")
-                    val text = readElementText(parser)
-                    if (role == "x-bg") {
-                        background.append(text)
+                    if (readRole(parser) == "x-bg") {
+                        val target = BackgroundTarget(
+                            key = parser.attributeValueByLocalName("for"),
+                            agent = readAgentId(parser),
+                            beginMs = parseTimeAttr(parser, "begin"),
+                            endMs = parseTimeAttr(parser, "end"),
+                        )
+                        val text = readElementText(parser).trim()
+                        if (text.isNotBlank()) backgrounds.add(SupplementaryEntry(role, text, target, language))
                     } else {
-                        main.append(text)
+                        main.append(readElementText(parser))
                     }
                 }
                 XmlPullParser.TEXT -> main.append(parser.text)
             }
             event = parser.next()
         }
-        return ParsedSupplementaryContent(
-            mainText = main.toString().trim(),
-            backgroundText = background.toString().trim(),
-        )
+        val mainText = main.toString().trim()
+        return if (mainText.isBlank()) backgrounds else
+            listOf(SupplementaryEntry(role, mainText, language = language)) + backgrounds
     }
 
     private fun readElementText(parser: XmlPullParser): String {
@@ -401,9 +352,9 @@ object AmllTtmlParser {
      */
     private fun parseRubyContainer(
         parser: XmlPullParser,
-        fallbackStartMs: Long,
-        fallbackEndMs: Long,
-    ): PipoLyricChar? {
+        agent: String?,
+        interval: Interval?,
+    ): VocalSegment? {
         val base = StringBuilder()
         var timedStartMs: Long? = null
         var timedEndMs: Long? = null
@@ -433,38 +384,30 @@ object AmllTtmlParser {
         }
         val text = base.toString().trim()
         if (text.isEmpty()) return null
-        val startMs = timedStartMs ?: fallbackStartMs
-        val endMs = (timedEndMs ?: fallbackEndMs).coerceAtLeast(startMs + 1L)
-        return PipoLyricChar(
-            startMs = startMs,
-            durationMs = endMs - startMs,
-            text = text,
-            timingParts = listOf(PipoLyricTimingPart(startMs, endMs - startMs, text)),
-        )
+        val rubyInterval = if (timedStartMs != null && timedEndMs != null) {
+            Interval(timedStartMs, timedEndMs)
+        } else {
+            interval
+        }
+        return VocalSegment(text, agent, rubyInterval, isRuby = true)
     }
 
     private fun parseSidecarContainer(
         parser: XmlPullParser,
         role: PipoLyricRole,
-        sidecars: MutableMap<String, SidecarExtras>,
+        sidecars: MutableMap<String, MutableList<SupplementaryEntry>>,
     ) {
-        val rootName = parser.name
+        val language = parser.attributeValueByLocalName("lang")
+        val rootDepth = parser.depth
         var event = parser.next()
-        while (!(event == XmlPullParser.END_TAG && parser.name == rootName)) {
+        while (!(event == XmlPullParser.END_TAG && parser.depth == rootDepth)) {
             if (event == XmlPullParser.END_DOCUMENT) return
             if (event == XmlPullParser.START_TAG) {
                 if (parser.name == "text") {
-                    val lineId = parser.getAttributeValue(null, "for")
-                        ?: parser.attributeValueByLocalName("for")
-                    val content = parseSupplementaryContent(parser)
+                    val lineId = parser.attributeValueByLocalName("for")
+                    val entries = parseSupplementaryContent(parser, role, language)
                     if (!lineId.isNullOrBlank()) {
-                        val extras = sidecars.getOrPut(lineId) { SidecarExtras() }
-                        content.mainText.takeIf(String::isNotBlank)?.let { text ->
-                            extras.main.add(SidecarEntry(role, text))
-                        }
-                        content.backgroundText.takeIf(String::isNotBlank)?.let { text ->
-                            extras.background.add(SidecarEntry(role, text))
-                        }
+                        sidecars.getOrPut(lineId) { mutableListOf() }.addAll(entries)
                     }
                 } else {
                     skipElement(parser)
@@ -474,100 +417,38 @@ object AmllTtmlParser {
         }
     }
 
-    private fun addSupplementaryContent(
-        content: ParsedSupplementaryContent,
-        role: PipoLyricRole,
+    private fun supplementaryRole(role: String?): PipoLyricRole =
+        if (role == "x-translation") PipoLyricRole.Translation else PipoLyricRole.Romaji
+
+    private fun SupplementaryEntry.toPipoLine(
         startMs: Long,
-        endMs: Long,
-        mainDestination: MutableList<PipoLyricLine>,
-        backgroundDestination: MutableList<PipoLyricLine>,
-    ) {
-        content.mainText.takeIf(String::isNotBlank)?.let { text ->
-            mainDestination.add(supplementaryLine(text, role, startMs, endMs))
-        }
-        content.backgroundText.takeIf(String::isNotBlank)?.let { text ->
-            backgroundDestination.add(supplementaryLine(text, role, startMs, endMs))
-        }
-    }
+        durationMs: Long,
+        alignment: PipoLyricAlignment,
+    ): PipoLyricLine = PipoLyricLine(
+        startMs = startMs,
+        durationMs = durationMs,
+        text = text,
+        timing = PipoLyricTiming.Line,
+        role = role,
+        alignment = alignment,
+    )
 
-    private fun supplementaryLine(
-        text: String,
-        role: PipoLyricRole,
-        startMs: Long,
-        endMs: Long,
-    ): PipoLyricLine {
-        return PipoLyricLine(
-            startMs = startMs,
-            durationMs = (endMs - startMs).coerceAtLeast(1L),
-            text = text,
-            timing = PipoLyricTiming.Line,
-            role = role,
-        )
-    }
-
-    private fun attachSidecar(line: PipoLyricLine, extras: SidecarExtras?): PipoLyricLine {
-        if (extras == null) return line
-        val mainExtras = extras.main.map { entry ->
-            supplementaryLine(
-                text = entry.text,
-                role = entry.role,
-                startMs = line.startMs,
-                endMs = line.startMs + line.durationMs,
-            )
-        }
-        var companions = distinctSupplementaries(line.companionLines + mainExtras)
-        if (extras.background.isNotEmpty()) {
-            val backgroundIndex = companions.indexOfFirst { it.role == PipoLyricRole.Companion }
-            if (backgroundIndex >= 0) {
-                val background = companions[backgroundIndex]
-                val backgroundExtras = extras.background.map { entry ->
-                    supplementaryLine(
-                        text = entry.text,
-                        role = entry.role,
-                        startMs = background.startMs,
-                        endMs = background.startMs + background.durationMs,
-                    )
-                }
-                companions = companions.toMutableList().also { updated ->
-                    updated[backgroundIndex] = background.copy(
-                        companionLines = distinctSupplementaries(
-                            background.companionLines + backgroundExtras,
-                        ),
-                    )
-                }
+    private fun distinctSupplementaries(
+        entries: List<SupplementaryEntry>, preferChinese: Boolean,
+    ): List<SupplementaryEntry> {
+        // Choose separately for each vocalist. Without a language tag keep the supplied order.
+        if (entries.size < 2) return entries
+        val first = entries.distinctBy { it.role }
+        if (!preferChinese) return first
+        val translation = entries.filter { it.role == PipoLyricRole.Translation }.maxByOrNull {
+            val lang = it.language.orEmpty().lowercase().replace('_', '-')
+            when {
+                lang.startsWith("zh-hans") || lang == "zh-cn" || lang == "zh-sg" -> 2
+                lang == "zh" || lang.startsWith("zh-") -> 1
+                else -> 0
             }
-        }
-        return line.copy(companionLines = companions)
-    }
-
-    private fun attachBackgroundSupplementaries(
-        companions: List<PipoLyricLine>,
-        supplementaries: List<PipoLyricLine>,
-    ): List<PipoLyricLine> {
-        if (supplementaries.isEmpty()) return companions
-        val backgroundIndex = companions.indexOfFirst { it.role == PipoLyricRole.Companion }
-        if (backgroundIndex < 0) return companions
-        return companions.toMutableList().also { updated ->
-            val background = updated[backgroundIndex]
-            updated[backgroundIndex] = background.copy(
-                companionLines = distinctSupplementaries(
-                    background.companionLines + supplementaries,
-                ),
-            )
-        }
-    }
-
-    private fun distinctSupplementaries(lines: List<PipoLyricLine>): List<PipoLyricLine> {
-        // 简化的 Pipo 行模型没有语言维度；sidecar 同一行可能同时带英文、中文等多个版本。
-        // 对齐 AMLL 降级到简化歌词时的规则：主唱 / 背景人声各保留第一条翻译和第一条音译。
-        // Companion 本身可以有多条，不能按 role 去重。
-        val seenSupplementaryRoles = mutableSetOf<PipoLyricRole>()
-        return lines.filter { line ->
-            when (line.role) {
-                PipoLyricRole.Translation, PipoLyricRole.Romaji -> seenSupplementaryRoles.add(line.role)
-                else -> true
-            }
-        }
+        } ?: return first
+        return first.map { if (it.role == PipoLyricRole.Translation) translation else it }
     }
 
     private fun XmlPullParser.attributeValueByLocalName(localName: String): String? {
@@ -577,20 +458,19 @@ object AmllTtmlParser {
         return null
     }
 
-    /** 把当前普通 `<span>` 的直接文本子节点拼起来；ruby 由 [parseRubyContainer] 单独解析。 */
-    private fun readSpanText(parser: XmlPullParser): String {
-        val sb = StringBuilder()
-        var depth = 1
-        while (depth > 0) {
-            when (parser.next()) {
-                XmlPullParser.START_TAG -> depth++
-                XmlPullParser.END_TAG -> depth--
-                XmlPullParser.TEXT -> if (depth == 1) sb.append(parser.text)
-                XmlPullParser.END_DOCUMENT -> return sb.toString()
-            }
-        }
-        return sb.toString()
-    }
+    private fun readAgentId(parser: XmlPullParser): String? =
+        (parser.getAttributeValue(TTM_NS, "agent")
+            ?: parser.getAttributeValue(null, "ttm:agent"))?.trim()?.takeIf(String::isNotEmpty)
+
+    private fun readRole(parser: XmlPullParser): String? =
+        parser.getAttributeValue(TTM_NS, "role")
+            ?: parser.getAttributeValue(null, "ttm:role")
+
+    private fun readLineKey(parser: XmlPullParser): String? =
+        parser.getAttributeValue(ITUNES_NS, "key")
+            ?: parser.getAttributeValue(null, "itunes:key")
+            ?: parser.attributeValueByLocalName("key")
+            ?: parser.getAttributeValue(XML_NS, "id")
 
     private fun skipElement(parser: XmlPullParser) {
         var depth = 1
@@ -651,31 +531,61 @@ object AmllTtmlParser {
         val agent: String?,
         val text: String,
         val chars: List<PipoLyricChar>,
-        val companions: List<PipoLyricLine>,
+        val supplementaries: List<SupplementaryEntry>,
+        val backgrounds: List<ParsedBackground>,
     ) {
         fun toPipoLine(
-            role: PipoLyricRole,
-            alignment: PipoLyricAlignment = PipoLyricAlignment.Start,
+            sidecar: List<SupplementaryEntry>,
+            singerAlignments: Map<String, PipoLyricAlignment>,
+            hasMultipleSingers: Boolean,
+            preferChinese: Boolean,
         ): PipoLyricLine {
             val durationMs = (endMs - beginMs).coerceAtLeast(1L)
-            val finalText = if (text.isNotEmpty()) text else chars.joinToString("") { it.text }
-            val timing = if (chars.isNotEmpty()) PipoLyricTiming.Word else PipoLyricTiming.Line
-            // 副词跟随所在 <p> 的对齐方向 —— v2 行里的 x-bg 也右对齐，
-            // 视觉上跟主行配成一对。Translation 同理由渲染层判断。
-            val alignedCompanions = if (alignment == PipoLyricAlignment.Start) {
-                companions
-            } else {
-                companions.map { it.copy(alignment = alignment) }
+            val alignment = agent?.let(singerAlignments::get) ?: PipoLyricAlignment.Start
+            val mainSupplementaries = mutableListOf<SupplementaryEntry>()
+            val backgroundSupplementaries = mutableMapOf<Int, MutableList<SupplementaryEntry>>()
+            for (entry in supplementaries + sidecar) {
+                val target = entry.target
+                if (target == null) {
+                    mainSupplementaries.add(entry)
+                } else {
+                    // 无标记的翻译只在副唱唯一时可以归属。多条副唱要求来源标记能唯一命中。
+                    val index = backgrounds.indices.singleOrNull { index ->
+                        target.matches(backgrounds[index].target)
+                    }
+                    if (index != null) {
+                        backgroundSupplementaries.getOrPut(index) { mutableListOf() }.add(entry)
+                    }
+                }
+            }
+            val companions = backgrounds.mapIndexed { index, background ->
+                val backgroundAgent = background.target.agent
+                val backgroundAlignment = if (backgroundAgent == null) {
+                    alignment
+                } else {
+                    singerAlignments[backgroundAgent] ?: PipoLyricAlignment.Start
+                }
+                val line = background.line
+                val extras = background.supplementaries + backgroundSupplementaries[index].orEmpty()
+                line.copy(
+                    companionLines = distinctSupplementaries(extras, preferChinese).map {
+                        it.toPipoLine(line.startMs, line.durationMs, backgroundAlignment)
+                    },
+                    alignment = backgroundAlignment,
+                    hasExplicitSinger = backgroundAgent != null,
+                )
             }
             return PipoLyricLine(
                 startMs = beginMs,
                 durationMs = durationMs,
-                text = finalText,
+                text = text,
                 chars = chars,
-                timing = timing,
-                companionLines = alignedCompanions,
-                role = role,
+                companionLines = distinctSupplementaries(mainSupplementaries, preferChinese).map {
+                    it.toPipoLine(beginMs, durationMs, alignment)
+                } + companions,
+                role = PipoLyricRole.Primary,
                 alignment = alignment,
+                hasExplicitSinger = hasMultipleSingers && agent != null,
             )
         }
     }
@@ -684,27 +594,40 @@ object AmllTtmlParser {
     private const val TTS_NS = "http://www.w3.org/ns/ttml#styling"
     private const val XML_NS = "http://www.w3.org/XML/1998/namespace"
     private const val ITUNES_NS = "http://music.apple.com/lyric-ttml-internal"
-    private const val DEFAULT_AGENT_ID = "v1"
     private const val AGENT_TYPE_GROUP = "group"
-    private const val AGENT_TYPE_OTHER = "other"
 
-    private data class ParsedSupplementaryContent(
-        val mainText: String,
-        val backgroundText: String,
-    )
-
-    private data class SidecarEntry(
-        val role: PipoLyricRole,
+    private data class VocalSegment(
         val text: String,
+        val agent: String? = null,
+        val interval: Interval? = null,
+        val isRuby: Boolean = false,
     )
 
-    private class SidecarExtras {
-        val main = mutableListOf<SidecarEntry>()
-        val background = mutableListOf<SidecarEntry>()
+    private data class Interval(val startMs: Long, val endMs: Long)
+
+    private data class ParsedBackground(
+        val target: BackgroundTarget,
+        val line: PipoLyricLine,
+        val supplementaries: List<SupplementaryEntry>,
+    )
+
+    private data class BackgroundTarget(
+        val key: String?,
+        val agent: String?,
+        val beginMs: Long?,
+        val endMs: Long?,
+    ) {
+        fun matches(candidate: BackgroundTarget): Boolean =
+            (key == null || key == candidate.key) &&
+                (agent == null || agent == candidate.agent) &&
+                (beginMs == null || beginMs == candidate.beginMs) &&
+                (endMs == null || endMs == candidate.endMs)
     }
 
-    private data class AgentInfo(
-        val id: String,
-        val type: String?,
+    private data class SupplementaryEntry(
+        val role: PipoLyricRole,
+        val text: String,
+        val target: BackgroundTarget? = null,
+        val language: String? = null,
     )
 }

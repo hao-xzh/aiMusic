@@ -9,6 +9,13 @@ List<Json> _tasteRows(Object? raw) => raw is List
     ? raw.whereType<Map>().map((row) => Map<String, dynamic>.from(row)).toList()
     : [];
 
+String _tasteBasis(Map<dynamic, dynamic> profile) {
+  final count = profile['analysisKind'] == 'local'
+      ? profile['totalTrackCount']
+      : profile['sampledTrackCount'];
+  return '基于 ${profile['sourcePlaylistCount'] ?? 0} 个歌单中的 ${count ?? 0} 首歌曲';
+}
+
 double _strength(Object? value) =>
     value is num && value.isFinite ? value.clamp(0, 1).toDouble() : 0;
 
@@ -101,8 +108,9 @@ class _TastePage extends StatelessWidget {
       library,
     ).take(8).map((e) => e.$1).toList();
     final tasteArtists = libraryArtists.isNotEmpty ? libraryArtists : recent;
-    if (defaultTargetPlatform == TargetPlatform.macOS) {
-      return _DesktopTastePage(
+    final phone = phoneLayout(context);
+    if (isDesktop || phone) {
+      final page = _DesktopTastePage(
         profile: profile,
         genres: displayGenres,
         artists: displayArtists,
@@ -115,6 +123,12 @@ class _TastePage extends StatelessWidget {
         libraryArtists: tasteArtists,
         libraryCount: library.length,
       );
+      return phone
+          ? ColoredBox(
+              color: DesktopPalette.background,
+              child: SafeArea(bottom: false, child: page),
+            )
+          : page;
     }
     return ColoredBox(
       color: _tasteBg,
@@ -232,7 +246,7 @@ class _TastePage extends StatelessWidget {
           bottom: false,
           child: Column(
             children: [
-              if (defaultTargetPlatform != TargetPlatform.macOS)
+              if (!isDesktop)
                 SizedBox(
                   height: 48,
                   child: Stack(
@@ -297,11 +311,7 @@ class _TastePage extends StatelessWidget {
                         _TasteChips(moods),
                       ],
                       const SizedBox(height: 12),
-                      _TasteText(
-                        '基于 ${profile['sourcePlaylistCount'] ?? 0} 个歌单中的 '
-                        '${profile['sampledTrackCount'] ?? 0} 首歌曲',
-                        size: 12,
-                      ),
+                      _TasteText(_tasteBasis(profile), size: 12),
                     ],
                     const SizedBox(height: 28),
                   ],

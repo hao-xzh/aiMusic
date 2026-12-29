@@ -95,6 +95,9 @@ final class PipoPCM {
   private var rate: Double = 0
   private var chunk: AVAudioFrameCount = 0
   private var presentationLatency: Double = 0
+  // A replacement node starts at sample zero. Sections keep their absolute
+  // frame coordinates, including a bridge already in progress.
+  private var nodeOrigin: AVAudioFramePosition = 0
   private var scheduledThrough: AVAudioFramePosition = 0
   private var renderedThrough: AVAudioFramePosition = 0
   private var playedThrough: AVAudioFramePosition = 0
@@ -151,6 +154,7 @@ final class PipoPCM {
             args["token"] as? Int == current.track.token, !failed else { return reply(false) }
       let resumePlayback = playing
       reset(to: current.track, sourceFrame: current.track.source.frame(position, units: 1_000))
+      log.notice("PCM seek targetMs=\(position) resume=\(resumePlayback)")
       reply(!resumePlayback || ended || play())
     case "pcmPlay":
       reply(play())
@@ -159,6 +163,7 @@ final class PipoPCM {
       node?.pause()
       playing = false
       stopTimer()
+      log.notice("PCM pause audible=\(self.audibleFrame) rendered=\(self.renderedThrough)")
       reply(true)
     case "pcmClose":
       close()
@@ -171,6 +176,15 @@ final class PipoPCM {
   private func open(_ id: String, path: String, token: Int, position: Int, play shouldPlay: Bool) -> Bool {
     close()
     guard let source = try? Source(path: path) else { return false }
+    self.id = id
+    rate = source.rate
+    chunk = AVAudioFrameCount(max(1, source.rate * 0.06))
+    reset(to: Track(token: token, source: source), sourceFrame: source.frame(position, units: 1_000))
+    return !shouldPlay || ended || play()
+  }
+
+  private func attachOutput() -> Bool {
+    guard let source = sections.first?.source else { return false }
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let outputFormat = engine.outputNode.outputFormat(forBus: 0)
@@ -180,19 +194,23 @@ final class PipoPCM {
     engine.prepare()
     self.engine = engine
     self.node = node
-    self.id = id
-    rate = source.rate
-    chunk = AVAudioFrameCount(max(1, source.rate * 0.06))
-    reset(to: Track(token: token, source: source), sourceFrame: source.frame(position, units: 1_000))
     configurationObserver = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
     ) { [weak self, weak engine] _ in
       guard let self, let engine else { return }
       self.queue.async {
-        if self.engine === engine { self.fail() }
+        guard self.engine === engine, !self.failed else { return }
+        if self.playing {
+          self.fail()
+        } else {
+          // Bluetooth can disconnect or renegotiate while paused. The node
+          // is gone, but the recording and pending splice are still valid.
+          self.detachOutput()
+          self.log.notice("PCM paused route change, retaining frame=\(self.audibleFrame)")
+        }
       }
     }
-    return !shouldPlay || ended || play()
+    return true
   }
 
   private func reset(to track: Track, sourceFrame: AVAudioFramePosition) {
@@ -200,6 +218,7 @@ final class PipoPCM {
     stopNode()
     sections = [Section(track: track, source: track.source, sourceStart: sourceFrame,
                         start: 0, end: track.source.frames - sourceFrame, bridge: false)]
+    nodeOrigin = 0
     scheduledThrough = 0
     renderedThrough = 0
     playedThrough = 0
@@ -210,14 +229,22 @@ final class PipoPCM {
 
   private func close() {
     stageRevision &+= 1
+    detachOutput()
+    id = nil
+    sections.removeAll()
+  }
+
+  private func detachOutput() {
     if let observer = configurationObserver { NotificationCenter.default.removeObserver(observer) }
     configurationObserver = nil
     stopNode()
     engine?.stop()
     engine = nil
     node = nil
-    id = nil
-    sections.removeAll()
+    nodeOrigin = audibleFrame
+    scheduledThrough = nodeOrigin
+    renderedThrough = nodeOrigin
+    playedThrough = nodeOrigin
   }
 
   private func stopNode() {
@@ -330,8 +357,12 @@ final class PipoPCM {
   }
 
   private func play() -> Bool {
-    guard !failed, !ended, let engine, let node else { return false }
+    guard !failed, !ended else { return false }
     if playing { return true }
+    // A configuration notification may still be queued when Play arrives.
+    if let engine, !engine.isRunning { detachOutput() }
+    if engine == nil, !attachOutput() { return false }
+    guard let engine, let node else { return false }
     do {
       if !engine.isRunning { try engine.start() }
       presentationLatency = max(engine.outputNode.presentationLatency, node.outputPresentationLatency)
@@ -376,13 +407,13 @@ final class PipoPCM {
       } else {
         buffer = try section.source.read(at: section.sourceFrame(at: scheduledThrough), count: count)
       }
-      if playing, let render = node.lastRenderTime,
+      if playing, let render = node.lastRenderTime, render.isHostTimeValid, render.hostTime >= playStartedHostTime,
          let time = node.playerTime(forNodeTime: render), time.isSampleTimeValid,
-         time.sampleTime >= scheduledThrough {
+         nodeOrigin + time.sampleTime >= scheduledThrough {
         throw PCMError.underrun
       }
       sections[index].firstBuffer = nil
-      let start = AVAudioTime(sampleTime: scheduledThrough, atRate: rate)
+      let start = AVAudioTime(sampleTime: scheduledThrough - nodeOrigin, atRate: rate)
       let end = scheduledThrough + AVAudioFramePosition(buffer.frameLength)
       let revision = scheduleRevision
       node.scheduleBuffer(buffer, at: start, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -397,25 +428,24 @@ final class PipoPCM {
   }
 
   private func refreshClock() {
-    guard !failed, !ended, let total = sections.last?.end else { return }
+    guard playing, !failed, !ended, let total = sections.last?.end else { return }
     var presented = playedThrough
-    if playing {
-      guard engine?.isRunning == true, let node else { return fail() }
-      let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-      if let render = node.lastRenderTime, render.isHostTimeValid,
-         let time = node.playerTime(forNodeTime: render), time.isSampleTimeValid {
-        renderedThrough = max(renderedThrough, time.sampleTime)
-        if renderedThrough >= scheduledThrough, scheduledThrough < total { return fail() }
-        let sinceRender = now - AVAudioTime.seconds(forHostTime: render.hostTime)
-        let frame = time.sampleTime + AVAudioFramePosition(((sinceRender - presentationLatency) * rate).rounded(.down))
-        // A route may underreport its latency. Never run the words ahead
-        // of the next buffer, or start them during the initial preroll.
-        if playedThrough > 0 {
-          presented = max(presented, min(frame, playedThrough + AVAudioFramePosition(chunk)))
-        }
-      } else if now - AVAudioTime.seconds(forHostTime: playStartedHostTime) > 1 {
-        return fail()
+    guard engine?.isRunning == true, let node else { return fail() }
+    let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+    // Stop/seek can leave the last render timestamp on the old timebase.
+    if let render = node.lastRenderTime, render.isHostTimeValid, render.hostTime >= playStartedHostTime,
+       let time = node.playerTime(forNodeTime: render), time.isSampleTimeValid {
+      let timelineFrame = nodeOrigin + time.sampleTime
+      renderedThrough = max(renderedThrough, timelineFrame)
+      if renderedThrough >= scheduledThrough, scheduledThrough < total { return fail() }
+      let sinceRender = now - AVAudioTime.seconds(forHostTime: render.hostTime)
+      let frame = timelineFrame + AVAudioFramePosition(((sinceRender - presentationLatency) * rate).rounded(.down))
+      // Until playback is confirmed, stay at the original or restored frame.
+      if playedThrough > nodeOrigin {
+        presented = max(presented, min(frame, playedThrough + AVAudioFramePosition(chunk)))
       }
+    } else if now - AVAudioTime.seconds(forHostTime: playStartedHostTime) > 1 {
+      return fail()
     }
     audibleFrame = max(audibleFrame, min(scheduledThrough, presented))
     while sections.count > 1, let first = sections.first, audibleFrame >= first.end {

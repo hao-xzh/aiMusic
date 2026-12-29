@@ -21,6 +21,7 @@ class _Lyric {
     required this.start,
     required this.end,
     this.words = const [],
+    this.isTtml = false,
     this.macText,
     this.macWords,
     this.macTtmlVoice,
@@ -34,6 +35,7 @@ class _Lyric {
   final String text, translation, roman;
   final int start, end;
   final List<_Word> words;
+  final bool isTtml;
   // Keep the source used by iOS and room exports separate from macOS TTML choices.
   final String? macText;
   final List<_Word>? macWords;
@@ -52,6 +54,7 @@ class _Lyric {
     start: start,
     end: end,
     words: words,
+    isTtml: isTtml,
     macText: macText,
     macWords: macWords,
     macTtmlVoice: macTtmlVoice ?? this.macTtmlVoice,
@@ -94,27 +97,53 @@ List<_Lyric> _readLyrics(Json payload, int duration) {
 }
 
 List<_Lyric> _parseLyrics(Json payload, int duration) {
-  var source = _readTtml(payload['ttml'] as String? ?? '');
-  final alternate = _macPlayer && source.isNotEmpty
-      ? _readYrc(payload['yrc'] as String? ?? '')
+  final ttml = _readTtml(payload['ttml'] as String? ?? '');
+  final yrc = _readYrc(payload['yrc'] as String? ?? '');
+  final plainTranslation = _readLrc(
+    payload['tlyric'] as String? ?? '',
+    duration,
+  );
+  final wordTranslation = _readLrc(payload['ytlrc'] as String? ?? '', duration);
+  final lrc = (ttml.isEmpty && yrc.isEmpty) || plainTranslation.isNotEmpty
+      ? _readLrc(payload['lrc'] as String? ?? '', duration)
       : const <_Lyric>[];
-  if (source.isEmpty) source = _readYrc(payload['yrc'] as String? ?? '');
-  if (source.isEmpty) {
-    source = _readLrc(payload['lrc'] as String? ?? '', duration);
-  }
+  final source = ttml.isNotEmpty
+      ? ttml
+      : yrc.isNotEmpty
+      ? yrc
+      : lrc;
   if (source.isEmpty) return const [];
-  final translations = _readLrc(payload['tlyric'] as String? ?? '', duration);
-  final document = _decorateLyrics(source, translations);
-  if (alternate.isNotEmpty) {
-    _alternateLyricDocuments[document] = _decorateLyrics(
-      alternate,
-      translations,
-    );
+
+  // Match each sidecar on its own timeline first. A word's onset can be
+  // much later than the corresponding LRC timestamp in the same recording.
+  final lookup = _TranslationLookup();
+  lookup.collect(
+    lrc,
+    plainTranslation.isEmpty && yrc.isEmpty
+        ? wordTranslation
+        : plainTranslation,
+  );
+  lookup.collect(
+    yrc,
+    wordTranslation.isEmpty && lrc.isEmpty ? plainTranslation : wordTranslation,
+  );
+  lookup.collect(ttml, const []);
+  List<_Lyric> decorate(List<_Lyric> lines) => _decorateLyrics(lines, lookup, [
+    if (!identical(lines, yrc) && wordTranslation.isNotEmpty) wordTranslation,
+    if (!identical(lines, lrc) && plainTranslation.isNotEmpty) plainTranslation,
+  ]);
+  final document = decorate(source);
+  if (_macPlayer && ttml.isNotEmpty && yrc.isNotEmpty) {
+    _alternateLyricDocuments[document] = decorate(yrc);
   }
   return document;
 }
 
-List<_Lyric> _decorateLyrics(List<_Lyric> source, List<_Lyric> translations) {
+List<_Lyric> _decorateLyrics(
+  List<_Lyric> source,
+  _TranslationLookup lookup,
+  List<List<_Lyric>> fallback,
+) {
   final lyrics = <_Lyric>[];
   var previousEnd = 0;
   for (final line in source) {
@@ -128,13 +157,7 @@ List<_Lyric> _decorateLyrics(List<_Lyric> source, List<_Lyric> translations) {
         ),
       );
     }
-    lyrics.add(
-      line.translation.isEmpty
-          ? line.annotated(
-              translation: _nearestTranslation(translations, line.start),
-            )
-          : line,
-    );
+    lyrics.add(lookup.complete(line, source, fallback));
     previousEnd = math.max(previousEnd, line.end);
     for (final companion in line.companions) {
       previousEnd = math.max(previousEnd, companion.end);
@@ -177,22 +200,127 @@ List<_Lyric> _readLrc(String raw, int duration) {
   ];
 }
 
-String _nearestTranslation(List<_Lyric> translations, int start) {
-  var low = 0, high = translations.length;
+// A translation can only belong to one voice. Equal-distance candidates
+// and simultaneous vocal lines need text evidence, never a row number.
+_Lyric? _uniqueNearest(List<_Lyric> lines, int start, int tolerance) {
+  var low = 0, high = lines.length;
   while (low < high) {
     final middle = (low + high) ~/ 2;
-    if (translations[middle].start < start) {
+    if (lines[middle].start < start) {
       low = middle + 1;
     } else {
       high = middle;
     }
   }
-  final before = low > 0 ? translations[low - 1] : null;
-  final after = translations.elementAtOrNull(low);
-  final leftGap = before == null ? 251 : start - before.start;
-  final rightGap = after == null ? 251 : after.start - start;
-  if (math.min(leftGap, rightGap) > 250) return '';
-  return (leftGap <= rightGap ? before : after)?.text ?? '';
+  final left = low > 0 ? start - lines[low - 1].start : tolerance + 1;
+  final right = low < lines.length ? lines[low].start - start : tolerance + 1;
+  if (left == right || math.min(left, right) > tolerance) return null;
+  final i = left < right ? low - 1 : low;
+  final line = lines[i];
+  if ((i > 0 && lines[i - 1].start == line.start) ||
+      lines.elementAtOrNull(i + 1)?.start == line.start) {
+    return null;
+  }
+  return line;
+}
+
+class _TranslationLookup {
+  static final _punctuation = RegExp(r'[^\p{L}\p{Nd}]+', unicode: true);
+  final _matched = <_Lyric, String>{};
+  final _byText = <(bool, String), List<_Lyric>>{};
+  final _originals = <_Lyric, String>{};
+
+  String _key(String text) => text.toLowerCase().replaceAll(_punctuation, '');
+
+  String? _atTime(
+    _Lyric line,
+    List<_Lyric> source,
+    List<_Lyric> translation,
+    int range,
+  ) {
+    final row = _uniqueNearest(translation, line.start, range);
+    if (row == null || _uniqueNearest(source, row.start, range) != line) {
+      return null;
+    }
+    if (!_lyricHasLettersOrDigits.hasMatch(row.text)) return null;
+    // A sidecar already matched on its native timeline must not be used
+    // again for a different sentence just because its onset is close.
+    final original = _key(line.text);
+    if ((_originals[row] ??= original) != original) return null;
+    return row.text;
+  }
+
+  void collect(List<_Lyric> source, List<_Lyric> translation) {
+    void save(_Lyric line, bool backing) {
+      final text = line.translation.isNotEmpty
+          ? line.translation
+          : translation.isEmpty || backing
+          ? null
+          : _atTime(line, source, translation, 500);
+      if (text == null) return;
+      final key = _key(line.text);
+      if (key.isEmpty || _key(text) == key) return;
+      _matched[line] = text;
+      (_byText[(backing, key)] ??= []).add(line);
+    }
+
+    for (final line in source) {
+      save(line, false);
+      for (final backing in line.companions) {
+        save(backing, true);
+      }
+    }
+  }
+
+  String? _sameWords(_Lyric line, bool backing) {
+    if (_byText.isEmpty) return null;
+    final key = _key(line.text);
+    final rows = _byText[(backing, key)];
+    if (rows == null) return null;
+    // As on Android, only reuse a distant refrain when every known
+    // occurrence of that complete phrase has the same translation.
+    final nearby = <String>{};
+    final all = <String>{};
+    for (final row in rows) {
+      final text = _matched[row]!;
+      all.add(text);
+      if ((row.start - line.start).abs() <= 2000) nearby.add(text);
+    }
+    if (nearby.length == 1) return nearby.single;
+    return key.length >= 6 && all.length == 1 ? all.single : null;
+  }
+
+  _Lyric complete(
+    _Lyric line,
+    List<_Lyric> source,
+    List<List<_Lyric>> fallback,
+  ) {
+    var text = line.translation.isNotEmpty
+        ? line.translation
+        : _matched[line] ?? _sameWords(line, false);
+    if (text == null) {
+      for (final sidecar in fallback) {
+        final candidate = _atTime(line, source, sidecar, 250);
+        if (candidate != null && _key(candidate) != _key(line.text)) {
+          text = candidate;
+          break;
+        }
+      }
+    }
+    List<_Lyric>? companions;
+    for (final (i, child) in line.companions.indexed) {
+      if (child.translation.isNotEmpty) continue;
+      final translated = _sameWords(child, true);
+      if (translated == null) continue;
+      (companions ??= line.companions.toList())[i] = child.annotated(
+        translation: translated,
+      );
+    }
+    if (companions == null && (text == null || text == line.translation)) {
+      return line;
+    }
+    return line.annotated(translation: text, companions: companions);
+  }
 }
 
 List<_Lyric> _readYrc(String raw) {
@@ -482,6 +610,7 @@ _Lyric _readTtmlVoice(
     start: onset,
     end: finish,
     words: timed ? words : const [],
+    isTtml: true,
     macText: _macPlayer
         ? macVocals.map((vocal) => vocal.text).join().trim()
         : null,
@@ -604,7 +733,9 @@ List<_Word> _readMacTtmlWords(List<_MacTtmlToken> vocals, (int, int) lineTime) {
 }
 
 List<_Lyric> _macVocalLines(List<_Lyric> lines, String artist) {
-  if (lines.any((line) => line.macTtmlVoice != null)) {
+  // TTML already identifies backing vocals and singers on both platforms.
+  if (lines.firstOrNull?.isTtml == true) {
+    if (!_macPlayer) return lines;
     final voices = <_Lyric>[];
     for (final source in lines) {
       final line = _macTtmlLayoutLine(source);

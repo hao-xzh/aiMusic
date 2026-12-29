@@ -33,7 +33,7 @@ class _RoomSession {
   final Map<String, Track> known, cloud;
   final _cloudIds = <String>{}, _published = <String>{};
   final _attempted = <String, int>{};
-  final _batches = Queue<(List<_RoomCommand>, Completer<void>)>();
+  final _batches = Queue<(List<_RoomCommand>, Completer<bool>)>();
   late final _RoomAudio audio;
   _RoomState state;
   int? pausedPosition;
@@ -48,6 +48,20 @@ class _RoomSession {
   bool get requested => _pending?.$2 ?? _requested;
   bool get _usable =>
       !_disposed && !finishing && owner._owns(this) && !owner.busy;
+
+  void accountChanged() {
+    localWasPlaying = false;
+    _libraryOperation++;
+    cloud.clear();
+    _pending = null;
+    _discardQueued();
+  }
+
+  void _discardQueued() {
+    while (_batches.isNotEmpty) {
+      _batches.removeFirst().$2.complete(false);
+    }
+  }
 
   Future<Json> send(String method, {String? action, Json? body}) => api.send(
     method,
@@ -107,11 +121,15 @@ class _RoomSession {
           jsonEncode(state.lyrics) != jsonEncode(next.lyrics)) {
         owner._lyricVersion++;
       }
+      final queueChanged = !identical(state.queue, next.queue);
+      final trackChanged = !identical(state.track, next.track);
       state = next;
       pausedPosition = null;
       _requested = next.requested;
       _libraryGeneration = math.max(_libraryGeneration, next.libraryGeneration);
-      _readCloudTracks();
+      if (queueChanged || trackChanged) {
+        _readCloudTracks(queueChanged: queueChanged);
+      }
       owner.reconnecting = false;
       if (!owner.libraryBusy) owner.librarySharing = state.sharing;
       audio.sync(state, forceSeek: _forceSeek);
@@ -140,27 +158,31 @@ class _RoomSession {
     }
   }
 
-  void _readCloudTracks() {
+  void _readCloudTracks({bool queueChanged = true}) {
     final activeTrack = state.track;
-    for (final track in [...state.queue, ?activeTrack]) {
-      final id = _trackId(track);
-      if (id == null) continue;
-      if (track.extra['cloud'] == true) _cloudIds.add(id);
+    if (activeTrack?.extra['cloud'] == true && state.currentId != null) {
+      _cloudIds.add(state.currentId!);
+    }
+    if (!queueChanged) return;
+    for (final entry in state.positions.entries) {
+      if (state.queue[entry.value].extra['cloud'] == true) {
+        _cloudIds.add(entry.key);
+      }
     }
   }
 
-  Future<void> command(
+  Future<bool> command(
     String kind, {
     String? id,
     Track? track,
     Json extra = const {},
   }) {
     final trackId = id ?? (track == null ? null : _trackId(track));
-    if (track != null && trackId == null) return Future.value();
+    if (track != null && trackId == null) return Future.value(false);
     return _queue([_RoomCommand(kind, trackId, extra, track)]);
   }
 
-  Future<void> commands(
+  Future<bool> commands(
     String kind,
     Iterable<Track> tracks, {
     bool register = true,
@@ -176,10 +198,10 @@ class _RoomSession {
         ),
   ]);
 
-  Future<void> play(Iterable<Track> tracks) {
+  Future<bool> play(Iterable<Track> tracks) {
     final first = tracks.first;
     final id = _trackId(first);
-    if (id == null) return Future.value();
+    if (id == null) return Future.value(false);
     return _queue([
       _RoomCommand('select', id, const {}, first),
       for (final track in tracks.skip(1))
@@ -188,14 +210,14 @@ class _RoomSession {
     ]);
   }
 
-  Future<void> _queue(List<_RoomCommand> commands) {
-    if (!_usable || commands.isEmpty) return Future.value();
+  Future<bool> _queue(List<_RoomCommand> commands) {
+    if (!_usable || commands.isEmpty) return Future.value(false);
     if (_batches.length >= 32) {
       owner.notice = '正在处理房间操作，请稍后重试。';
       owner._notify();
-      return Future.value();
+      return Future.value(false);
     }
-    final done = Completer<void>();
+    final done = Completer<bool>();
     _batches.add((commands, done));
     for (final command in commands) {
       if (command.isPlayingCommand) {
@@ -212,12 +234,29 @@ class _RoomSession {
     try {
       while (_usable && _batches.isNotEmpty) {
         final (commands, done) = _batches.removeFirst();
+        final account = owner._accountRevision;
+        var confirmed = 0;
         try {
           for (final command in commands) {
-            if (!_usable || !await _sendCommand(command)) break;
+            if (!_usable ||
+                account != owner._accountRevision ||
+                !await _sendCommand(command)) {
+              break;
+            }
+            confirmed++;
           }
         } finally {
-          done.complete();
+          if (confirmed < commands.length &&
+              commands
+                  .skip(confirmed)
+                  .any((c) => _pending?.$1 == c.requestId)) {
+            _pending = null;
+          }
+          done.complete(
+            confirmed == commands.length &&
+                _usable &&
+                account == owner._accountRevision,
+          );
         }
       }
     } finally {
@@ -226,37 +265,40 @@ class _RoomSession {
   }
 
   Future<bool> _sendCommand(_RoomCommand command) async {
+    final account = owner._accountRevision;
+    bool current() => _usable && account == owner._accountRevision;
     try {
       final track = command.track;
       if (track != null) {
         final id = command.body['id'] as String;
         known[id] = track;
-        if (!state.queue.any((entry) => _trackId(entry) == id)) {
+        if (!state.positions.containsKey(id)) {
           await _sources(_roomTrack(track, id, _cloudIds));
         }
       }
-      if (!_usable) return false;
+      if (!current()) return false;
       Json response;
       try {
         response = await send('POST', action: 'commands', body: command.body);
       } on Exception catch (error) {
         if (error is _RoomHttpError && error.status < 500) rethrow;
         await Future<void>.delayed(const Duration(milliseconds: 350));
-        if (!_usable) return false;
+        if (!current()) return false;
         response = await send('POST', action: 'commands', body: command.body);
       }
       if (response['ok'] != true) {
         throw const _RoomProblem('房间操作未确认。');
       }
+      if (!current()) return false;
       final removed = command.removed;
-      if (removed != null && !owner._disposed) {
+      if (removed != null) {
         try {
           owner.onRemoved?.call(removed);
         } catch (_) {
           // A local feedback error does not roll back the accepted room edit.
         }
       }
-      if (!_usable) return false;
+      if (!current()) return false;
       _minimumRevision = math.max(
         _minimumRevision,
         _integer(response['revision']),
@@ -266,7 +308,7 @@ class _RoomSession {
       owner.notice = null;
       return true;
     } catch (failure) {
-      if (!_usable) return false;
+      if (!current()) return false;
       if (_ended(failure)) {
         await owner._finish(this, _roomError(failure));
         return false;
@@ -287,14 +329,9 @@ class _RoomSession {
   void _publishNeeded() {
     if (!_usable || _publishing) return;
     final current = state.track;
-    final currentId = current == null ? null : _trackId(current);
-    final currentIndex = state.queue.indexWhere(
-      (track) => _trackId(track) == currentId,
-    );
-    final remote = {for (final track in state.queue) _trackId(track): track};
-    if (currentId != null) remote[currentId] = current!;
+    final currentId = state.currentId;
     final upcoming = state.queue
-        .skip(currentIndex + 1)
+        .skip(state.index + 1)
         .take(2)
         .map(_trackId)
         .whereType<String>();
@@ -312,7 +349,15 @@ class _RoomSession {
               (_published.contains(id) && !explicit))) {
         continue;
       }
-      final track = cloud[id] ?? known[id] ?? remote[id];
+      final at = state.positions[id];
+      final track =
+          cloud[id] ??
+          known[id] ??
+          (id == currentId
+              ? current
+              : at == null
+              ? null
+              : state.queue[at]);
       if (track != null && const {'netease', 'qq'}.contains(track.provider)) {
         candidates[id] = track;
       }
@@ -321,10 +366,12 @@ class _RoomSession {
   }
 
   Future<void> _publish(Map<String, Track> candidates) async {
+    final account = owner._accountRevision;
+    bool current() => _usable && account == owner._accountRevision;
     _publishing = true;
     try {
       for (final entry in candidates.entries) {
-        if (!_usable) return;
+        if (!current()) return;
         final id = entry.key;
         final track = entry.value;
         _attempted[id] = owner._now;
@@ -337,10 +384,10 @@ class _RoomSession {
                       owner.app.resolve(track).then((source) => source.url))
                   .timeout(const Duration(seconds: 8));
           final url = _shareableMedia(raw) ?? _shareableMedia(track.url);
-          if (!_usable || url == null) continue;
+          if (!current() || url == null) continue;
           final source = _roomTrack(track, id, _cloudIds)..['mediaUrl'] = url;
           await _sources(source);
-          if (!_usable) return;
+          if (!current()) return;
           _published.add(id);
           _schedulePoll(now: true);
 
@@ -348,7 +395,7 @@ class _RoomSession {
             track,
           ).timeout(const Duration(seconds: 4));
           final lines = _publishLyrics(lyrics, track.durationMs);
-          if (!_usable || lines.isEmpty) continue;
+          if (!current() || lines.isEmpty) continue;
           source['lyrics'] = lines;
           await _sources(source);
           _schedulePoll(now: true);
@@ -389,7 +436,9 @@ class _RoomSession {
     var published = false;
     try {
       if (enabled && cloud.isEmpty) {
-        cloud.addAll(await owner._cloudTracks(const Duration(seconds: 8)));
+        final rows = await owner._cloudTracks(const Duration(seconds: 8));
+        if (!current()) return;
+        cloud.addAll(rows);
       }
       if (!current()) return;
       _cloudIds.addAll(cloud.keys);
@@ -455,9 +504,7 @@ class _RoomSession {
     _disposed = true;
     _nextPoll?.cancel();
     api.close();
-    while (_batches.isNotEmpty) {
-      _batches.removeFirst().$2.complete();
-    }
+    _discardQueued();
     await audio.close();
   }
 }

@@ -89,7 +89,7 @@ final class PipoHDR {
             backdrop.update(args, result: result)
             let display = screen
             backdrop.display(hostLayer, potential: display.potential, headroom: display.current)
-            startMonitor()
+            syncMonitor()
         #endif
         case "place":
             guard let frame = edrRect(args["frame"]), let view, frame.width * frame.height > 0,
@@ -129,13 +129,17 @@ final class PipoHDR {
                 target, host: hostLayer, scale: capability.scale, cover: isCover,
                 horizontal: args["horizontal"] as? Bool ?? false,
                 zoom: CGFloat((args["zoom"] as? NSNumber)?.doubleValue ?? 1),
-                bottomFade: CGFloat((args["bottomFade"] as? NSNumber)?.doubleValue ?? 0),
                 fadeTop: CGFloat((args["fadeTop"] as? NSNumber)?.doubleValue ?? 0),
                 fadeBottom: CGFloat((args["fadeBottom"] as? NSNumber)?.doubleValue ?? 0),
                 exclude: clip.compactMap { edrRect($0) },
                 disc: args["disc"] as? [String: NSNumber], flip: flip)
+            #if os(iOS)
+                if mode == "lyrics", UIDevice.current.userInterfaceIdiom == .phone {
+                    layer.setLyricDiscRings(args["discRings"] as? [[NSNumber]])
+                }
+            #endif
             layer.update(capability.current)
-            startMonitor()
+            syncMonitor()
             result(["potential": true, "enabled": capability.current > 1.001])
 
         case "cover":
@@ -174,7 +178,21 @@ final class PipoHDR {
         }
     }
 
-    private func startMonitor() {
+    private func syncMonitor() {
+        // Lyric focus temporarily detaches both highlight layers. Keep their
+        // renderer while the player backdrop is active, but never poll for
+        // a retained texture on a covered route.
+        #if os(macOS)
+            let needed = !layers.isEmpty || backdrops.values.contains { $0.active }
+        #else
+            let needed = !layers.isEmpty
+        #endif
+        guard needed else {
+            renderer = nil
+            screenTimer?.invalidate()
+            screenTimer = nil
+            return
+        }
         guard screenTimer == nil else { return }
         screenTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateScreen() }
@@ -202,14 +220,7 @@ final class PipoHDR {
             backdrops.removeValue(forKey: id)?.stop()
         #endif
         layers.removeValue(forKey: id)?.detach()
-        if layers.isEmpty {
-            renderer = nil
-            #if os(macOS)
-                if !backdrops.isEmpty { return }
-            #endif
-            screenTimer?.invalidate()
-            screenTimer = nil
-        }
+        syncMonitor()
     }
 }
 
@@ -267,7 +278,7 @@ private final class EDRRenderer {
 
     private static let coverSource = """
         kernel vec4 pipoCover(__sample pixel, __sample ramp, float headroom,
-                              float embedded, float width, float height, float horizontal, float bottomFade, float disc) {
+                              float embedded, float width, float height, float horizontal, float disc) {
             vec4 color = unpremultiply(pixel);
             float gain = min(headroom, pow(1.55, clamp(ramp.r, 0.0, 1.0)));
             vec3 enhanced = mix(color.rgb * gain, color.rgb, embedded);
@@ -283,13 +294,6 @@ private final class EDRRenderer {
             float clip = t < bright ? mix(1.0, 0.8784, clamp((t - start) / (bright - start), 0.0, 1.0))
                        : t < fade ? mix(0.8784, 0.2784, (t - bright) / (fade - bright))
                        : mix(0.2784, 0.0, clamp((t - fade) / (1.0 - fade), 0.0, 1.0));
-            // Match the additional vertical mask used when the cover is above
-            // the transport and beside the lyrics. No second EDR render pass.
-            float y = (1.0 - p.y / height) / 0.87;
-            float lower = y < 0.76 ? mix(1.0, 0.8784, clamp((y - 0.60) / 0.16, 0.0, 1.0))
-                        : y < 0.90 ? mix(0.8784, 0.2784, (y - 0.76) / 0.14)
-                        : mix(0.2784, 0.0, clamp((y - 0.90) / 0.10, 0.0, 1.0));
-            clip *= mix(1.0, lower, bottomFade);
             // Restrict the additional light to the print. The hub, reflective
             // rim and type are drawn by Flutter, above the rotating picture.
             vec2 uv = p / vec2(width, height) - vec2(0.5);
@@ -337,7 +341,18 @@ private final class EDRRenderer {
         }
         """
     #else
-    private static let edgeMaskSource = """
+    // Centered iPhone lyrics use Flutter's 0x61 and 0x73 alpha stops at
+    // 2% and 98% of the viewport. iPad keeps its linear edge mask.
+    private static let edgeMaskSource = UIDevice.current.userInterfaceIdiom == .phone ? """
+        kernel vec4 pipoViewport(__sample color, float height, float top, float bottom) {
+            float y = destCoord().y;
+            float t = clamp((height - y) / max(0.001, top), 0.0, 1.0);
+            float b = clamp(y / max(0.001, bottom), 0.0, 1.0);
+            float upper = (97.0 * min(t / 0.4, 1.0) + 158.0 * max((t - 0.4) / 0.6, 0.0)) / 255.0;
+            float lower = (115.0 * min(b / 0.2, 1.0) + 140.0 * max((b - 0.2) / 0.8, 0.0)) / 255.0;
+            return color * min(upper, lower);
+        }
+        """ : """
         kernel vec4 pipoViewport(__sample color, float height, float top, float bottom) {
             float y = destCoord().y;
             float edge = min(clamp((height - y) / max(0.001, top), 0.0, 1.0),
@@ -357,9 +372,11 @@ private final class EDRLayer {
     private var cover = false
     private var discClip: CALayer?
     private var discPlane: CALayer?
+    #if os(iOS)
+        private var lyricDiscRings: [[NSNumber]]?
+    #endif
     private var period: Double = 0
     private var horizontal = false
-    private var bottomFade: CGFloat = 0
     private var zoom: CGFloat = 1
     private var fadeTop: CGFloat = 0
     private var fadeBottom: CGFloat = 0
@@ -388,7 +405,7 @@ private final class EDRLayer {
 
     func place(
         _ frame: CGRect, host: CALayer, scale: CGFloat, cover: Bool,
-        horizontal: Bool, zoom: CGFloat, bottomFade: CGFloat, fadeTop: CGFloat, fadeBottom: CGFloat,
+        horizontal: Bool, zoom: CGFloat, fadeTop: CGFloat, fadeBottom: CGFloat,
         exclude: [CGRect], disc: [String: NSNumber]?, flip: CGFloat
     ) {
         let newSize = CGSize(
@@ -406,7 +423,7 @@ private final class EDRLayer {
             dirty = true
         }
         if self.horizontal != horizontal || self.zoom != zoom || self.cover != cover || self.fadeTop != fadeTop
-            || self.bottomFade != bottomFade || self.fadeBottom != fadeBottom || self.exclude != exclude
+            || self.fadeBottom != fadeBottom || self.exclude != exclude
         {
             dirty = true
         }
@@ -414,7 +431,6 @@ private final class EDRLayer {
         self.scale = scale
         self.cover = cover
         self.horizontal = horizontal
-        self.bottomFade = bottomFade
         self.zoom = zoom
         self.fadeTop = fadeTop
         self.fadeBottom = fadeBottom
@@ -426,6 +442,44 @@ private final class EDRLayer {
             CATransaction.commit()
         }
     }
+
+    #if os(iOS)
+        func setLyricDiscRings(_ rings: [[NSNumber]]?) {
+            let existing = layer.mask as? CAShapeLayer
+            if rings == lyricDiscRings,
+                rings == nil || (existing?.frame == layer.bounds && existing?.contentsScale == scale)
+            { return }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            guard let rings, rings.count == 2,
+                rings.allSatisfy({ $0.count == 6 && $0.allSatisfy { $0.doubleValue.isFinite } })
+            else {
+                layer.mask = nil
+                lyricDiscRings = nil
+                return
+            }
+
+            // UIKit and Flutter share top-left logical coordinates. Keep the
+            // area outside the projected disc and reopen its centre hole.
+            let path = CGMutablePath()
+            path.addRect(CGRect(origin: .zero, size: layer.bounds.size))
+            let unit = CGRect(x: -1, y: -1, width: 2, height: 2)
+            for ring in rings {
+                let m = ring.map { CGFloat($0.doubleValue) }
+                path.addEllipse(in: unit, transform: CGAffineTransform(
+                    a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5]))
+            }
+            let mask = existing ?? CAShapeLayer()
+            mask.frame = layer.bounds
+            mask.contentsScale = scale
+            mask.fillRule = .evenOdd
+            mask.path = path
+            if existing == nil { layer.mask = mask }
+            lyricDiscRings = rings
+        }
+    #endif
 
     // Only the compositing transform moves. Reuse the same EDR texture
     // through the spin instead of uploading a full CD every display frame.
@@ -598,7 +652,7 @@ private final class EDRLayer {
             extent: bounds,
             arguments: [
                 placed, ramp, headroom, authoredHDR ? 1 : 0,
-                bounds.width, bounds.height, horizontal ? 1 : 0, bottomFade, discClip == nil ? 0 : 1,
+                bounds.width, bounds.height, horizontal ? 1 : 0, discClip == nil ? 0 : 1,
             ])
     }
 

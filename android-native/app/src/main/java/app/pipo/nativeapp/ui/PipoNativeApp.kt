@@ -2,8 +2,10 @@ package app.pipo.nativeapp.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.view.OrientationEventListener
 import android.content.res.Configuration
+import androidx.compose.foundation.layout.size
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -22,7 +24,6 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,18 +33,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -55,17 +64,20 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.pipo.nativeapp.BuildConfig
 import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.data.AiCaptionBus
 import app.pipo.nativeapp.data.AiPetCommandBus
 import app.pipo.nativeapp.data.BehaviorType
 import app.pipo.nativeapp.data.ContinuousQueueSource
 import app.pipo.nativeapp.data.LyricTiming
+import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.data.NativeSettings
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.PipoLyricRole
 import app.pipo.nativeapp.data.PetPersona
 import app.pipo.nativeapp.data.PipoGraph
+import app.pipo.nativeapp.data.updateSettings
 import app.pipo.nativeapp.data.agent.domain.ActionExecutionResult
 import app.pipo.nativeapp.data.agent.domain.AgentTurnInput
 import app.pipo.nativeapp.data.agent.domain.AgentUiCard
@@ -73,6 +85,7 @@ import app.pipo.nativeapp.data.agent.domain.MusicGoal
 import app.pipo.nativeapp.data.agent.domain.PlayMode
 import app.pipo.nativeapp.data.agent.domain.TrackRequirement
 import app.pipo.nativeapp.data.agent.execute.AgentActionExecutor
+import app.pipo.nativeapp.data.agent.execute.FavoriteRouting
 import app.pipo.nativeapp.data.agent.memory.AgentLedgerStore
 import app.pipo.nativeapp.data.agent.runtime.AgentRuntime
 import app.pipo.nativeapp.playback.PlayerUiState
@@ -101,6 +114,7 @@ fun PipoNativeApp(
     lyricSandboxPositionMs: Long = 0L,
     lyricSandboxPlaying: Boolean = true,
     lyricSandboxProbe: Boolean = false,
+    playerRequest: Int = 0,
 ) {
     val pipoColors = darkColorScheme(
         background = PipoColors.Bg0,
@@ -121,15 +135,38 @@ fun PipoNativeApp(
             )
             return@MaterialTheme
         }
-        var route by remember { mutableStateOf<Route>(Route.Browse) }
+        val musicAccount by PipoGraph.repository.account.collectAsState()
+        val qqConnection by PipoGraph.music.qqTransport.connection.collectAsState()
+        val accountRestoreComplete by PipoGraph.music.initialAccountRestoreComplete.collectAsState()
+        val hasMusicAccount = musicAccount != null || qqConnection.account != null
+        var welcomeDismissed by rememberSaveable { mutableStateOf(false) }
+        var route by remember {
+            mutableStateOf(when {
+                hasMusicAccount || welcomeDismissed -> Route.Browse
+                !accountRestoreComplete -> Route.RestoringAccount
+                PipoGraph.music.accountsReady.value -> Route.Welcome
+                else -> Route.Browse
+            })
+        }
         var immersive by remember { mutableStateOf(false) }
         val viewModel: PlayerViewModel = viewModel()
-        val playerState = viewModel.state
+        val playerState = viewModel.displayedState
         val browseModel: BrowseViewModel = viewModel()
         val browseContext = LocalContext.current.applicationContext
         val browseSession = remember(browseContext) { BrowseSession(browseContext) }
+        val playerMotion = remember { PlayerExpansionMotion() }
+        LaunchedEffect(viewModel, browseModel) {
+            snapshotFlow { WallPlayback(viewModel.displayedState) }.collect { browseModel.wallRotation.playback(it) }
+        }
+        val homeFlight = browseSession.homeWall.flight
+        LaunchedEffect(route) {
+            if (route != Route.Player) browseSession.homeWall.clearSelection()
+        }
+        var browseLightSurface by remember { mutableStateOf(false) }
+        var tabBarLight by remember(route) { mutableStateOf(false) }
         var queueOpen by remember { mutableStateOf(false) }
-        var createOpen by remember { mutableStateOf(false) }
+        var visibleBackground by remember(queueOpen, LocalConfiguration.current.orientation) { mutableFloatStateOf(1f) }
+        var bindingSheetOpen by remember { mutableStateOf(false) }
         var backStack by remember { mutableStateOf<List<Route>>(emptyList()) }
         var playerOrigin by remember { mutableStateOf(Route.Browse) }
         var miniPlayerBounds by remember { mutableStateOf(Rect.Zero) }
@@ -152,12 +189,59 @@ fun PipoNativeApp(
                 }
             }
         }
+        LaunchedEffect(playerRequest) {
+            if (playerRequest > 0 && app.pipo.nativeapp.apple.AppleNowPlaying.active.value != null) {
+                queueOpen = false
+                openPlayer()
+            }
+        }
         val goBack: () -> Unit = {
             route = backStack.lastOrNull() ?: Route.Browse
             backStack = backStack.dropLast(1)
         }
+        var previouslySignedIn by remember { mutableStateOf(hasMusicAccount) }
+        LaunchedEffect(hasMusicAccount, accountRestoreComplete) {
+            // Provider flows can reach Compose on different frames. Read the committed
+            // account snapshot before routing on restoration completion.
+            val signedIn = PipoGraph.repository.account.value != null ||
+                PipoGraph.music.qqTransport.connection.value.account != null
+            if (signedIn) {
+                // Restoration and either provider's successful login use the same account truth.
+                if (route == Route.RestoringAccount || route == Route.Welcome ||
+                    (route == Route.Login && Route.Welcome in backStack)) {
+                    backStack = emptyList()
+                    route = Route.Browse
+                }
+            } else if (previouslySignedIn) {
+                welcomeDismissed = false
+                queueOpen = false
+                bindingSheetOpen = false
+                immersive = false
+                backStack = emptyList()
+                route = Route.Welcome
+            } else if (route == Route.RestoringAccount && accountRestoreComplete) {
+                // A failed restore does not establish logout. Keep browsing available
+                // while the existing account refresh path can retry.
+                route = if (PipoGraph.music.accountsReady.value) Route.Welcome else Route.Browse
+            }
+            previouslySignedIn = signedIn
+        }
+        if (route == Route.RestoringAccount) {
+            // 慢网时先让用户操作上次的队列。仅放开浏览，不提前判定已退出登录。
+            LaunchedEffect(Unit) {
+                delay(1_200L)
+                if (route == Route.RestoringAccount && !PipoGraph.music.initialAccountRestoreComplete.value) {
+                    route = Route.Browse
+                }
+            }
+            Box(Modifier.fillMaxSize().background(BrowseBackground), contentAlignment = Alignment.Center) {
+                PipoVinylLogo(Modifier.size(96.dp))
+            }
+            return@MaterialTheme
+        }
         val settings by PipoGraph.repository.settings.collectAsState(initial = NativeSettings())
         val scope = rememberCoroutineScope()
+        val animationsEnabled = (scope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f) > 0f
         val showLyricTranslation = settings.lyricTranslation
         val toggleLyricTranslation: () -> Unit = {
             val enabled = !settings.lyricTranslation
@@ -167,10 +251,18 @@ fun PipoNativeApp(
                 fields = mapOf("enabled" to enabled),
             )
             scope.launch {
-                PipoGraph.repository.updateSettings(settings.copy(lyricTranslation = enabled))
+                try {
+                    PipoGraph.repository.updateSettings { it.copy(lyricTranslation = enabled) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(browseContext, "歌词设置保存失败", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
         val coverAnchor = rememberCoverAnchorState()
+        val queueCoverLanding = remember { QueueCoverLandingState() }
+        SideEffect { queueCoverLanding.keepPaletteForTrack(viewModel.displayedState.currentTrackId) }
         val configuration = LocalConfiguration.current
         val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
             configuration.screenWidthDp > configuration.screenHeightDp
@@ -202,12 +294,10 @@ fun PipoNativeApp(
                 }
             }
         }
-        val hasLyricTranslation by remember(playerState.lyrics) {
-            derivedStateOf {
-                playerState.lyrics.any { line ->
-                    line.companionLines.any {
-                        it.role == PipoLyricRole.Translation || it.role == PipoLyricRole.Romaji
-                    }
+        val hasLyricTranslation = remember(playerState.lyrics) {
+            playerState.lyrics.any { line ->
+                nativeHasStaticSubline(line) || line.companionLines.any {
+                    it.role == PipoLyricRole.Companion && nativeHasStaticSubline(it)
                 }
             }
         }
@@ -238,8 +328,10 @@ fun PipoNativeApp(
         //   出场：无延迟，180ms ease-in，"内容先消失、封面再收回"
         // 这样封面在飞时其它东西不会跟着大幅平移 / 透明度阶跃，"丝滑感"的关键。
         val contentProgressAnim = remember { Animatable(0f) }
-        LaunchedEffect(immersive) {
-            if (immersive) {
+        LaunchedEffect(immersive, animationsEnabled) {
+            if (!animationsEnabled) {
+                contentProgressAnim.snapTo(if (immersive) 1f else 0f)
+            } else if (immersive) {
                 delay(90)
                 contentProgressAnim.animateTo(
                     targetValue = 1f,
@@ -275,7 +367,7 @@ fun PipoNativeApp(
             if ((immersive && !isLandscape) || route != Route.Player) coverAnchor.releaseCoverRect()
             if (immersive && route == Route.Player && !isLandscape) {
                 val lyricClock = LyricTiming.resolve(
-                    positionMs = viewModel.positionMs,
+                    positionMs = viewModel.displayedPositionMs,
                     lines = playerState.lyrics,
                 )
                 val activeLine = playerState.lyrics.getOrNull(lyricClock.activeIndex)
@@ -294,10 +386,10 @@ fun PipoNativeApp(
             }
         }
 
-        // 播放页 / 歌词页保持屏幕常亮；用户手动电源键锁屏仍由系统处理。
-        // DisposableEffect 的 onDispose 在整个 composable 被销毁时也会清理，防止 leak。
+        // 仅在实际播放且正在看歌词时常亮。暂停、结束或退回封面后恢复系统休眠。
         val view = LocalView.current
-        val keepScreenOn = route == Route.Player
+        val keepScreenOn = route == Route.Player && playerState.isPlaying &&
+            (immersive || isLandscape) && !queueOpen && playerState.lyrics.isNotEmpty()
         DisposableEffect(keepScreenOn) {
             val window = (view.context as? Activity)?.window
             if (keepScreenOn) {
@@ -311,12 +403,24 @@ fun PipoNativeApp(
         }
 
         // 横屏 Player 全程隐藏；竖屏只有沉浸式歌词页隐藏（让 cover 真正贴到屏幕顶）。
-        val hideSystemBars = route == Route.Player && (isLandscape || immersive)
+        val hideSystemBars = (route == Route.Player && (isLandscape || immersive)) || (queueOpen && isLandscape)
+        val aiOverlayOpen by AiPetCommandBus.isOpen.collectAsState()
+        val lightStatusBars = route == Route.Welcome || (route == Route.Browse && browseLightSurface && !aiOverlayOpen && !queueOpen)
+        val keyboardOpen = WindowInsets.ime.getBottom(browseDensity) > 0
+        val lightNavigationBars = route == Route.Welcome ||
+            (tabBarLight && !aiOverlayOpen && !queueOpen && !bindingSheetOpen && !keyboardOpen)
+        DisposableEffect(view, lightStatusBars, lightNavigationBars) {
+            val window = (view.context as? Activity)?.window
+            window?.let {
+                val controller = WindowCompat.getInsetsController(it, view)
+                controller.isAppearanceLightStatusBars = lightStatusBars
+                controller.isAppearanceLightNavigationBars = lightNavigationBars
+            }
+            onDispose { }
+        }
         DisposableEffect(hideSystemBars, route) {
             val window = (view.context as? Activity)?.window
             val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-            controller?.isAppearanceLightStatusBars = false
-            controller?.isAppearanceLightNavigationBars = false
             if (hideSystemBars) {
                 controller?.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -329,7 +433,7 @@ fun PipoNativeApp(
             }
         }
 
-        SkipCorrectionEffect(
+        if (!playerState.isAppleMusic) SkipCorrectionEffect(
             settings = settings,
             route = route,
             immersive = immersive,
@@ -338,7 +442,6 @@ fun PipoNativeApp(
             onApplyAgentQueueRequest = { request -> viewModel.applyAgentQueueRequest(request) },
         )
 
-        val aiOverlayOpen by AiPetCommandBus.isOpen.collectAsState()
         val aiWakeEffect = rememberAssistantWakeEffect(aiOverlayOpen)
         val aiBackgroundBlur by animateDpAsState(
             targetValue = if (aiOverlayOpen) 6.dp else 0.dp,
@@ -346,13 +449,58 @@ fun PipoNativeApp(
             label = "aiBackgroundBlur",
         )
 
-        CompositionLocalProvider(LocalCoverAnchor provides coverAnchor) {
+        val backgroundCovered = isLandscape && visibleBackground == 0f
+        val hasTimedLyrics = remember(playerState.lyrics) { playerState.lyrics.any { it.chars.isNotEmpty() } }
+        val playerVisible = route == Route.Player && playerState.isReady && !queueOpen && !aiOverlayOpen && !backgroundCovered
+        val artworkVisible = playerVisible && homeFlight == null
+        val playerHdr = rememberPlayerHdr(
+            window = orientationActivity?.window,
+            visible = artworkVisible && (!playerState.artworkUrl.isNullOrBlank() || ((immersive || isLandscape) && hasTimedLyrics)),
+        )
+        val hdrTrace = rememberPlayerHdrTrace(
+            orientationActivity?.window, playerVisible, playerState.currentTrackId, playerHdr,
+            lyricsVisible = immersive || isLandscape, landscape = isLandscape,
+        )
+        val backgroundDrawing = when {
+            backgroundCovered -> Modifier.drawWithContent { }
+            visibleBackground > 0f && visibleBackground < 1f -> Modifier.drawWithContent {
+                clipRect(bottom = size.height * visibleBackground) { this@drawWithContent.drawContent() }
+            }
+            else -> Modifier
+        }
+        CompositionLocalProvider(
+            LocalCoverAnchor provides coverAnchor,
+            LocalQueueCoverLanding provides queueCoverLanding,
+            LocalPlayerMotionEnabled provides !backgroundCovered,
+            LocalPlayerHdr provides playerHdr,
+            LocalPlayerHdrTrace provides hdrTrace,
+        ) {
+            // 先注册根返回。子页的系统预测返回、弹层和队列在前台时优先处理手势。
+            BackHandler(enabled = route != Route.Welcome && !aiOverlayOpen && !queueOpen && (immersive || route != Route.Browse || browseSession.playlist != null || browseSession.unifiedPlaylistId != null || browseSession.cloud || browseSession.searchOpen)) {
+                when {
+                    route == Route.Player && isLandscape -> exitLandscape()
+                    immersive -> immersive = false
+                    route == Route.Browse && (browseSession.playlist != null || browseSession.unifiedPlaylistId != null || browseSession.cloud) -> browseSession.closeDetail()
+                    route == Route.Browse && browseSession.searchOpen -> { browseSession.closeSearch(); browseModel.editQuery("") }
+                    else -> goBack()
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().background(BrowseBackground))
                 // 播放页与沉浸式歌词一起作为 AI 覆盖层的背景。
                 PlayerExpansionSurface(
+                    motion = playerMotion,
                     expanded = route == Route.Player || backStack.contains(Route.Player),
+                    homeFlight = homeFlight.takeIf {
+                        route == Route.Player || (route == Route.Browse && browseSession.homeWall.pending != null)
+                    },
+                    onHomeFlightFinished = {
+                        if (browseSession.homeWall.flight === homeFlight) browseSession.homeWall.clearSelection()
+                    },
                     miniBounds = miniPlayerBounds,
+                    trackId = playerState.currentTrackId,
                     artworkUrl = playerState.artworkUrl,
+                    coverVisible = route == Route.Player && playerState.isReady,
                     canCollapse = route == Route.Player && !isLandscape && !immersive && !aiOverlayOpen && !queueOpen,
                     isLandscape = isLandscape,
                     onReturnPortrait = if (route == Route.Player && isLandscape && !aiOverlayOpen && !queueOpen) exitLandscape else null,
@@ -364,14 +512,17 @@ fun PipoNativeApp(
                             DiagnosticsLogStore.record(area = "ai_pet", event = "open_from_player_double_tap")
                         }
                     } else null,
-                    compactContent = { MiniPlayerSurface(viewModel.state.artworkUrl) { BrowseMiniPlayerContents(viewModel) { queueOpen = true } } },
-                ) {
+                    compactContent = { MiniPlayerSurface(viewModel.displayedState.artworkUrl) { BrowseMiniPlayerContents(viewModel) { queueOpen = true } } },
+                ) { coverEdges, portraitCoverHeight ->
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .then(backgroundDrawing)
                             .blur(aiBackgroundBlur)
                             .assistantWaterSurface(aiWakeEffect),
                     ) {
+                        val visualCoverUrl = queueCoverLanding.visualArtworkUrl(playerState.currentTrackId, playerState.artworkUrl)
+                        val portraitSurfaceColor = rememberAppleMusicPortraitSurfaceColor(coverEdges)
                         PlayerScreen(
                             onOpenLyrics = {
                                 viewModel.refreshPosition()
@@ -385,6 +536,11 @@ fun PipoNativeApp(
                             onToggleTranslation = toggleLyricTranslation,
                             isVisible = route == Route.Player,
                             viewModel = viewModel,
+                            coverEdges = coverEdges,
+                            portraitCoverHeight = portraitCoverHeight,
+                            portraitSurfaceColor = portraitSurfaceColor,
+                            motionArtworkEnabled = artworkVisible && BuildConfig.THREE_CHANNELS &&
+                                MusicProviders.APPLE in settings.searchProviderIds,
                         )
                         AnimatedVisibility(
                             visible = !isLandscape,
@@ -400,14 +556,14 @@ fun PipoNativeApp(
                                 ImmersiveLyricsOverlay(
                                     progress = coverProgress,
                                     contentProgress = contentProgress,
-                                    coverUrl = viewModel.state.artworkUrl,
-                                    title = viewModel.state.title,
-                                    artist = viewModel.state.artist,
-                                    trackId = viewModel.state.currentTrackId,
-                                    lyrics = viewModel.state.lyrics,
-                                    isLyricsLoading = viewModel.state.isLyricsLoading,
+                                    coverUrl = visualCoverUrl,
+                                    title = viewModel.displayedState.title,
+                                    artist = viewModel.displayedState.artist,
+                                    trackId = viewModel.displayedState.currentTrackId,
+                                    lyrics = viewModel.displayedState.lyrics,
+                                    isLyricsLoading = viewModel.displayedState.isLyricsLoading,
                                     positionProvider = lyricPositionProvider,
-                                    isPlaying = viewModel.state.isPlaying,
+                                    isPlaying = viewModel.displayedState.isPlaying,
                                     showTranslation = showLyricTranslation && hasLyricTranslation,
                                     hasTranslation = hasLyricTranslation,
                                     onClose = { immersive = false },
@@ -417,23 +573,51 @@ fun PipoNativeApp(
                                     onSeekToMs = { targetMs ->
                                         viewModel.seekToMs(targetMs)
                                     },
+                                    coverEdges = coverEdges,
+                                    surfaceColor = portraitSurfaceColor,
+                                    coverHeight = portraitCoverHeight,
                                 )
                             }
                         }
                     }
                 }
 
-                // The origin stays mounted underneath the player, preserving scroll and page state.
-                val pageRoute = if (route == Route.Player) playerOrigin else route
-                val browseKeyboardOpen = pageRoute == Route.Browse && WindowInsets.ime.getBottom(browseDensity) > 0
-                Box(
-                    Modifier.fillMaxSize()
-                        .zIndex(if (route != Route.Player && backStack.contains(Route.Player)) 2f else 0f)
-                        .blur(aiBackgroundBlur)
-                        .assistantWaterSurface(aiWakeEffect),
-                ) {
+                PipoPageStack(
+                    backStack = backStack,
+                    current = route,
+                    allowSwipe = !aiOverlayOpen && !queueOpen && !bindingSheetOpen && !keyboardOpen,
+                    animationsEnabled = animationsEnabled,
+                    onBack = goBack,
+                    background = backgroundDrawing.blur(aiBackgroundBlur).assistantWaterSurface(aiWakeEffect),
+                ) { pageRoute, pageMotion, active ->
+                    val browseKeyboardOpen = pageRoute == Route.Browse && active && keyboardOpen
+                    val showTabBar = pageRoute != Route.Welcome && pageRoute != Route.Login &&
+                        pageRoute != Route.AiSettings && !bindingSheetOpen && !browseKeyboardOpen
+                    val tabSurface = remember(pageRoute) {
+                        mutableStateOf(if (pageRoute == Route.Taste) PipoColors.TasteBackground else BrowseBackground)
+                    }
+                    val homeWall = if (pageRoute == Route.Browse && configuration.orientation == Configuration.ORIENTATION_PORTRAIT &&
+                        browseSession.baseTab == BrowseTab.Home && !browseSession.searchOpen && browseSession.detail == null
+                    ) {
+                        rememberHomeWall(browseSession.homeWall, browseModel.recommendations, browseModel.homeBatchCoverUrl, playerMotion)
+                    } else null
+                    val browseVisible = active && !aiOverlayOpen && !queueOpen && !backgroundCovered
+                    val backdrop = if (homeWall == null && showTabBar && pageRoute == Route.Browse && Build.VERSION.SDK_INT >= 31) {
+                        rememberGraphicsLayer()
+                    } else null
+                    val pageDrawing = if (backdrop == null) Modifier else Modifier.drawWithContent {
+                        backdrop.record { this@drawWithContent.drawContent() }
+                        drawLayer(backdrop)
+                    }
+                    val pageBack = rememberUpdatedState(if (active) goBack else ({}))
+                    val onPageBack = remember { { pageBack.value() } }
+                    val recordMiniBounds: (Rect) -> Unit = {
+                        if (active || (route == Route.Player && pageRoute == playerOrigin)) miniPlayerBounds = it
+                    }
                     CompositionLocalProvider(
-                        LocalOnBack provides goBack,
+                        LocalOnBack provides onPageBack,
+                        LocalBrowseTabSurface provides tabSurface,
+                        LocalHomeWall provides homeWall,
                         LocalNav provides PipoNav(
                             openTaste = { navigate(Route.Taste) },
                             openSettings = openSettings,
@@ -441,47 +625,79 @@ fun PipoNativeApp(
                             openAiSettings = { navigate(Route.AiSettings) },
                         ),
                     ) {
-                        Column(Modifier.fillMaxSize().background(BrowseBackground).imePadding()) {
+                        BrowsePageColumn(homeWall, browseVisible, playerState.currentTrackId, playerState.isPlaying) {
                             Box(Modifier.weight(1f)) {
-                                when (pageRoute) {
-                                    Route.Browse -> CompositionLocalProvider(
-                                        LocalBrowseBottomInset provides if (playerState.currentTrackId != null && !createOpen && !browseKeyboardOpen) miniDockHeight else 0.dp,
-                                    ) {
-                                        BrowseHost(
-                                            browseSession, browseModel, viewModel, openSettings,
-                                            openLogin,
-                                            openPlayer,
-                                            { openPlayer(); AiPetCommandBus.recommendMusic() },
-                                            { createOpen = it },
+                                Box(Modifier.fillMaxSize().then(pageDrawing).then(pageMotion)
+                                    .background(if (homeWall == null) BrowseBackground else Color.Transparent)) {
+                                    when (pageRoute) {
+                                        Route.Welcome -> WelcomeScreen(
+                                            onConnect = openLogin,
+                                            onBrowse = {
+                                                welcomeDismissed = true
+                                                backStack = emptyList()
+                                                route = Route.Browse
+                                            },
                                         )
+                                        Route.Browse -> CompositionLocalProvider(
+                                            LocalBrowseBottomInset provides if (playerState.currentTrackId != null && !bindingSheetOpen && !browseKeyboardOpen) miniDockHeight else 0.dp,
+                                            LocalCoverTransitionVisible provides browseVisible,
+                                        ) {
+                                            BrowseHost(
+                                                browseSession, browseModel, viewModel, openSettings,
+                                                openLogin,
+                                                openPlayer,
+                                                { openPlayer(); AiPetCommandBus.recommendMusic() },
+                                                { bindingSheetOpen = it },
+                                                onLightSurfaceChanged = { if (active) browseLightSurface = it },
+                                            )
+                                        }
+                                        Route.AiSettings -> SettingsScreen(aiOnly = true)
+                                        Route.Settings -> SettingsScreen()
+                                        Route.Taste -> TasteScreen()
+                                        Route.Login -> LoginScreen(onBack = onPageBack)
+                                        Route.Player, Route.RestoringAccount -> Unit
                                     }
-                                    Route.AiSettings -> SettingsScreen(aiOnly = true)
-                                    Route.Settings -> SettingsScreen()
-                                    Route.Taste -> TasteScreen()
-                                    Route.Login -> LoginScreen(onBack = goBack)
-                                    Route.Player -> Unit
                                 }
-                                if (pageRoute == Route.Browse && !createOpen && !browseKeyboardOpen) {
-                                    BrowseMiniPlayerDock(viewModel, openPlayer, { queueOpen = true }, { miniPlayerBounds = it },
+                                if (pageRoute == Route.Browse && !bindingSheetOpen && !browseKeyboardOpen) {
+                                    BrowseMiniPlayerDock(viewModel, openPlayer, { queueOpen = true }, recordMiniBounds,
                                         Modifier.align(Alignment.BottomCenter).onGloballyPositioned {
                                             miniDockHeight = with(browseDensity) { it.size.height.toDp() }
                                         },
                                     )
                                 }
                             }
-                        if (pageRoute != Route.Login && pageRoute != Route.AiSettings && !createOpen && !browseKeyboardOpen) {
-                            BrowseChrome(browseSession.tab, viewModel,
-                                { browseSession.select(it); backStack = emptyList(); route = Route.Browse },
-                                openPlayer, { queueOpen = true }, { miniPlayerBounds = it },
-                                showMiniPlayer = pageRoute != Route.Browse && pageRoute != Route.Taste)
-                        }
+                            if (showTabBar) {
+                                BrowseChrome(
+                                    selected = browseSession.tab,
+                                    surface = tabSurface.value,
+                                    backdrop = backdrop,
+                                    onLightNavigationChanged = { if (active) tabBarLight = it },
+                                    player = viewModel,
+                                    onSelect = { browseSession.select(it); backStack = emptyList(); route = Route.Browse },
+                                    onPlayer = openPlayer,
+                                    onQueue = { queueOpen = true },
+                                    onMiniBounds = recordMiniBounds,
+                                    showMiniPlayer = pageRoute != Route.Browse && pageRoute != Route.Taste,
+                                )
+                            }
                         }
                     }
                 }
-                if (queueOpen) BrowseQueueSheet(viewModel) { queueOpen = false }
+                if (queueOpen) BrowseQueueSheet(viewModel,
+                    openedFromPlayer = route == Route.Player,
+                    homeDeparture = remember {
+                        if (route == Route.Browse) browseSession.homeWall.miniAnchor?.capture(thumbnail = true) else null
+                    },
+                    onVisibleBackgroundChange = { visibleBackground = it },
+                    onPrepareLanding = { if (route != Route.Player) openPlayer() },
+                    onCollapseAfterSelection = {
+                        queueOpen = false
+                        if (route == Route.Player) goBack()
+                    },
+                    onDismiss = { queueOpen = false })
 
                 // 后台蒸馏的浮条 —— 跨所有 route 都可见，不阻碍交互
-                Box(Modifier.fillMaxSize().zIndex(3f)) { DistillStatusChip() }
+                if (route != Route.Welcome) Box(Modifier.fillMaxSize().zIndex(3f).then(backgroundDrawing)) { DistillStatusChip() }
 
                 // One persistent assistant overlay for every app page.
                 val currentTrack = playerState.queue.getOrNull(playerState.currentIndex)
@@ -497,30 +713,22 @@ fun PipoNativeApp(
                     currentArtist = playerState.artist,
                     coverUrl = playerState.artworkUrl,
                     onApplyAgentQueueRequest = { request -> viewModel.applyAgentQueueRequest(request) },
+                    onPlayMixtape = { stationId ->
+                        val station = PipoGraph.djStations.byId(stationId)
+                        station != null && viewModel.playDjStation(station) is QueueCommitResult.Success
+                    },
+                    onPlayStudioMixtape = { tracks ->
+                        viewModel.playBrowseQueue(tracks, source = null) is QueueCommitResult.Success
+                    },
                     onSkipFromAgent = { viewModel.next() },
                     onOpenAiSettings = { navigate(Route.AiSettings) },
-                    modifier = Modifier.fillMaxSize().zIndex(4f),
+                    modifier = Modifier.fillMaxSize().zIndex(4f).then(backgroundDrawing),
                     showPlayerDecorations = route == Route.Player && !immersive && !isLandscape,
                 )
-
-
-            }
-
-            BackHandler(enabled = !aiOverlayOpen && (queueOpen || immersive || route != Route.Browse || browseSession.playlist != null || browseSession.unifiedPlaylistId != null || browseSession.cloud || browseSession.searchOpen)) {
-                when {
-                    queueOpen -> queueOpen = false
-                    route == Route.Player && isLandscape -> exitLandscape()
-                    immersive -> immersive = false
-                    route == Route.Browse && (browseSession.playlist != null || browseSession.unifiedPlaylistId != null || browseSession.cloud) -> browseSession.closeDetail()
-                    route == Route.Browse && browseSession.searchOpen -> { browseSession.closeSearch(); browseModel.editQuery("") }
-                    else -> goBack()
-                }
             }
         }
     }
 }
-
-private enum class Route { Browse, Player, Settings, AiSettings, Taste, Login }
 
 /**
  * Skip-Correction —— 用户连跳 3 首 / 15 分钟内 → 主动换队列。
@@ -614,101 +822,40 @@ private fun SkipCorrectionEffect(
             )
 
             val outcome = try {
+                val playbackTools = app.pipo.nativeapp.data.agent.execute.MediaControllerPlaybackTools(
+                    context, PipoGraph.repository, app.pipo.nativeapp.playback.PlaybackSessionClock.currentSelectionRevision())
+                val correctionId = java.util.UUID.randomUUID().toString()
                 val executor = object : AgentActionExecutor {
-                    override suspend fun playQueue(
-                        actionId: String,
-                        mode: PlayMode,
-                        tracks: List<NativeTrack>,
+                    override suspend fun playbackTool(
+                        actionId: String, operation: String, arguments: org.json.JSONObject, tracks: List<NativeTrack>,
                         continuous: ContinuousQueueSource?,
-                        primaryGoal: MusicGoal,
-                        target: TrackRequirement?,
-                        similar: Boolean,
-                        preserveCurrent: Boolean,
-                    ): ActionExecutionResult {
-                        if (tracks.isEmpty()) {
-                            return ActionExecutionResult(actionId, "play_queue", success = false, message = "这次没排出能播的歌。")
-                        }
-                        val request = AgentQueueRequest(
-                            requestId = actionId,
-                            sourceUserText = hintLine,
-                            operation = when {
-                                similar -> QueueOperation.PlaySimilar
-                                mode == PlayMode.PlayNow -> QueueOperation.PlayNow
-                                else -> QueueOperation.ReplaceQueue
-                            },
-                            tracks = tracks,
-                            continuous = continuous,
-                            preserveCurrent = preserveCurrent,
-                            desiredCount = tracks.size,
-                        )
-                        return when (val commit = onApplyAgentQueueRequest(request)) {
-                            is QueueCommitResult.Success -> ActionExecutionResult(
-                                actionId = actionId,
-                                type = "play_queue",
-                                success = true,
-                                message = "纠偏队列已接收",
-                                tracks = commit.plan.tracks,
-                                queueSnapshot = commit.plan.tracks,
-                                similar = similar,
-                                committedQueueSummary = commit.plan.toSummary(accepted = true),
-                            )
-                            is QueueCommitResult.Rejected -> ActionExecutionResult(
-                                actionId = actionId,
-                                type = "play_queue",
-                                success = false,
-                                message = commit.messages.joinToString("、").ifBlank { "纠偏队列没有被播放器接收" },
-                                errorMessage = commit.reason,
-                            )
-                        }
-                    }
+                    ): org.json.JSONObject = playbackTools.execute("$correctionId:$actionId", operation, arguments, tracks, continuous)
 
-                    override suspend fun insertNext(
-                        actionId: String,
-                        tracks: List<NativeTrack>,
-                        jumpToInserted: Boolean,
-                    ): ActionExecutionResult {
-                        if (tracks.isEmpty()) {
-                            return ActionExecutionResult(actionId, "insert_next", success = false, message = "这次没排出能插播的歌。")
-                        }
-                        val request = AgentQueueRequest(
-                            requestId = actionId,
-                            sourceUserText = hintLine,
-                            operation = QueueOperation.InsertNext,
-                            tracks = tracks,
-                            jumpToInserted = jumpToInserted,
-                            desiredCount = tracks.size,
-                        )
-                        return when (val commit = onApplyAgentQueueRequest(request)) {
-                            is QueueCommitResult.Success -> ActionExecutionResult(
-                                actionId = actionId,
-                                type = "insert_next",
-                                success = true,
-                                message = if (tracks.size == 1) "纠偏单曲已接收" else "纠偏插播队列已接收",
-                                tracks = commit.plan.tracks,
-                                queueSnapshot = commit.plan.tracks,
-                                insert = true,
-                                committedQueueSummary = commit.plan.toSummary(accepted = true),
-                            )
-                            is QueueCommitResult.Rejected -> ActionExecutionResult(
-                                actionId = actionId,
-                                type = "insert_next",
-                                success = false,
-                                message = commit.messages.joinToString("、").ifBlank { "纠偏插播没有被播放器接收" },
-                                errorMessage = commit.reason,
-                            )
-                        }
-                    }
+                    override suspend fun playQueue(actionId: String, mode: PlayMode, tracks: List<NativeTrack>,
+                        continuous: ContinuousQueueSource?, primaryGoal: MusicGoal, target: TrackRequirement?,
+                        similar: Boolean, preserveCurrent: Boolean): ActionExecutionResult =
+                        app.pipo.nativeapp.data.agent.execute.MediaControllerPlaybackTools.legacyResult(actionId, "play_queue",
+                            playbackTools.replace("$correctionId:$actionId", tracks, preserveCurrent, continuous, primaryGoal))
+
+                    override suspend fun insertNext(actionId: String, tracks: List<NativeTrack>, jumpToInserted: Boolean): ActionExecutionResult =
+                        app.pipo.nativeapp.data.agent.execute.MediaControllerPlaybackTools.legacyResult(actionId, "insert_next",
+                            playbackTools.insertLegacy("$correctionId:$actionId", tracks, jumpToInserted), inserted = true)
 
                     override suspend fun skip(actionId: String): ActionExecutionResult =
                         ActionExecutionResult(actionId, "skip", success = false, message = "后台纠偏不执行跳过。")
 
-                    override suspend fun likeCurrent(actionId: String, like: Boolean): ActionExecutionResult =
+                    override suspend fun likeCurrent(
+                        actionId: String,
+                        like: Boolean,
+                        routing: FavoriteRouting,
+                    ): ActionExecutionResult =
                         ActionExecutionResult(actionId, "like", success = false, message = "后台纠偏不执行收藏。")
 
                     override suspend fun likeTrack(
                         actionId: String,
                         like: Boolean,
                         target: TrackRequirement,
+                        routing: FavoriteRouting,
                     ): ActionExecutionResult =
                         ActionExecutionResult(actionId, "like", success = false, message = "后台纠偏不执行收藏。")
 
@@ -716,6 +863,8 @@ private fun SkipCorrectionEffect(
                         actionId: String,
                         add: Boolean,
                         playlistName: String,
+                        platform: String?,
+                        replaceOtherVersions: Boolean,
                     ): ActionExecutionResult =
                         ActionExecutionResult(actionId, "playlist", success = false, message = "后台纠偏不操作歌单。")
 
@@ -723,6 +872,7 @@ private fun SkipCorrectionEffect(
                         actionId: String,
                         playlistName: String,
                         tracks: List<TrackRequirement>,
+                        platform: String?,
                     ): ActionExecutionResult =
                         ActionExecutionResult(actionId, "playlist_create", success = false, message = "后台纠偏不创建歌单。")
                 }
@@ -734,7 +884,7 @@ private fun SkipCorrectionEffect(
                         musicReferences = emptyList(),
                         currentTrack = null,
                         currentQueue = latestPlayerState.queue,
-                        userFacts = latestSettings.userFacts,
+                        userFacts = PipoGraph.userTaste.userFacts.value,
                         persona = PetPersona.fromId(latestSettings.personaId),
                     ),
                     executor = executor,
@@ -760,7 +910,7 @@ private fun SkipCorrectionEffect(
                     event = "applied",
                     fields = mapOf("trackCount" to applied.count),
                 )
-                AiCaptionBus.show(outcome.reply.ifBlank { "这队不对，我换一组。" })
+                AiCaptionBus.show(outcome.reply.ifBlank { "你连续跳过了几首，已换一组歌" })
             }
         }
     }

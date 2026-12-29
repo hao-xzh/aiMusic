@@ -43,6 +43,16 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
   }
 
   @override
+  void didUpdateWidget(covariant _PlaylistDetail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final latest = widget.initial;
+    final catalog = _catalog;
+    if (latest != null && catalog != null && latest.key == catalog.group.key) {
+      catalog.group = latest;
+    }
+  }
+
+  @override
   void dispose() {
     _query.dispose();
     super.dispose();
@@ -62,26 +72,38 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
       _error = null;
     });
     try {
-      final tracks = await (catalog?.load(refresh: refresh) ?? app.cloud());
+      final tracks =
+          await (catalog?.load(
+                refresh: refresh,
+                sync: sync,
+                isCurrent: current,
+                onLoaded: (rows) {
+                  if (current()) setState(() => _tracks = rows);
+                },
+              ) ??
+              app.cloud());
       if (!current()) return;
       setState(() => _tracks = tracks);
-      if (catalog != null && sync) {
-        await catalog.synchronize();
-        if (current()) setState(() => _tracks = catalog.merged);
-      }
     } catch (_) {
-      if (current()) setState(() => _error = '歌曲加载失败，请稍后重试');
+      if (current()) {
+        const message = '歌曲加载失败，请稍后重试';
+        catalog?.errors
+          ?..clear()
+          ..add(message);
+        setState(() => _error = message);
+      }
     } finally {
       if (current()) setState(() => _loading = false);
     }
   }
 
   Future<void> _bind() async {
+    final owner = _libraryOwner(app);
     final group = await _browseModal<_PlaylistGroup>(
       context,
-      (_) => _BindSheet(app),
+      (_) => _BindSheet(app, owner),
     );
-    if (group == null || !mounted) return;
+    if (group == null || !mounted || owner != _libraryOwner(app)) return;
     if (widget.initial?.playlists.any(
           (p) => group.playlists.any((q) => p.key == q.key),
         ) ??
@@ -117,6 +139,8 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
     try {
       final path = restore
           ? null
+          : defaultTargetPlatform == TargetPlatform.windows
+          ? await pickWindowsCover()
           : await _coverPicker.invokeMethod<String>('pick');
       if (!isCurrent() || (!restore && path == null)) return;
       picking = false;
@@ -142,7 +166,7 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
 
   Future<void> _details() async {
     final catalog = _catalog;
-    if (catalog == null) return;
+    if (catalog == null || _loading) return;
     await _browseModal<void>(
       context,
       (_) => _SyncSheet(
@@ -162,7 +186,7 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
 
   Widget _actions(_PlaylistGroup group, {Color color = ink}) =>
       PopupMenuButton<String>(
-        tooltip: defaultTargetPlatform == TargetPlatform.macOS ? '' : '歌单操作',
+        tooltip: isDesktop ? '' : '歌单操作',
         icon: Icon(Icons.more_vert_rounded, color: color),
         onSelected: (value) {
           switch (value) {
@@ -195,7 +219,11 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
             enabled: !_loading,
             child: const Text('刷新歌曲'),
           ),
-          const PopupMenuItem(value: 'sync', child: Text('同步详情')),
+          PopupMenuItem(
+            value: 'sync',
+            enabled: !_loading,
+            child: const Text('同步详情'),
+          ),
           if (app.accounts['netease'] != null && app.accounts['qq'] != null)
             const PopupMenuItem(value: 'bind', child: Text('绑定歌单')),
         ],
@@ -212,15 +240,15 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
               '';
     final busy = _loading && _tracks.isEmpty;
     final keyword = _query.text.trim().toLowerCase();
-    final results = keyword.isEmpty
-        ? _tracks
-        : _tracks
-              .where(
-                (track) =>
-                    track.title.toLowerCase().contains(keyword) ||
-                    track.artist.toLowerCase().contains(keyword),
-              )
-              .toList();
+    final tracks = _tracks;
+    final matches = keyword.isEmpty
+        ? null
+        : [
+            for (final (index, track) in tracks.indexed)
+              if (track.title.toLowerCase().contains(keyword) ||
+                  track.artist.toLowerCase().contains(keyword))
+                index,
+          ];
     final count = busy ? '正在加载…' : '${_tracks.length} 首歌曲';
     final name = group?.lead.name ?? '我的云盘';
     final error = _error ?? _catalog?.errors.firstOrNull;
@@ -229,32 +257,39 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
       notice = _Notice(
         error,
         action: cloud ? '重试' : '查看详情',
-        onAction: cloud ? () => _load(refresh: true) : _details,
+        onAction: _loading
+            ? null
+            : (cloud ? () => _load(refresh: true) : _details),
       );
     } else if (_catalog?.pending.isNotEmpty ?? false) {
-      notice = _Notice('有歌曲待同步', action: '查看详情', onAction: _details);
+      notice = _Notice(
+        '有歌曲待同步',
+        action: '查看详情',
+        onAction: _loading ? null : _details,
+      );
     } else if (!busy && _tracks.isEmpty) {
       notice = _Notice(cloud ? '云盘暂无歌曲' : '暂无歌曲');
-    } else if (keyword.isNotEmpty && results.isEmpty) {
+    } else if (matches != null && matches.isEmpty) {
       notice = const _Notice('没有匹配的歌曲');
     } else {
       notice = null;
     }
 
-    List<Track> queueFrom(Track track) => [
-      track,
-      ..._tracks.where((t) => t.key != track.key),
+    List<Track> queueFrom(int index) => [
+      tracks[index],
+      ...tracks.take(index),
+      ...tracks.skip(index + 1),
     ];
     void more(Track track, [DiscMenuLayer? rim]) => _trackActions(
       context,
       app,
       track,
       rim: rim,
-      group: group,
+      catalog: _catalog,
       onChanged: () => _load(refresh: true),
     );
 
-    if (defaultTargetPlatform == TargetPlatform.macOS) {
+    if (isDesktop || phoneLayout(context)) {
       return _DesktopPlaylist(
         group: group,
         cover: cover,
@@ -480,15 +515,16 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(22, 0, 22, 22),
                     sliver: SliverList.builder(
-                      itemCount: results.length,
+                      itemCount: matches?.length ?? tracks.length,
                       itemBuilder: (_, index) {
-                        final track = results[index];
+                        final position = matches?[index] ?? index;
+                        final track = tracks[position];
                         return _TrackRow(
                           track,
-                          key: ValueKey(track.key),
+                          key: ValueKey((track.key, position)),
                           sourceIcon: true,
                           current: track.key == app.current?.key,
-                          onPlay: () => _play(app, queueFrom(track)),
+                          onPlay: () => _play(app, queueFrom(position)),
                           onMore: () => more(track),
                         );
                       },
@@ -505,8 +541,9 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
 }
 
 class _BindSheet extends StatefulWidget {
-  const _BindSheet(this.app);
+  const _BindSheet(this.app, this.owner);
   final Pipo app;
+  final String owner;
 
   @override
   State<_BindSheet> createState() => _BindSheetState();
@@ -522,7 +559,12 @@ class _BindSheetState extends State<_BindSheet> {
   Future<void> _bind() async {
     final first = _selected[_providers.first],
         second = _selected[_providers.last];
-    if (_busy || first == null || second == null) return;
+    if (_busy ||
+        first == null ||
+        second == null ||
+        widget.owner != _libraryOwner(app)) {
+      return;
+    }
     final key = _bindingKey(app);
     final bindings = app.pref<List<dynamic>>(key, []);
     final existing = bindings.whereType<List>().expand((item) => item).toSet();
@@ -539,7 +581,14 @@ class _BindSheetState extends State<_BindSheet> {
         ...bindings,
         [first.key, second.key],
       ]);
-      if (mounted) Navigator.pop(context, _PlaylistGroup([first, second]));
+      if (mounted) {
+        Navigator.pop(
+          context,
+          widget.owner == _libraryOwner(app)
+              ? _PlaylistGroup([first, second])
+              : null,
+        );
+      }
     } catch (_) {
       if (mounted) setState(() => _error = '绑定失败，请重试');
     } finally {
@@ -551,14 +600,14 @@ class _BindSheetState extends State<_BindSheet> {
   Widget build(BuildContext context) => PopScope(
     canPop: !_busy,
     child: _sheetContents(context, [
-      Text('绑定歌单', style: _heading(28)),
-      const Text(
+      Text('绑定歌单', style: _sheetHeading(28)),
+      Text(
         '在网易云音乐和 QQ 音乐中各选一个歌单，绑定后两边保持同步',
-        style: TextStyle(fontSize: 14, color: muted),
+        style: TextStyle(fontSize: 14, color: _sheetMuted),
       ),
       for (final source in _providers) ...[
         const SizedBox(height: 12),
-        Text(_sourceName(source), style: _heading(17)),
+        Text(_sourceName(source), style: _sheetHeading(17)),
         if (!app.playlists.any((p) => p.provider == source && !p.favorite))
           const _Notice('暂无可绑定的歌单'),
         for (final playlist in app.playlists.where(
@@ -569,12 +618,16 @@ class _BindSheetState extends State<_BindSheet> {
               _selected[source]?.key == playlist.key
                   ? Icons.radio_button_checked
                   : Icons.radio_button_unchecked,
-              color: mint,
+              color: _recordMenus
+                  ? (_selected[source]?.key == playlist.key
+                        ? DesktopPalette.gold
+                        : DesktopPalette.muted)
+                  : mint,
             ),
             title: Text(playlist.name),
             subtitle: Text(
               '${playlist.count} 首',
-              style: const TextStyle(fontSize: 12, color: muted),
+              style: TextStyle(fontSize: 12, color: _sheetMuted),
             ),
             selected: _selected[source]?.key == playlist.key,
             onTap: _busy
@@ -632,7 +685,7 @@ class _SyncSheetState extends State<_SyncSheet> {
     return PopScope(
       canPop: !_busy,
       child: _sheetContents(context, [
-        Text('同步详情', style: _heading(26)),
+        Text('同步详情', style: _sheetHeading(26)),
         if (_busy) const _Notice('正在处理…'),
         if (_error case final error?) _Notice(error),
         for (final error in catalog.errors) _Notice(error),
@@ -655,18 +708,18 @@ class _SyncSheetState extends State<_SyncSheet> {
             ),
           ),
         if (actionable.isNotEmpty)
-          Text('需要你确认（${actionable.length}）', style: _heading(18)),
+          Text('需要你确认（${actionable.length}）', style: _sheetHeading(18)),
         for (final match in actionable) ...[
           const SizedBox(height: 14),
           Text(
             '${match.track.title} · ${match.track.artist}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: ink),
+            style: TextStyle(color: _recordMenus ? discInk : ink),
           ),
           Text(
             '请在${_sourceName(match.target.provider)}中选出同一首歌',
-            style: const TextStyle(color: muted, fontSize: 13),
+            style: TextStyle(color: _sheetMuted, fontSize: 13),
           ),
           for (final candidate in match.candidates)
             ListTile(

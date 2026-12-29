@@ -6,16 +6,21 @@ import app.pipo.nativeapp.data.BehaviorEvent
 import app.pipo.nativeapp.data.BehaviorLog
 import app.pipo.nativeapp.data.BehaviorType
 import app.pipo.nativeapp.data.NativeTrack
+import app.pipo.nativeapp.data.RecommendationFeedbackLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 internal class PlaybackBehaviorTracker(
     private val behaviorLog: BehaviorLog,
     private val scope: CoroutineScope,
+    private val feedback: RecommendationFeedbackLog,
 ) {
     private data class ListeningSession(
         val track: NativeTrack,
         var durationMs: Long?,
+        val owner: String,
+        val startedAtMs: Long = System.currentTimeMillis(),
+        var fullListenRecorded: Boolean = false,
         var listenedMs: Long = 0L,
         var playingStartedAtElapsedMs: Long? = null,
     )
@@ -123,6 +128,7 @@ internal class PlaybackBehaviorTracker(
         }
         return ListeningSession(
             track = track,
+            owner = feedback.currentAccountKey(),
             durationMs = player.duration.takeIf { it > 0L } ?: track.durationMs.takeIf { it > 0L },
         ).also { activeSession = it }
     }
@@ -143,6 +149,11 @@ internal class PlaybackBehaviorTracker(
         val startedAt = session.playingStartedAtElapsedMs ?: return
         session.listenedMs += (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
         session.playingStartedAtElapsedMs = null
+        val duration = session.durationMs?.takeIf { it > 0L } ?: return
+        if (!session.fullListenRecorded && session.listenedMs.toDouble() / duration >= AUTO_COMPLETE_MIN_LISTEN_RATIO) {
+            session.fullListenRecorded = true
+            feedback.onFullListen(session.track, session.owner, session.startedAtMs)
+        }
     }
 
     private fun currentTrackFor(player: Player, state: PlayerUiState): NativeTrack? {

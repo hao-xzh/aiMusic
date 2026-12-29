@@ -1,7 +1,5 @@
 part of '../browse.dart';
 
-const _collectionLine = Color(0xff252b30);
-
 class _PlaylistGroup {
   _PlaylistGroup(this.playlists);
   final List<Playlist> playlists;
@@ -66,7 +64,8 @@ enum _LibrarySource {
 }
 
 class _LibraryPage extends StatefulWidget {
-  const _LibraryPage(this.app, {super.key});
+  const _LibraryPage(this.app, {super.key, this.footer});
+  final LibraryFooter? footer;
   final Pipo app;
 
   @override
@@ -76,6 +75,7 @@ class _LibraryPage extends StatefulWidget {
 class _LibraryPageState extends State<_LibraryPage>
     with TickerProviderStateMixin {
   Pipo get app => widget.app;
+  bool get _cases => isDesktop || phoneLayout(context);
   final _root = GlobalKey();
   final _positions = <String, GlobalKey>{};
   bool _sortByTitle = false;
@@ -92,6 +92,7 @@ class _LibraryPageState extends State<_LibraryPage>
   );
   late final AnimationController _edge = AnimationController(vsync: this);
   double _edgeDistance = 0;
+  double? _phoneEdgeStart;
   static final _sourceSelection = Expando<_LibrarySource>();
   late _LibrarySource _filter = _sourceSelection[app] ?? _LibrarySource.all;
   late String _account = _libraryOwner(app);
@@ -134,6 +135,7 @@ class _LibraryPageState extends State<_LibraryPage>
       _playedTracks.clear();
       _detail = null;
       _cloud = false;
+      _phoneEdgeStart = null;
       _detailMotion.value = 0;
       _selections.clear();
       _cloudCount = null;
@@ -191,7 +193,7 @@ class _LibraryPageState extends State<_LibraryPage>
   }
 
   void _selectFilter(_LibrarySource source) {
-    if (defaultTargetPlatform == TargetPlatform.macOS &&
+    if (_cases &&
         source == _LibrarySource.cloud &&
         app.accounts['netease'] != null) {
       // The cloud is one collection. Preserve the current shelf for Back and
@@ -201,7 +203,7 @@ class _LibraryPageState extends State<_LibraryPage>
     }
     if (source == _filter) return;
     setState(() {
-      if (defaultTargetPlatform == TargetPlatform.macOS) {
+      if (_cases) {
         _selections.remove(source);
       }
       _refreshRevision++;
@@ -225,17 +227,31 @@ class _LibraryPageState extends State<_LibraryPage>
       await app.toggle();
       return;
     }
+    final selection = app.playbackSelectionRevision;
+    final external = app.externalPlayback;
+    bool current(int expectedSelection) =>
+        mounted &&
+        revision == _playRevision &&
+        app.playbackSelectionRevision == expectedSelection &&
+        app.externalPlayback == external;
     try {
       final catalog = _GroupCatalog(app, group);
       final tracks = await catalog.load();
-      if (!mounted || revision != _playRevision || !catalog._current) return;
+      if (!current(selection) || !catalog._current) return;
       if (tracks.isEmpty) {
         app.report(catalog.errors.firstOrNull ?? '暂无歌曲');
         return;
       }
-      await _play(app, tracks, inline: true);
-      if (mounted && revision == _playRevision) {
+      final playback = _play(app, tracks, inline: true);
+      final started = app.playbackSelectionRevision;
+      await playback;
+      if (current(started) &&
+          catalog._current &&
+          app.current?.key == tracks.first.key) {
         setState(() {
+          if (phoneLayout(context) && !external) {
+            playlistQueueTitles[app.queue] = group.lead.name;
+          }
           _playingGroup = group.key;
           _playedTracks
             ..clear()
@@ -243,7 +259,7 @@ class _LibraryPageState extends State<_LibraryPage>
         });
       }
     } catch (_) {
-      if (mounted && revision == _playRevision) app.report('歌曲加载失败，请稍后重试');
+      if (current(selection)) app.report('歌曲加载失败，请稍后重试');
     }
   }
 
@@ -268,10 +284,7 @@ class _LibraryPageState extends State<_LibraryPage>
       _detailMotion.value = 1;
     } else {
       _detailMotion.duration = Duration(
-        milliseconds:
-            defaultTargetPlatform == TargetPlatform.macOS && group != null
-            ? 650
-            : 500,
+        milliseconds: _cases && group != null ? 650 : 500,
       );
       _detailMotion.forward(from: 0);
     }
@@ -280,18 +293,17 @@ class _LibraryPageState extends State<_LibraryPage>
   Future<void> _close({bool edge = false}) async {
     if (_closing || (_detail == null && !_cloud)) return;
     _closing = true;
+    _phoneEdgeStart = null;
     FocusScope.of(context).unfocus();
     try {
       if (MediaQuery.disableAnimationsOf(context)) {
         _detailMotion.value = 0;
       } else if (edge) {
-        await _edge
-            .animateTo(
-              1,
-              duration: const Duration(milliseconds: 240),
-              curve: _pageEase,
-            )
-            .orCancel;
+        const duration = Duration(milliseconds: 240);
+        final finish = phoneLayout(context)
+            ? _detailMotion.animateBack(0, duration: duration, curve: _pageEase)
+            : _edge.animateTo(1, duration: duration, curve: _pageEase);
+        await finish.orCancel;
       } else {
         await _detailMotion.reverse().orCancel;
       }
@@ -309,12 +321,27 @@ class _LibraryPageState extends State<_LibraryPage>
   }
 
   void _releaseEdge(double speed, double width) {
+    final phone = phoneLayout(context);
+    if (phone && _phoneEdgeStart == null) return;
+    _phoneEdgeStart = null;
     final distance = _edgeDistance;
     final dismiss =
         speed >= -850 &&
         (distance >= width * .33 || (distance >= 24 && speed > 850));
     if (dismiss) {
       unawaited(_close(edge: true));
+    } else if (phone) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _detailMotion.value = 1;
+      } else {
+        unawaited(
+          _detailMotion.animateTo(
+            1,
+            duration: const Duration(milliseconds: 220),
+            curve: _pageEase,
+          ),
+        );
+      }
     } else {
       unawaited(
         _edge.animateBack(
@@ -336,10 +363,7 @@ class _LibraryPageState extends State<_LibraryPage>
         : groups.where((group) => group.key == detailKey).firstOrNull ??
               _detail;
     return PopScope(
-      canPop:
-          !showing ||
-          (defaultTargetPlatform != TargetPlatform.macOS &&
-              app.page != PageId.library),
+      canPop: !showing || (!isDesktop && app.page != PageId.library),
       onPopInvokedWithResult: (popped, _) {
         if (!popped && showing && app.page == PageId.library) {
           unawaited(_close());
@@ -352,7 +376,7 @@ class _LibraryPageState extends State<_LibraryPage>
           children: [
             IgnorePointer(
               ignoring: showing,
-              child: defaultTargetPlatform == TargetPlatform.macOS
+              child: _cases
                   ? AnimatedBuilder(
                       animation: Listenable.merge([_detailMotion, _edge]),
                       builder: (_, shelf) => Visibility(
@@ -399,7 +423,7 @@ class _LibraryPageState extends State<_LibraryPage>
                   final origin = _sourceRect;
                   // A closed case and its stack move independently across the
                   // whole stage. Only the mobile panel needs a growing clip.
-                  if (defaultTargetPlatform == TargetPlatform.macOS) {
+                  if (_cases) {
                     return Positioned.fill(
                       child: Transform.translate(
                         offset: Offset(_edge.value * constraints.maxWidth, 0),
@@ -427,25 +451,53 @@ class _LibraryPageState extends State<_LibraryPage>
                   );
                 },
               ),
+            if (widget.footer case final footer?)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: footer(_detailMotion, _edge),
+              ),
             if (showing)
               Positioned(
                 left: 0,
                 top: 0,
                 bottom: 0,
-                width: 56,
+                width: phoneLayout(context) ? 24 : 56,
                 child: GestureDetector(
                   behavior: HitTestBehavior.translucent,
                   onHorizontalDragStart: (_) {
-                    _edgeDistance = _edge.value * constraints.maxWidth;
+                    if (!phoneLayout(context)) {
+                      _edgeDistance = _edge.value * constraints.maxWidth;
+                      return;
+                    }
+                    if (_closing) return;
+                    _edgeDistance = 0;
+                    _phoneEdgeStart = _detailMotion.value;
+                    if (!MediaQuery.disableAnimationsOf(context)) {
+                      // Keep reverse status while the finger owns the clock.
+                      // A zero-duration animateBack reports dismissed instead.
+                      _detailMotion.reverse();
+                      _detailMotion.stop();
+                    }
                   },
                   onHorizontalDragUpdate: (event) {
-                    if (_closing || !_detailMotion.isCompleted) return;
+                    if (_closing ||
+                        (!_detailMotion.isCompleted && !phoneLayout(context))) {
+                      return;
+                    }
                     _edgeDistance = (_edgeDistance + event.delta.dx).clamp(
                       0.0,
                       constraints.maxWidth,
                     );
                     if (!MediaQuery.disableAnimationsOf(context)) {
-                      _edge.value = _edgeDistance / constraints.maxWidth;
+                      if (phoneLayout(context)) {
+                        final start = _phoneEdgeStart;
+                        if (start == null) return;
+                        _detailMotion.value =
+                            (start - _edgeDistance / constraints.maxWidth)
+                                .clamp(.001, .999);
+                      } else {
+                        _edge.value = _edgeDistance / constraints.maxWidth;
+                      }
                     }
                   },
                   onHorizontalDragEnd: (event) => _releaseEdge(
@@ -463,9 +515,7 @@ class _LibraryPageState extends State<_LibraryPage>
   }
 
   Widget _detailFocus(Widget detail) =>
-      defaultTargetPlatform == TargetPlatform.macOS
-      ? FocusScope(autofocus: true, child: detail)
-      : detail;
+      isDesktop ? FocusScope(autofocus: true, child: detail) : detail;
 
   Widget _library(List<_PlaylistGroup> groups, double width) {
     final filter = _filter;
@@ -494,7 +544,23 @@ class _LibraryPageState extends State<_LibraryPage>
       _LibrarySource.cloud => app.accounts['netease'] != null,
       _ => app.accounts[provider] != null || visible.isNotEmpty,
     };
-    if (defaultTargetPlatform == TargetPlatform.macOS) {
+    if (phoneLayout(context)) {
+      return Material(
+        color: desktopLibraryBackground,
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: widget.footer == null
+                  ? 0
+                  : phoneFooterHeight(context, app),
+            ),
+            child: _desktopLibrary(visible, width, connected: connected),
+          ),
+        ),
+      );
+    }
+    if (isDesktop) {
       return _desktopLibrary(visible, width, connected: connected);
     }
     final selected = _selections[filter] ?? visible.firstOrNull?.key;
@@ -673,6 +739,7 @@ class _LibraryPageState extends State<_LibraryPage>
         saved != null && (saved.isEmpty || groups.any((g) => g.key == saved))
         ? saved
         : groups.firstOrNull?.key;
+    final phone = phoneLayout(context);
     final small = MediaQuery.sizeOf(context).height < 620;
     final syncLabel = cloud ? '刷新云盘' : '同步资料库';
     return Material(
@@ -681,7 +748,12 @@ class _LibraryPageState extends State<_LibraryPage>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: EdgeInsets.fromLTRB(13, small ? 2 : 16, 18, small ? 2 : 8),
+            padding: EdgeInsets.fromLTRB(
+              phone ? 10 : 13,
+              small ? 2 : 16,
+              phone ? 14 : 18,
+              small ? 2 : 8,
+            ),
             child: Row(
               children: [
                 for (final source in _LibrarySource.values)
@@ -699,7 +771,7 @@ class _LibraryPageState extends State<_LibraryPage>
                         semanticLabel: '歌单排序',
                       ),
                       position: PopupMenuPosition.under,
-                      color: const Color(0xff202024),
+                      color: _recordMenus ? null : const Color(0xff202024),
                       onSelected: (value) {
                         if (value == _sortByTitle) return;
                         setState(() {
@@ -742,7 +814,12 @@ class _LibraryPageState extends State<_LibraryPage>
           if (!cloud && _failure != null && groups.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 28),
-              child: _Notice(_failure!, action: '重试', onAction: _refresh),
+              child: _Notice(
+                _failure!,
+                action: '重试',
+                onAction: _refresh,
+                inline: phone && small,
+              ),
             ),
           Expanded(
             child: AnimatedSwitcher(
@@ -788,6 +865,31 @@ class _LibraryPageState extends State<_LibraryPage>
                         _playRevision++;
                         _selections[filter] = key;
                       },
+                      onReturnSlot: !phone || _detail == null
+                          ? null
+                          : (context) {
+                              // The device may rotate or gain a mini player under
+                              // the detail. Collapse into the current shelf slot.
+                              final slot = context.findRenderObject();
+                              final root = _root.currentContext
+                                  ?.findRenderObject();
+                              if (!mounted ||
+                                  _detail == null ||
+                                  slot is! RenderBox ||
+                                  root is! RenderBox ||
+                                  !slot.hasSize) {
+                                return;
+                              }
+                              final rect =
+                                  slot.localToGlobal(
+                                    Offset.zero,
+                                    ancestor: root,
+                                  ) &
+                                  slot.size;
+                              if (_sourceRect != rect) {
+                                setState(() => _sourceRect = rect);
+                              }
+                            },
                       onPlay: _inlinePlay,
                       onOpen: (group, origin, color) =>
                           _open(group: group, origin: origin, surface: color),
@@ -803,7 +905,9 @@ class _LibraryPageState extends State<_LibraryPage>
     final selected = _filter == source;
     return TweenAnimationBuilder<double>(
       tween: Tween(end: selected ? 1 : 0),
-      duration: const Duration(milliseconds: 240),
+      duration: phoneLayout(context) && MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 240),
       curve: _pageEase,
       builder: (context, p, _) {
         final color = Color.lerp(muted, ink, p)!;

@@ -172,7 +172,7 @@ extension _StudioProjectRenderWork on _StudioProjects {
     final layout = _StudioRenderLayout(project, args);
     final active = layout.active;
     final assets = _studioIndex(project['assets'], 'assets');
-    final prepared = <String, String>{};
+    final prepared = <(String, _LegacyImport?), String>{};
     final converted = <String, ({String path, int frames})>{};
     final tracks = <Json>[];
     final stemIds = <String>[];
@@ -238,7 +238,9 @@ extension _StudioProjectRenderWork on _StudioProjects {
           if (end <= first) continue;
           final asset = assets[clip['asset_id']]!;
           final ref = _studioRelative(asset['path']);
-          var source = prepared[ref];
+          final legacy = _legacyImport(data, asset);
+          final sourceKey = (ref, legacy);
+          var source = prepared[sourceKey];
           if (source == null) {
             final file = await _lookupFile(data, ref);
             if (file == null) {
@@ -250,10 +252,11 @@ extension _StudioProjectRenderWork on _StudioProjects {
                 'input': source,
                 'request_id': request,
                 'mode': 'trim',
+                'legacy_import': ?legacy,
               });
               source = (await _stageProjectWave(pcm, root, work)).path;
             }
-            prepared[ref] = source;
+            prepared[sourceKey] = source;
           }
           var offset = _studioInt(
             clip['source_start_frame'],
@@ -284,6 +287,7 @@ extension _StudioProjectRenderWork on _StudioProjects {
             );
             final key = _studioCanonical([
               ref,
+              if (legacy != null) [legacy.frames, legacy.rate, legacy.channels],
               offset,
               count,
               speed,
@@ -461,7 +465,7 @@ extension _StudioProjectRenderWork on _StudioProjects {
     final file = File(_studioText(receipt['path'], 'path'));
     final expected = await root.resolveSymbolicLinks();
     final actual = await file.resolveSymbolicLinks();
-    if (!actual.startsWith('$expected/') ||
+    if (!actual.startsWith('$expected${Platform.pathSeparator}') ||
         !actual.toLowerCase().endsWith('.wav')) {
       throw const _StudioIssue('invalid_artifact_path', '音频中间文件的位置无效。');
     }
@@ -1389,7 +1393,7 @@ class _ProjectRenderTrack {
       }
       final enabled = !_studioBool(fx['bypass'] ?? false, 'bypass');
       final unit = _ProjectEffect(fx, rate, channels, enabled: enabled);
-      unit.bindAutomation(envelopes);
+      unit.bindAutomation(envelopes, enabled: enabled);
       if (enabled) {
         if (unit.kind == 'stereo' && channels != 2) {
           throw const _StudioIssue(
@@ -1613,9 +1617,6 @@ class _ProjectEffect {
         high,
       );
     }
-    if (enabled && kind == 'delay') {
-      delayLine = Float32List((rate * 2 + 1) * channels);
-    }
     if (enabled && kind == 'reverb') {
       for (final ms in [29, 37, 43, 53]) {
         final offsets = [
@@ -1653,7 +1654,10 @@ class _ProjectEffect {
   int delay = 1, lookahead = 0;
   bool get hasLookahead => kind == 'limiter';
 
-  void bindAutomation(Map<String, _ProjectEnvelope> envelopes) {
+  void bindAutomation(
+    Map<String, _ProjectEnvelope> envelopes, {
+    required bool enabled,
+  }) {
     for (final entry in bounds.entries) {
       final (low, high) = entry.value;
       final lane = envelopes['fx.$id.${entry.key}'];
@@ -1669,6 +1673,15 @@ class _ProjectEffect {
       _studioInvalid('effect.mix', '效果自动化超出范围');
     }
     mixLane = wetLane;
+    if (enabled && kind == 'delay') {
+      var longest = parameters['delay_seconds']!;
+      if (lanes['delay_seconds'] case final lane?) {
+        for (final point in lane.points) {
+          longest = math.max(longest, point.value);
+        }
+      }
+      delayLine = Float32List(((longest * rate).round() + 1) * channels);
+    }
   }
 
   void process(Float64List samples, int at, int count, Float64List? detector) {

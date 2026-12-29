@@ -7,6 +7,8 @@ class _QueueShelf extends StatefulWidget {
     required this.slots,
     required this.onList,
     required this.roomPlayback,
+    this.fullScreen = false,
+    this.lift,
     this.heroTag,
     this.focusNode,
   });
@@ -14,7 +16,8 @@ class _QueueShelf extends StatefulWidget {
   final Pipo app;
   final _QueueSlots slots;
   final VoidCallback onList;
-  final bool roomPlayback;
+  final bool roomPlayback, fullScreen;
+  final Animation<double>? lift;
   final String? heroTag;
   final FocusNode? focusNode;
 
@@ -27,6 +30,7 @@ class _QueueShelfState extends State<_QueueShelf>
   late int _previousPlayingIndex;
   late final AnimationController _position;
   late final AnimationController _opening;
+  Animation<double>? _catalogueMotion;
   int? _openIndex, _centering;
   bool _dragging = false, _selecting = false;
   int _operation = 0;
@@ -35,6 +39,8 @@ class _QueueShelfState extends State<_QueueShelf>
   Size _stageSize = Size.zero;
   final _scene = _ShelfScene();
   final _rackKey = GlobalKey();
+  DiscCatalogMotion? _catalog;
+  bool get _fan => _macPlayer || phoneLayout(context);
   late final _menu = DiscMenuLayer(context, queue: true);
   Object? _sceneKey;
   (Size, int, int)? _textureWindow;
@@ -54,6 +60,8 @@ class _QueueShelfState extends State<_QueueShelf>
   Pipo get _app => widget.app;
   int get _last => math.max(0, widget.slots.tracks.length - 1);
   int get _focus => _position.value.round().clamp(0, _last);
+  bool get _transitioning =>
+      _catalogueMotion != null && !_catalogueMotion!.isCompleted;
 
   @override
   void initState() {
@@ -70,8 +78,37 @@ class _QueueShelfState extends State<_QueueShelf>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_fan) {
+      _catalog ??= DiscCatalogMotion(_position, () => _last);
+      if (MediaQuery.disableAnimationsOf(context)) _catalog!.reset();
+    }
+    _bindMotion();
+  }
+
+  void _bindMotion() {
+    final motion = widget.fullScreen
+        ? widget.lift ?? ModalRoute.of(context)?.animation
+        : null;
+    if (_catalogueMotion == motion) return;
+    _catalogueMotion?.removeStatusListener(_motionStatus);
+    _catalogueMotion = motion;
+    _catalogueMotion?.addStatusListener(_motionStatus);
+  }
+
+  void _motionStatus(AnimationStatus status) {
+    // Refresh hit testing and resting sway only at the route boundaries.
+    if (mounted) setState(() {});
+  }
+
+  @override
   void didUpdateWidget(covariant _QueueShelf oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.lift != widget.lift ||
+        oldWidget.fullScreen != widget.fullScreen) {
+      _bindMotion();
+    }
     final changed = !identical(oldWidget.slots, widget.slots);
     if (!changed && _previousPlayingIndex == _app.index) return;
     if (!changed) {
@@ -116,6 +153,7 @@ class _QueueShelfState extends State<_QueueShelf>
       _openIndex = opened >= 0 ? opened : null;
       if (_openIndex == null) _opening.value = 0;
       _position.value = retained.clamp(0, _last).toDouble();
+      _catalog?.reset();
     }
     final playing = widget.slots.keyIfPresent(_app.index);
     if (_canFollow &&
@@ -130,11 +168,13 @@ class _QueueShelfState extends State<_QueueShelf>
       !_menu.presenting &&
       !_selecting &&
       !_dragging &&
+      _catalog?.value != true &&
       !_position.isAnimating &&
-      (_macPlayer || _opening.value == 0);
+      (_fan || _opening.value == 0);
 
   void _updateFocus() {
     if (!mounted) return;
+    if (_catalog != null) return;
     final index = _focus;
     final tint = !_dragging && !_position.isAnimating
         ? _textures[widget.slots.tracks.elementAtOrNull(index)?.cover]?.tint
@@ -219,6 +259,8 @@ class _QueueShelfState extends State<_QueueShelf>
 
   @override
   void dispose() {
+    _catalogueMotion?.removeStatusListener(_motionStatus);
+    _catalog?.dispose();
     _menu.dispose();
     for (final url in _streams.keys.toList()) {
       _dropTexture(url);
@@ -250,20 +292,20 @@ class _QueueShelfState extends State<_QueueShelf>
     bool open = false,
     double? speed,
   }) async {
-    if (_macPlayer) open = true;
+    if (_fan) open = true;
     final index = destination.clamp(0, _last);
     final target = index.toDouble();
     final operation = ++_operation;
     final key = widget.slots.keyIfPresent(index);
     if (key == null) return;
-    if (!_macPlayer && (!open || _openIndex != index)) _closeSleeve();
+    if (!_fan && (!open || _openIndex != index)) _closeSleeve();
     _centering = open ? index : null;
     final distance = (target - _position.value).abs();
     final disabled = MediaQuery.disableAnimationsOf(context);
     try {
       if (disabled || distance < .001) {
         _position.value = target;
-      } else if (_macPlayer) {
+      } else if (_fan) {
         await DiscFan.centerOn(_position, index).orCancel;
       } else if (speed case final velocity?) {
         const spring = SpringDescription(
@@ -303,7 +345,7 @@ class _QueueShelfState extends State<_QueueShelf>
         return;
       }
       _openIndex = index;
-      if (!disabled && !_macPlayer) {
+      if (!disabled && !_fan) {
         await _opening
             .animateTo(
               1,
@@ -318,6 +360,7 @@ class _QueueShelfState extends State<_QueueShelf>
       _updateFocus();
     } on TickerCanceled {
       // A newer gesture took ownership of the rack.
+      if (_operation == operation) _centering = null;
     }
   }
 
@@ -362,7 +405,8 @@ class _QueueShelfState extends State<_QueueShelf>
 
   void _selectOrPlay(int index) {
     if (_selecting || _dragging) return;
-    if ((_macPlayer
+    if (widget.fullScreen ||
+        (_fan
             ? (_position.value - index).abs() < .04
             : _openIndex == index && _opening.value > .5) ||
         _centering == index) {
@@ -372,37 +416,74 @@ class _QueueShelfState extends State<_QueueShelf>
     }
   }
 
+  Future<void> _collapseToPlayer({VoidCallback? onCentered}) async {
+    if (_selecting || _app.page != PageId.queue) return;
+    if (_app.current == null || widget.slots.keyIfPresent(_app.index) == null) {
+      _app.back();
+      return;
+    }
+    // Browsing never changes playback. Bring the playing occurrence back
+    // into the centre before popping, without toggling a paused track.
+    setState(() => _selecting = true);
+    try {
+      await _center(_app.index);
+      if (!mounted || _app.page != PageId.queue) return;
+      // A natural track change can land during the short centring animation.
+      if (_app.index >= 0 && _app.index <= _last) {
+        _position.value = _app.index.toDouble();
+      }
+      await WidgetsBinding.instance.endOfFrame;
+      if (mounted && _app.page == PageId.queue) {
+        (onCentered ?? _app.back)();
+      }
+    } finally {
+      if (mounted) setState(() => _selecting = false);
+    }
+  }
+
   Future<void> _play(int index, {bool togglePlaying = false}) async {
-    if (_selecting) return;
+    if (_selecting || _transitioning) return;
     final app = _app;
+    // The engine can publish a new queue one frame before the shelf rebuilds.
+    if (!identical(widget.slots.tracks, app.queue)) return;
     final key = widget.slots.keyIfPresent(index);
-    if (key == null) return;
+    final identity = app.queueItemIdentity(index);
+    if (key == null || identity == null) return;
+    bool stillSelected() =>
+        mounted &&
+        widget.slots.keyIfPresent(index) == key &&
+        app.queueItemIdentity(index) == identity;
     if (togglePlaying && index == app.index && app.playing) {
-      await app.toggle();
+      await app.setPlaying(false);
       return;
     }
     setState(() => _selecting = true);
     try {
       await _center(index, open: true);
-      if (!mounted || widget.slots.keyIfPresent(index) != key) return;
+      if (!mounted || !stillSelected()) return;
       final transfer = _queueTransition(context);
       if (transfer != null) {
         await WidgetsBinding.instance.endOfFrame;
-        if (!mounted || widget.slots.keyIfPresent(index) != key) return;
+        if (!stillSelected()) return;
+        // A full-window queue has a real matching Hero in the player. Only
+        // the compact panel needs a separate overlay above the navigator.
         await transfer.play(
           app,
           index,
-          _queueOrigin(_rackKey.currentContext),
+          widget.fullScreen ? null : _queueOrigin(_rackKey.currentContext),
           fromDisc: true,
         );
         return;
       }
       if (index == app.index) {
-        if (!app.playing) await app.toggle();
+        if (!app.playing) await app.setPlaying(true);
       } else {
         await app.jump(index);
       }
-      if (mounted && app.page == PageId.queue && app.current?.key == key.$1) {
+      if (stillSelected() &&
+          app.page == PageId.queue &&
+          app.index == index &&
+          app.current?.key == key.$1) {
         app.back();
         app.go(PageId.player);
       }
@@ -418,8 +499,8 @@ class _QueueShelfState extends State<_QueueShelf>
     final index = _focus;
     final track = queue.elementAtOrNull(index);
     final current = track != null && index == app.index;
-    final stage = _macPlayer
-        ? _desktopShelf(queue, index, track, current)
+    final stage = _fan
+        ? _desktopShelf(queue)
         : AnimatedContainer(
             duration: const Duration(milliseconds: 600),
             decoration: BoxDecoration(
@@ -450,6 +531,30 @@ class _QueueShelfState extends State<_QueueShelf>
               ],
             ),
           );
+    if (phoneLayout(context) && widget.fullScreen) {
+      final index = context
+          .findAncestorStateOfType<_QueuePageState>()!
+          ._indexVisible;
+      return ListenableBuilder(
+        listenable: Listenable.merge([_catalog!.selection, index]),
+        child: stage,
+        builder: (_, child) {
+          // The page also observes this pop and may already have hidden
+          // the index by the time this callback runs. Consume it only once.
+          final returnToTrack =
+              !index.value && _catalog!.selection.value != _app.index;
+          return PopScope<void>(
+            canPop: !_selecting && !returnToTrack,
+            onPopInvokedWithResult: (popped, _) {
+              if (!popped && !_selecting && returnToTrack) {
+                unawaited(_collapseToPlayer());
+              }
+            },
+            child: child!,
+          );
+        },
+      );
+    }
     if (!_macPlayer || track == null) return stage;
     return CallbackShortcuts(
       bindings: {
@@ -458,14 +563,18 @@ class _QueueShelfState extends State<_QueueShelf>
           LogicalKeyboardKey.arrowLeft,
         ])
           SingleActivator(key): () {
-            if (!_selecting) unawaited(_center((_centering ?? _focus) - 1));
+            if (!_selecting && !_transitioning) {
+              unawaited(_center((_centering ?? _focus) - 1));
+            }
           },
         for (final key in [
           LogicalKeyboardKey.arrowDown,
           LogicalKeyboardKey.arrowRight,
         ])
           SingleActivator(key): () {
-            if (!_selecting) unawaited(_center((_centering ?? _focus) + 1));
+            if (!_selecting && !_transitioning) {
+              unawaited(_center((_centering ?? _focus) + 1));
+            }
           },
       },
       child: Focus(
@@ -485,9 +594,12 @@ class _QueueShelfState extends State<_QueueShelf>
     );
   }
 
-  Future<void> _discActions(int index) async {
+  Future<void> _discActions(int index, {List<Track>? displayedQueue}) async {
     if (_selecting) return;
     final slots = widget.slots;
+    if (displayedQueue != null && !identical(displayedQueue, slots.tracks)) {
+      return;
+    }
     final track = slots.tracks.elementAtOrNull(index);
     if (track == null) return;
     await _center(index);
@@ -495,6 +607,7 @@ class _QueueShelfState extends State<_QueueShelf>
         _selecting ||
         _focus != index ||
         !identical(widget.slots, slots) ||
+        (displayedQueue != null && !identical(_app.queue, displayedQueue)) ||
         ModalRoute.isCurrentOf(context) != true) {
       return;
     }
@@ -518,12 +631,22 @@ class _QueueShelfState extends State<_QueueShelf>
     );
   }
 
-  Widget _desktopShelf(
-    List<Track> queue,
-    int index,
-    Track? track,
-    bool current,
-  ) {
+  Widget _desktopShelf(List<Track> queue) {
+    final catalog = _catalog!;
+    final full = widget.fullScreen;
+    final phone = phoneLayout(context);
+    final motion = _catalogueMotion;
+    final locked = _selecting || _transitioning;
+    Widget reveal(Widget child, double start, double end) {
+      if (motion == null) return child;
+      return FadeTransition(
+        opacity: motion.drive(
+          CurveTween(curve: Interval(start, end, curve: Curves.easeInOut)),
+        ),
+        child: child,
+      );
+    }
+
     final cover = _app.current?.cover ?? '';
     final surface =
         context
@@ -532,81 +655,160 @@ class _QueueShelfState extends State<_QueueShelf>
             .surface ??
         discStock;
     void choose(int target) {
-      if (!_selecting) unawaited(_center(target));
+      if (!locked) unawaited(_center(target));
+    }
+
+    Widget fitRack(Widget fan) {
+      if (!phone) return fan;
+      return LayoutBuilder(
+        builder: (context, bounds) {
+          final inset = _phoneRackInsets(context, bounds.biggest, full: full);
+          return Padding(padding: inset, child: fan);
+        },
+      );
+    }
+
+    // A phone queue shares one background across the fan, camera cutout
+    // and transport corners, including the second column in landscape.
+    Widget backdrop(Widget child) {
+      if (!phone || !full) return child;
+      final view = MediaQuery.sizeOf(context);
+      return OverflowBox(
+        alignment: Alignment.topLeft,
+        minWidth: view.width,
+        maxWidth: view.width,
+        minHeight: view.height,
+        maxHeight: view.height,
+        child: child,
+      );
     }
 
     return Stack(
       fit: StackFit.expand,
+      clipBehavior: phone && full ? Clip.none : Clip.hardEdge,
       children: [
-        if (track == null)
+        if (full && queue.isEmpty) backdrop(const ColoredBox(color: discStock)),
+        if (queue.isEmpty)
           const Center(
             child: Text('播放队列为空', style: TextStyle(color: discInk)),
           )
         else ...[
-          DiscCatalogBackground(
-            cover: cover.isEmpty ? track.cover : cover,
-            track: track,
-            surface: surface,
-            stock: Colors.transparent,
-          ),
-          Semantics(
-            container: true,
-            label: '3D唱片架',
-            value: '第${index + 1}张，共${queue.length}张',
-            customSemanticsActions: {
-              if (index > 0)
-                const CustomSemanticsAction(label: '上一张'): () =>
-                    _center(index - 1),
-              if (index < _last)
-                const CustomSemanticsAction(label: '下一张'): () =>
-                    _center(index + 1),
-              const CustomSemanticsAction(label: '播放这首歌'): () => _play(index),
+          ValueListenableBuilder<int>(
+            valueListenable: catalog.artwork,
+            builder: (_, index, _) {
+              final track = queue.elementAtOrNull(index);
+              return backdrop(
+                DiscCatalogBackground(
+                  cover: (phone || cover.isEmpty)
+                      ? track?.cover ?? cover
+                      : cover,
+                  track: track,
+                  surface: surface,
+                  stock: full ? discStock : Colors.transparent,
+                ),
+              );
             },
-            child: DiscFan(
-              menu: _menu,
-              position: _position,
-              tracks: queue,
-              focusKey: _rackKey,
-              busy: _selecting,
-              departure: _queueTransition(context)?._moving,
-              onTap: _selectOrPlay,
-              onMore: _discActions,
-              onSettle: choose,
+          ),
+          reveal(
+            ValueListenableBuilder<int>(
+              valueListenable: catalog.selection,
+              builder: (_, index, child) => Semantics(
+                container: true,
+                label: '3D唱片架',
+                value: '第${index + 1}张，共${queue.length}张',
+                customSemanticsActions: {
+                  if (index > 0)
+                    const CustomSemanticsAction(label: '上一张'): () =>
+                        _center(_focus - 1),
+                  if (index < _last)
+                    const CustomSemanticsAction(label: '下一张'): () =>
+                        _center(_focus + 1),
+                  const CustomSemanticsAction(label: '播放这首歌'): () =>
+                      _play(_focus),
+                },
+                child: child,
+              ),
+              child: fitRack(
+                DiscFan(
+                  menu: _menu,
+                  rushing: catalog,
+                  tracks: queue,
+                  focusKey: full ? null : _rackKey,
+                  focusHeroTag: full ? (track) => 'mini:${track.key}' : null,
+                  surface: surface,
+                  busy: locked,
+                  departure: full
+                      ? (widget.lift != null
+                            ? _queueTransition(context)?.previewing
+                            : null)
+                      : _queueTransition(context)?._moving,
+                  onTap: _selectOrPlay,
+                  onMore: _discActions,
+                  onSettle: choose,
+                ),
+              ),
             ),
+            .63,
+            1,
           ),
         ],
-        DiscCatalogOverlay(
-          track: track,
-          name: widget.roomPlayback ? '房间队列' : '播放队列',
-          index: index,
-          length: queue.length,
-          providers: [if (track != null) track.provider],
-          position: _position,
-          onChoose: choose,
-          onIndex: _selecting ? null : widget.onList,
-          beforeIndex: [
-            _PlayerButton(
-              '收起播放队列',
-              _app.back,
-              color: discInk,
-              icon: Icons.keyboard_arrow_down_rounded,
-              size: 36,
-              glyphSize: 24,
+        reveal(
+          Padding(
+            padding: full
+                ? phone
+                      ? MediaQuery.paddingOf(context).copyWith(bottom: 0)
+                      : const EdgeInsets.only(
+                          top: desktopTitleInset,
+                          bottom: 10,
+                        )
+                : EdgeInsets.zero,
+            child: ValueListenableBuilder<int>(
+              valueListenable: catalog.selection,
+              builder: (_, index, _) {
+                final track = queue.elementAtOrNull(index);
+                final current = track != null && index == _app.index;
+                return DiscCatalogOverlay(
+                  track: track,
+                  motion: catalog,
+                  name: widget.roomPlayback ? '房间队列' : '播放队列',
+                  index: index,
+                  length: queue.length,
+                  providers: [if (track != null) track.provider],
+                  onChoose: choose,
+                  onIndex: locked ? null : widget.onList,
+                  onMore: full && !locked && track != null
+                      ? (_) => _discActions(index, displayedQueue: queue)
+                      : null,
+                  beforeIndex: [
+                    _PlayerButton(
+                      '收起播放队列',
+                      full ? _collapseToPlayer : _app.back,
+                      color: discInk,
+                      glyph: full ? _Glyph.down : null,
+                      icon: full ? null : Icons.keyboard_arrow_down_rounded,
+                      size: 36,
+                      glyphSize: 24,
+                    ),
+                    if (current || track == null)
+                      const SizedBox(width: 36)
+                    else
+                      _PlayerButton(
+                        '播放',
+                        _selecting ? null : () => unawaited(_play(_focus)),
+                        color: discInk,
+                        glyph: _Glyph.play,
+                        size: 36,
+                        glyphSize: 22,
+                        loading: _selecting,
+                      ),
+                  ],
+                  afterIndex: widget.roomPlayback ? null : _PlaybackMode(_app),
+                );
+              },
             ),
-            if (current || track == null)
-              const SizedBox(width: 36)
-            else
-              _PlayerButton(
-                '播放',
-                _selecting ? null : () => unawaited(_play(index)),
-                color: discInk,
-                glyph: _Glyph.play,
-                size: 36,
-                glyphSize: 22,
-                loading: _selecting,
-              ),
-          ],
-          afterIndex: widget.roomPlayback ? null : _PlaybackMode(_app),
+          ),
+          .34,
+          .84,
         ),
       ],
     );

@@ -2,6 +2,15 @@ package app.pipo.nativeapp.data
 
 import android.content.Context
 import app.pipo.nativeapp.data.agent.task.AgentTaskCoordinator
+import app.pipo.nativeapp.data.agent.resolve.ArtistResolver
+import app.pipo.nativeapp.data.dj.DjMode
+import app.pipo.nativeapp.data.dj.station.DjChatMixRequest
+import app.pipo.nativeapp.data.dj.station.DjChatMixWorkbench
+import app.pipo.nativeapp.data.dj.station.DjStation
+import app.pipo.nativeapp.data.dj.station.DjStationBuilder
+import app.pipo.nativeapp.data.dj.station.DjStationScheduler
+import app.pipo.nativeapp.data.dj.station.DjSeamFeedbackStore
+import app.pipo.nativeapp.data.dj.station.DjStationStore
 import app.pipo.nativeapp.playback.PlaybackSessionClock
 
 /**
@@ -91,6 +100,9 @@ object PipoGraph {
     val audioFeaturesStore: AudioFeaturesStore
         get() = featuresStore ?: error("PipoGraph.installContext() must be called before audioFeaturesStore")
 
+    /** 智能切歌的结构/人声缓存（纯内存，Rust 侧另有磁盘缓存）。 */
+    val trackStructureStore: TrackStructureStore = TrackStructureStore()
+
     val behaviorLog: BehaviorLog
         get() = behaviorLogger ?: error("PipoGraph.installContext() must be called before behaviorLog")
 
@@ -114,7 +126,7 @@ object PipoGraph {
         get() = recFeedbackLog ?: error("PipoGraph.installContext() must be called before recommendationFeedbackLog")
 
     val libraryAnalyzer: LibraryAnalysis
-        get() = libraryAnalysis ?: LibraryAnalysis(repository, audioFeaturesStore)
+        get() = libraryAnalysis ?: LibraryAnalysis(repository, audioFeaturesStore, trackStructureStore)
             .also { libraryAnalysis = it }
 
     val library: LibraryLoader
@@ -135,6 +147,76 @@ object PipoGraph {
         get() = distillCoord ?: synchronized(this) {
             distillCoord ?: DistillCoordinator(distillEngine).also { distillCoord = it }
         }
+
+    @Volatile
+    private var djStationStore: DjStationStore? = null
+
+    /** DJ 电台（串烧）的持久 owner：UI 读卡片，播放服务读冻结的接缝计划。 */
+    val djStations: DjStationStore
+        get() = djStationStore ?: error("PipoGraph.installContext() must be called before djStations")
+
+    val djStationBuilder: DjStationBuilder
+        get() = DjStationBuilder(checkNotNull(applicationContext), repository)
+
+    internal val djChatMixWorkbench: DjChatMixWorkbench by lazy {
+        DjChatMixWorkbench(checkNotNull(applicationContext), djStations)
+    }
+
+    val musicStudio: app.pipo.nativeapp.data.studio.MusicStudioClient by lazy {
+        app.pipo.nativeapp.data.studio.MusicStudioClient(checkNotNull(applicationContext))
+    }
+
+    val studioChatSources: app.pipo.nativeapp.data.studio.StudioChatSources by lazy {
+        app.pipo.nativeapp.data.studio.StudioChatSources(checkNotNull(applicationContext), musicStudio)
+    }
+
+    internal val onlineMediaAnalyzer: app.pipo.nativeapp.data.studio.OnlineMediaAnalyzer by lazy {
+        app.pipo.nativeapp.data.studio.OnlineMediaAnalyzer(checkNotNull(applicationContext))
+    }
+
+    val studioMixtapes: app.pipo.nativeapp.data.studio.StudioMixtapeDelivery by lazy {
+        app.pipo.nativeapp.data.studio.StudioMixtapeDelivery(checkNotNull(applicationContext), musicStudio)
+    }
+
+    internal fun openMixtapeWorkbench(
+        requestId: String,
+        scene: String,
+        artist: String?,
+        queries: List<String>,
+        tracks: List<NativeTrack> = emptyList(),
+        mixBrief: String = "",
+        allowTrimIntro: Boolean = true,
+        allowTrimOutro: Boolean = true,
+        goals: List<app.pipo.nativeapp.data.dj.station.DjMixGoal> = emptyList(),
+        allowUnmixed: Boolean = true,
+        requestedTrackCount: Int? = null,
+        requiredTrackIds: List<String> = emptyList(),
+    ): DjStation? {
+        val canonicalArtist = artist?.trim()?.take(80)?.takeIf { it.isNotEmpty() }?.let {
+            ArtistResolver(emptyList()).resolve(it).canonical
+        }
+        val request = DjChatMixRequest(
+            scene = scene.trim().take(80).ifBlank { "按我的口味" },
+            artist = canonicalArtist,
+            queries = queries.map { it.trim().take(100) }.filter { it.isNotEmpty() }.distinct().take(8),
+            tracks = tracks.distinctBy { it.id }.take(DjStationScheduler.MAX_CHAT_MIX_TRACKS),
+            mixBrief = mixBrief.trim().take(1_000),
+            allowTrimIntro = allowTrimIntro,
+            allowTrimOutro = allowTrimOutro,
+            goals = goals,
+            allowUnmixed = allowUnmixed,
+            requestedTrackCount = requestedTrackCount,
+            requiredTrackIds = requiredTrackIds,
+        )
+        return DjStationScheduler.openChatWorkbench(requestId, request)
+    }
+
+    @Volatile
+    private var djSeamFeedbackStore: DjSeamFeedbackStore? = null
+
+    /** Mixtape 接缝级听众反馈（跳过 / 听完）的持久 owner：播放服务写，电台构建器选歌时读。 */
+    val djSeamFeedback: DjSeamFeedbackStore
+        get() = djSeamFeedbackStore ?: error("PipoGraph.installContext() must be called before djSeamFeedback")
 
     /** 低成本本地偏好 delta：从 BehaviorLog 推导最近口味，不走 AI / 网络。 */
     val behaviorPreference: BehaviorPreferenceEngine
@@ -176,6 +258,7 @@ object PipoGraph {
         val app = context.applicationContext
         applicationContext = app
         PlaybackSessionClock.installContext(app)
+        DjMode.installContext(app)
         if (!::homeRecommendationStore.isInitialized) homeRecommendationStore = HomeRecommendationStore(app)
         if (agentTaskCoordinator == null) agentTaskCoordinator = AgentTaskCoordinator(app)
         if (profileStore == null) profileStore = TasteProfileStore(app)
@@ -186,7 +269,14 @@ object PipoGraph {
         if (memory == null) memory = PetMemory(app)
         if (unifiedTaste == null) unifiedTaste = UserTasteStore(app)
         if (recLog == null) recLog = RecommendationLog(app)
-        if (recFeedbackLog == null) recFeedbackLog = RecommendationFeedbackLog(app)
+        if (recFeedbackLog == null) recFeedbackLog = RecommendationFeedbackLog(app) {
+            HomeRecommendationStore.accountKey(
+                repository.account.value?.userId,
+                HomeRecommendationStore.qqAccountId(music.qqTransport.connection.value),
+            )
+        }
         if (embedStore == null) embedStore = EmbeddingStore(app)
+        if (djStationStore == null) djStationStore = DjStationStore(app)
+        if (djSeamFeedbackStore == null) djSeamFeedbackStore = DjSeamFeedbackStore(java.io.File(app.filesDir, "dj"))
     }
 }

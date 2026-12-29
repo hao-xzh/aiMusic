@@ -10,6 +10,8 @@ package app.pipo.nativeapp.data
  */
 object SemanticRecall {
 
+    internal const val HIT_LIMIT = 180
+    internal const val BROAD_HIT_LIMIT = 90
     private val STOPWORDS = setOf("来点", "听听", "想听", "不要", "一点", "some", "music", "song", "any")
 
     /**
@@ -29,8 +31,15 @@ object SemanticRecall {
             if (vectorHits.isNotEmpty()) return vectorHits
         }
 
-        // fallback：lexical
-        val terms = buildQueryTerms(intent, query)
+        return recallLexical(intent, library, profiles, buildQueryTerms(intent, query))
+    }
+
+    internal fun recallLexical(
+        intent: PetIntent,
+        library: List<NativeTrack>,
+        profiles: Map<String, TrackSemanticProfile>,
+        terms: List<String>,
+    ): List<TagRecall.Hit> {
         if (terms.isEmpty()) return emptyList()
         val out = ArrayList<TagRecall.Hit>()
         for (track in library) {
@@ -44,7 +53,7 @@ object SemanticRecall {
             if (score > 0.08) out.add(TagRecall.Hit(track, kotlin.math.min(1.2, score)))
         }
         out.sortByDescending { it.score }
-        return out.take(180)
+        return out.take(HIT_LIMIT)
     }
 
     /**
@@ -52,7 +61,7 @@ object SemanticRecall {
      *   - 阈值 0.55：低于这个相关度太弱，宁可空也别污染候选池
      *   - 分数线性映射到 [0.6, 1.4]，比 lexical 上限 1.2 略高，让 ranker 自然偏向向量结果
      */
-    private fun recallByVector(
+    internal fun recallByVector(
         intent: PetIntent,
         library: List<NativeTrack>,
         profiles: Map<String, TrackSemanticProfile>,
@@ -71,7 +80,7 @@ object SemanticRecall {
             out.add(TagRecall.Hit(track, score.toDouble()))
         }
         out.sortByDescending { it.score }
-        return out.take(180)
+        return out.take(HIT_LIMIT)
     }
 
     private const val VECTOR_THRESHOLD = 0.55f
@@ -81,6 +90,13 @@ object SemanticRecall {
         intent: PetIntent,
         library: List<NativeTrack>,
         profiles: Map<String, TrackSemanticProfile>,
+    ): List<TagRecall.Hit> = recallBroad(intent, library, profiles, java.util.Random())
+
+    internal fun recallBroad(
+        intent: PetIntent,
+        library: List<NativeTrack>,
+        profiles: Map<String, TrackSemanticProfile>,
+        rnd: java.util.Random,
     ): List<TagRecall.Hit> {
         val needs = intent.softQualityWords.isNotEmpty() ||
             intent.refStyles.isNotEmpty() ||
@@ -96,7 +112,6 @@ object SemanticRecall {
         if (!needs) return emptyList()
 
         val out = ArrayList<TagRecall.Hit>()
-        val rnd = java.util.Random()
         for (track in library) {
             val profile = profiles[track.id] ?: continue
             if (!TagRecall.passesHardConstraints(profile, intent)) continue
@@ -107,7 +122,7 @@ object SemanticRecall {
             out.add(TagRecall.Hit(track, 0.18 + completeness + rnd.nextDouble() * 0.08))
         }
         out.sortByDescending { it.score }
-        return out.take(90)
+        return out.take(BROAD_HIT_LIMIT)
     }
 
     private fun semanticTerms(profile: TrackSemanticProfile): List<String> {
@@ -119,7 +134,7 @@ object SemanticRecall {
             .filter { it.isNotBlank() }
     }
 
-    private fun buildQueryTerms(intent: PetIntent, query: String): List<String> {
+    internal fun buildQueryTerms(intent: PetIntent, query: String): List<String> {
         val raw = (listOf(query) +
             intent.hardGenres + intent.hardSubGenres + intent.hardRegions +
             intent.hardLanguages + intent.hardVocalTypes +

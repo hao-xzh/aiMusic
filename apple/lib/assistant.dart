@@ -21,6 +21,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'apple_music.dart';
 import 'bridge.dart';
 import 'core.dart';
+import 'desktop_artwork.dart';
 import 'desktop_hint.dart';
 import 'entry/user_facts.dart' show entryFactsPreferenceKey, entryUserFacts;
 import 'music_selection.dart';

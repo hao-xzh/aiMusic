@@ -1,11 +1,16 @@
 package app.pipo.nativeapp.ui
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,74 +29,14 @@ import androidx.compose.ui.unit.sp
 import app.pipo.nativeapp.data.*
 import app.pipo.nativeapp.data.library.PendingLibraryMatch
 import app.pipo.nativeapp.data.library.UnifiedLibraryState
-import app.pipo.nativeapp.data.library.UnifiedMusicLibrary
 import app.pipo.nativeapp.data.library.UnifiedPlaylist
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
-internal fun LazyListScope.unifiedLibraryItems(
-    state: UnifiedLibraryState,
-    sourceFilter: String?,
-    neteaseConnected: Boolean,
-    qqConnected: Boolean,
-    onOpen: (String) -> Unit,
-    onRefresh: () -> Unit,
-    onLogin: () -> Unit,
-) {
-    val playlists = state.playlists.filter { playlist -> sourceFilter == null || playlist.bindings.any { it.providerId == sourceFilter } }
-    val notices = state.errors.filter { (key, _) ->
-        sourceFilter == null || key == sourceFilter || key in setOf("automatic", "library") || state.playlists.any { playlist ->
-            playlist.bindings.any { binding -> binding.key == key && binding.providerId == sourceFilter }
-        }
-    }
-    notices.forEach { (key, message) ->
-        val provider = state.playlists.asSequence().flatMap { it.bindings.asSequence() }
-            .firstOrNull { it.key == key }?.providerId ?: key
-        item(key = "library-notice:$key", contentType = "library-notice") {
-            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("${if (provider in setOf("automatic", "library")) "资料库" else MusicProviders.label(provider)}：$message", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = onRefresh, enabled = !state.syncing) { Text("重试") }
-            }
-        }
-    }
-    if (playlists.isEmpty() && !state.syncing && notices.isEmpty()) {
-        val connected = when (sourceFilter) {
-            MusicProviders.NETEASE -> neteaseConnected
-            MusicProviders.QQ -> qqConnected
-            else -> neteaseConnected || qqConnected
-        }
-        item(key = "library-empty", contentType = "library-notice") {
-            if (connected) BrowseNotice("暂无歌单")
-            else BrowseNotice("连接音乐账号后查看歌单。", "连接账号", onLogin)
-        }
-    }
-    // 每个歌单独立复用、测量，避免把整个资料库当成一个不可回收的长列表项。
-    items(playlists, key = { "library-playlist:${it.id}" }, contentType = { "library-playlist" }) { playlist ->
-        UnifiedPlaylistRow(playlist, state.playlistErrors[playlist.id].orEmpty().isNotEmpty()) { onOpen(playlist.id) }
-    }
-}
-
-@Composable
-private fun UnifiedPlaylistRow(playlist: UnifiedPlaylist, needsRetry: Boolean, onOpen: () -> Unit) {
-    val sourceText = playlist.bindings.map { MusicProviders.label(it.providerId) }.distinct().joinToString(" · ")
-    val coverUrl = playlist.bindings.firstNotNullOfOrNull { it.coverUrl?.takeIf(String::isNotBlank) }
-        ?: playlist.tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
-    val countText = when {
-        playlist.tracks.isNotEmpty() -> "${playlist.tracks.size} 首"
-        playlist.bindings.size == 1 -> "${playlist.bindings.single().trackCount} 首"
-        playlist.bindings.any { it.trackCount > 0 } -> "点击查看"
-        else -> "0 首"
-    }
-    Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable(onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
-        BrowseArtwork(coverUrl, Modifier.size(48.dp))
-        Column(Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 6.dp)) {
-            Text(playlist.name, color = BrowseInk, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("$sourceText · $countText" + if (needsRetry) " · 待重试" else "", color = BrowseMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Icon(Icons.Rounded.ChevronRight, "打开歌单", tint = BrowseMuted)
-    }
-}
+internal fun unifiedPlaylistCoverUrl(playlist: UnifiedPlaylist?): String? =
+    playlist?.bindings?.firstNotNullOfOrNull { it.coverUrl?.takeIf(String::isNotBlank) }
+        ?: playlist?.tracks?.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
 
 @Composable
 internal fun UnifiedPlaylistDetail(
@@ -101,32 +46,50 @@ internal fun UnifiedPlaylistDetail(
     onBack: () -> Unit,
     onPlay: (List<NativeTrack>) -> Unit,
     onMore: (NativeTrack) -> Unit,
+    active: Boolean,
+    motion: BrowseOverlayMotion,
+    sharedCover: BrowseCoverSource?,
+    origin: androidx.compose.ui.geometry.Rect?,
+    localCover: String?,
+    coverBusy: Boolean,
+    onCoverError: (String) -> Unit,
+    onCoverChange: (String, Uri?) -> Unit,
+    onBind: (() -> Unit)?,
+    onLightSurfaceChanged: (Boolean) -> Unit,
 ) {
     val library = PipoGraph.music.library
     val scope = rememberCoroutineScope()
-    var busy by remember(playlist?.id) { mutableStateOf(false) }
-    var message by remember(playlist?.id) { mutableStateOf<String?>(null) }
+    var busy by remember(state.accountKey, playlist?.id) { mutableStateOf(false) }
+    var message by remember(state.accountKey, playlist?.id) { mutableStateOf<String?>(null) }
     var menuOpen by remember(playlist?.id) { mutableStateOf(false) }
     var syncDetailsOpen by remember(playlist?.id) { mutableStateOf(false) }
+    val pickCover = key(state.accountKey, playlist?.id) {
+        rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri != null && active && playlist != null) onCoverChange(playlist.id, uri)
+        }
+    }
     fun perform(block: suspend () -> Unit) {
-        if (busy || playlist == null) return
+        if (!active || busy || playlist == null) return
         busy = true
         message = null
         scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { message = "歌单操作暂未完成，请稍后重试。" }
+            catch (e: Exception) { message = e.userMessage("操作失败，请稍后重试") }
             finally { busy = false }
         }
     }
     fun syncDetail() {
         perform {
-            val id = requireNotNull(playlist).id
-            library.sync(id)
+            val current = requireNotNull(playlist)
+            if (current.hasUnavailableBinding) library.refresh(force = true)
+            val id = current.id
+            library.sync(id, force = true)
             PipoGraph.distillCoordinator.ensureMixed(force = true)
         }
     }
-    LaunchedEffect(playlist?.id) {
+    LaunchedEffect(active, state.accountKey, playlist?.id) {
+        if (!active) return@LaunchedEffect
         val id = playlist?.id ?: return@LaunchedEffect
         // Keep the existing list visible while refreshing its remote contents in the background.
         busy = true
@@ -136,51 +99,85 @@ internal fun UnifiedPlaylistDetail(
             PipoGraph.distillCoordinator.ensureMixed()
         }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { message = "曲目暂未读取完成，请稍后重试。" }
+        catch (e: Exception) { message = e.userMessage("歌曲加载失败，请稍后重试") }
         finally { busy = false }
     }
     val tracks = playlist?.tracks.orEmpty()
-    val coverUrl = playlist?.bindings?.firstNotNullOfOrNull { it.coverUrl?.takeIf(String::isNotBlank) }
-        ?: tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
-    val pending = state.pendingMatches.filter { it.playlistId == playlist?.id }
+    val coverUrl = localCover ?: remember(playlist) { unifiedPlaylistCoverUrl(playlist) }
+    val pending = remember(state.pendingMatches, playlist?.id) {
+        state.pendingMatches.filter { it.playlistId == playlist?.id }
+    }
     val syncErrors = state.playlistErrors[playlist?.id].orEmpty()
-    Box(Modifier.fillMaxSize().background(BrowseBackground)) {
-        PlaylistDetailBackdrop(coverUrl, useCoverEdgeColors(coverUrl), coverUrl != null, 420.dp, 0f, darkSurface = true)
-        Box(Modifier.fillMaxSize().background(BrowseBackground.copy(alpha = 0.25f)))
-        LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(start = 22.dp, end = 22.dp, bottom = 22.dp + LocalBrowseBottomInset.current)) {
-            item {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = BrowseInk) }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Rounded.MoreVert, "歌单操作", tint = BrowseInk) }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            DropdownMenuItem(text = { Text("刷新曲目") }, enabled = !busy, onClick = { menuOpen = false; syncDetail() })
-                            DropdownMenuItem(text = { Text("同步详情") }, onClick = { menuOpen = false; syncDetailsOpen = true })
+    val pendingWrites = playlist?.pendingWriteCount ?: 0
+    val providers = remember(playlist?.bindings) { playlist?.bindings?.map { it.providerId }?.distinct().orEmpty() }
+    LibraryPlaylistPage(
+        coverUrl, sharedCover, origin, motion, onLightSurfaceChanged,
+        name = playlist?.name ?: "歌单",
+        providers = providers,
+        count = if (tracks.isEmpty() && busy) "正在加载…" else "${tracks.size} 首歌曲",
+        canPlay = tracks.isNotEmpty(),
+        play = { onPlay(tracks) },
+        showEmpty = tracks.isEmpty() && !busy && message == null && syncErrors.isEmpty() && coverUrl.isNullOrBlank(),
+        toolbar = {
+            PipoIconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = Color.White)
+            }
+            Box {
+                PipoIconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Rounded.MoreVert, "歌单操作", tint = Color.White)
+                }
+                DropdownMenu(expanded = active && menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (playlist != null) {
+                        DropdownMenuItem(text = { Text("自定义封面") }, enabled = !coverBusy, onClick = {
+                            menuOpen = false
+                            try {
+                                pickCover.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            } catch (_: ActivityNotFoundException) {
+                                onCoverError("无法打开系统图片选择器")
+                            }
+                        })
+                        if (localCover != null) {
+                            DropdownMenuItem(text = { Text("恢复原封面") }, enabled = !coverBusy, onClick = {
+                                menuOpen = false
+                                onCoverChange(playlist.id, null)
+                            })
                         }
                     }
-                }
-                Spacer(Modifier.height(200.dp))
-                Text(playlist?.name ?: "歌单", color = BrowseInk, fontSize = 34.sp, lineHeight = 42.sp, modifier = Modifier.padding(vertical = 10.dp))
-                Text(playlist?.bindings?.map { MusicProviders.label(it.providerId) }?.distinct()?.joinToString(" · ").orEmpty(), color = BrowseMuted, fontSize = 14.sp)
-                Text(if (tracks.isEmpty() && busy) "正在读取歌曲…" else "${tracks.size} 首歌曲", color = BrowseMuted, modifier = Modifier.padding(top = 6.dp))
-                Row(Modifier.fillMaxWidth().padding(vertical = 18.dp)) {
-                    Button(onClick = { onPlay(tracks) }, enabled = tracks.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = ButtonDefaults.buttonColors(containerColor = BrowseInk, contentColor = Color.Black), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp)) {
-                        Icon(Icons.Rounded.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text("播放")
-                    }
-                }
-                if (tracks.isEmpty() && !busy) {
-                    if (message != null || syncErrors.isNotEmpty()) BrowseNotice("暂时无法读取歌曲。", "重试", ::syncDetail)
-                    else BrowseNotice("暂无歌曲")
+                    DropdownMenuItem(text = { Text("刷新歌曲") }, enabled = !busy, onClick = { menuOpen = false; syncDetail() })
+                    DropdownMenuItem(text = { Text("同步详情") }, onClick = { menuOpen = false; syncDetailsOpen = true })
+                    if (onBind != null) DropdownMenuItem(text = { Text("绑定歌单") }, onClick = { menuOpen = false; onBind() })
                 }
             }
-            items(tracks, key = { it.sourceKey }) { track ->
-                BrowseTrackRow(track, { onPlay(listOf(track) + tracks.filterNot { it.sourceKey == track.sourceKey }) }, { onMore(track) }, current = currentId == track.id, showSource = true)
+        },
+    ) {
+        if (!busy && (playlist == null || message != null || syncErrors.isNotEmpty() ||
+                pending.isNotEmpty() || pendingWrites > 0 || tracks.isEmpty())) {
+            item {
+                when {
+                    playlist == null -> BrowseNotice("歌单当前不可用")
+                    message != null -> BrowseNotice(requireNotNull(message), "重试", ::syncDetail)
+                    syncErrors.isNotEmpty() -> BrowseNotice(syncErrors.first(), "查看详情", { syncDetailsOpen = true })
+                    pending.isNotEmpty() || pendingWrites > 0 -> BrowseNotice("有歌曲待同步", "查看详情", { syncDetailsOpen = true })
+                    tracks.isEmpty() -> BrowseNotice("暂无歌曲")
+                }
             }
         }
+        itemsIndexed(tracks, key = { _, track -> track.sourceKey },
+            contentType = { _, _ -> "playlist-track" }) { index, track ->
+            BrowseTrackRow(track, {
+                // 列表的 sourceKey 唯一，按已有下标提前选中的一首，保留其余歌曲顺序。
+                if (index == 0) onPlay(tracks)
+                else onPlay(buildList(tracks.size) {
+                    add(track)
+                    tracks.forEachIndexed { i, item -> if (i != index) add(item) }
+                })
+            }, { onMore(track) }, current = currentId == track.id,
+                sourceIcon = track.musicSource?.providerId ?: providers.singleOrNull())
+        }
     }
-    if (syncDetailsOpen) {
+    if (active && syncDetailsOpen) {
         PlaylistSyncSheet(
-            pending = pending, errors = (listOfNotNull(message) + syncErrors).distinct(), busy = busy,
+            pending = pending, errors = (listOfNotNull(message) + syncErrors).distinct(), pendingWrites = pendingWrites, busy = busy,
             onDismiss = { syncDetailsOpen = false }, onRetry = ::syncDetail,
             onConfirm = { match, candidate -> perform { library.confirmMatch(match.id, candidate) } },
         )
@@ -190,7 +187,7 @@ internal fun UnifiedPlaylistDetail(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaylistSyncSheet(
-    pending: List<PendingLibraryMatch>, errors: List<String>, busy: Boolean,
+    pending: List<PendingLibraryMatch>, errors: List<String>, pendingWrites: Int, busy: Boolean,
     onDismiss: () -> Unit, onRetry: () -> Unit,
     onConfirm: (PendingLibraryMatch, NativeTrack) -> Unit,
 ) {
@@ -207,10 +204,11 @@ private fun PlaylistSyncSheet(
                 Text("同步详情", color = BrowseInk, fontSize = 26.sp)
                 if (busy) Text("正在处理…", color = BrowseMuted, modifier = Modifier.padding(top = 12.dp))
                 errors.forEach { BrowseNotice(it) }
-                if (errors.isNotEmpty()) TextButton(onClick = onRetry, enabled = !busy) { Text("重试") }
-                if (unmatchedCount > 0) Text("$unmatchedCount 首暂未找到对应版本，原平台歌曲仍可正常播放。", color = BrowseMuted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
-                if (actionable.isNotEmpty()) Text("待确认版本（${actionable.size}）", color = BrowseInk, fontSize = 18.sp, modifier = Modifier.padding(top = 16.dp))
-                if (pending.isEmpty() && errors.isEmpty() && !busy) Text("暂无需要处理的事项。", color = BrowseMuted, modifier = Modifier.padding(top = 12.dp))
+                if (pendingWrites > 0) BrowseNotice("$pendingWrites 项歌单变更待同步")
+                if (errors.isNotEmpty() || pendingWrites > 0) TextButton(onClick = onRetry, enabled = !busy) { Text("重试") }
+                if (unmatchedCount > 0) Text("$unmatchedCount 首歌曲在另一平台未找到，不影响在原平台播放", color = BrowseMuted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
+                if (actionable.isNotEmpty()) Text("需要你确认（${actionable.size}）", color = BrowseInk, fontSize = 18.sp, modifier = Modifier.padding(top = 16.dp))
+                if (pending.isEmpty() && errors.isEmpty() && pendingWrites == 0 && !busy) Text("所有歌曲已同步", color = BrowseMuted, modifier = Modifier.padding(top = 12.dp))
             }
             items(actionable, key = { it.id }) { match ->
                 PendingMatchRow(match, busy) { candidate -> onConfirm(match, candidate) }
@@ -223,8 +221,8 @@ private fun PlaylistSyncSheet(
 private fun PendingMatchRow(match: PendingLibraryMatch, busy: Boolean, onConfirm: (NativeTrack) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp).background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(PipoDimens.SurfaceCornerDp)).padding(14.dp)) {
         Text("${match.track.title} · ${match.track.artist}", color = BrowseInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text("请选择 ${MusicProviders.label(match.targetProviderId)} 中对应的录音版本", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
-        if (match.candidates.isEmpty()) Text("暂无可确认候选，稍后同步后重试。", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+        Text(joinCjk("请在", MusicProviders.fullLabel(match.targetProviderId)) + "中选出同一首歌", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+        if (match.candidates.isEmpty()) Text("未找到可选歌曲，下次同步时会重新查找", color = BrowseMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
         match.candidates.forEach { candidate ->
             TextButton(onClick = { onConfirm(candidate) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.weight(1f)) {
@@ -233,42 +231,6 @@ private fun PendingMatchRow(match: PendingLibraryMatch, busy: Boolean, onConfirm
                 }
                 Text("确认", color = PipoColors.Mint)
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun CreateUnifiedPlaylistSheet(onDismiss: () -> Unit, onCreated: () -> Unit) {
-    val library = PipoGraph.music.library
-    var name by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf(setOf(MusicProviders.NETEASE, MusicProviders.QQ)) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, containerColor = BrowseBackground, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), dragHandle = { BottomSheetDefaults.DragHandle(color = BrowseMuted) }) {
-        BrowseSheetSystemBars()
-        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("新建歌单", color = BrowseInk, fontSize = 28.sp)
-            Text("将在所选平台各创建一张同名歌单；选择两边时会自动绑定。", color = BrowseMuted, fontSize = 14.sp)
-            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("歌单名称") }, singleLine = true, enabled = !busy, shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp))
-            listOf(MusicProviders.NETEASE, MusicProviders.QQ).forEach { provider ->
-                Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { selected = selected.toggle(provider) }, verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = provider in selected, onCheckedChange = { selected = selected.toggle(provider) })
-                    Text(MusicProviders.label(provider), color = BrowseInk)
-                }
-            }
-            error?.let { BrowseNotice(it) }
-            Button(onClick = {
-                busy = true
-                error = null
-                scope.launch {
-                    try { library.create(name.trim(), selected); onCreated(); onDismiss() }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { error = e.message ?: "创建失败，请重试" }
-                    finally { busy = false }
-                }
-            }, enabled = name.isNotBlank() && selected.isNotEmpty() && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), colors = ButtonDefaults.buttonColors(containerColor = BrowseInk, contentColor = Color.Black), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp)) { Text(if (busy) "正在创建…" else if (selected.size > 1) "创建并绑定" else "创建歌单") }
         }
     }
 }
@@ -315,13 +277,13 @@ internal fun BindUnifiedPlaylistSheet(onDismiss: () -> Unit, onBound: () -> Unit
         BrowseSheetSystemBars()
         Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("绑定歌单", color = BrowseInk, fontSize = 28.sp)
-            Text("选择两家要同步的歌单。", color = BrowseMuted, fontSize = 14.sp)
-            if (loading) BrowseNotice("正在读取已连接平台的歌单…")
+            Text("在网易云音乐和 QQ 音乐中各选一个歌单，绑定后两边保持同步", color = BrowseMuted, fontSize = 14.sp)
+            if (loading) BrowseNotice("正在加载歌单…")
             listOf(MusicProviders.NETEASE, MusicProviders.QQ).forEach { provider ->
-                Text(MusicProviders.label(provider), color = BrowseInk, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+                Text(MusicProviders.fullLabel(provider), color = BrowseInk, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
                 val choices = playlists.filter { it.providerId == provider && !it.isFavorites }
-                providerErrors[provider]?.let { BrowseNotice(it) }
-                if (!loading && choices.isEmpty() && provider !in providerErrors) Text("暂无可绑定歌单。", color = BrowseMuted, fontSize = 13.sp)
+                if (provider in providerErrors) BrowseNotice("部分歌单加载失败，列表可能不完整")
+                if (!loading && choices.isEmpty() && provider !in providerErrors) Text("暂无可绑定的歌单", color = BrowseMuted, fontSize = 13.sp)
                 choices.forEach { playlist ->
                     val checked = selected[provider]?.key == playlist.key
                     Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { selected = selected + (provider to playlist) }, verticalAlignment = Alignment.CenterVertically) {
@@ -342,7 +304,7 @@ internal fun BindUnifiedPlaylistSheet(onDismiss: () -> Unit, onBound: () -> Unit
                 scope.launch {
                     try { library.bind(first.key, second.key); onBound(); onDismiss() }
                     catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { error = e.message ?: "绑定失败，请重试" }
+                    catch (e: Exception) { error = e.userMessage("绑定失败，请重试") }
                     finally { busy = false }
                 }
             }, enabled = !loading && selected.size == 2 && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), colors = ButtonDefaults.buttonColors(containerColor = BrowseInk, contentColor = Color.Black), shape = RoundedCornerShape(PipoDimens.SurfaceCornerDp)) { Text(if (busy) "正在绑定…" else "绑定歌单") }
@@ -352,14 +314,12 @@ internal fun BindUnifiedPlaylistSheet(onDismiss: () -> Unit, onBound: () -> Unit
 
 private const val BIND_CATALOG_TIMEOUT_MS = 20_000L
 
-private fun Set<String>.toggle(value: String): Set<String> = if (value in this) this - value else this + value
-
 internal fun favoriteWriteMessage(confirmed: List<String>, pending: List<String>, liked: Boolean): String = listOfNotNull(
     confirmed.takeIf { it.isNotEmpty() }?.joinToString("、", transform = MusicProviders::label)?.let {
-        if (liked) "${it}已收藏" else "${it}已取消收藏"
+        joinCjk("已在", it) + if (liked) "中喜欢" else "中取消喜欢"
     },
-    pending.takeIf { it.isNotEmpty() }?.joinToString("、", transform = MusicProviders::label)?.let { "${it}待处理" },
-).joinToString("；")
+    pending.takeIf { it.isNotEmpty() }?.joinToString("、", transform = MusicProviders::label)?.let { "${it}正在同步" },
+).joinToString("，")
 
 internal fun favoriteSourceLabels(track: NativeTrack, state: UnifiedLibraryState): List<String> {
     val favorites = state.playlists.filter { it.bindings.any { binding -> binding.isFavorites } }

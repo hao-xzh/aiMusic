@@ -307,6 +307,36 @@ class _PlayerGlyph extends CustomPainter {
       oldDelegate.filled != filled;
 }
 
+Widget _lyricModeButton(
+  bool focused,
+  VoidCallback? onPressed, {
+  Color activeColor = mint,
+}) => _PlayerButton(
+  focused ? '退出歌词聚焦' : '聚焦歌词',
+  onPressed,
+  glyph: _Glyph.lyrics,
+  selected: focused,
+  colorOnly: true,
+  color: focused ? activeColor : ink,
+);
+
+Widget _translationToggle(
+  Pipo app, {
+  Color activeColor = mint,
+  Color inactiveColor = ink,
+}) {
+  final translated = app.pref('lyricTranslation', false);
+  return _PlayerButton(
+    translated ? '隐藏翻译' : '显示翻译',
+    () => unawaited(app.setPref('lyricTranslation', !translated)),
+    icon: Icons.translate_rounded,
+    color: translated ? activeColor : inactiveColor,
+    glyphSize: 20,
+    selected: translated,
+    colorOnly: true,
+  );
+}
+
 class _PlayerButton extends StatefulWidget {
   const _PlayerButton(
     this.label,
@@ -317,6 +347,7 @@ class _PlayerButton extends StatefulWidget {
     this.size = 44,
     this.glyphSize = 24,
     this.selected = false,
+    this.colorOnly = false,
     this.filled = false,
     this.loading = false,
     this.animateGlyph = false,
@@ -328,7 +359,7 @@ class _PlayerButton extends StatefulWidget {
   final _Glyph? glyph;
   final IconData? icon;
   final double size, glyphSize;
-  final bool selected, filled, loading, animateGlyph;
+  final bool selected, colorOnly, filled, loading, animateGlyph;
 
   @override
   State<_PlayerButton> createState() => _PlayerButtonState();
@@ -380,6 +411,7 @@ class _PlayerButtonState extends State<_PlayerButton> {
         label: widget.label,
         button: true,
         enabled: widget.onPressed != null,
+        selected: widget.colorOnly ? widget.selected : null,
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
@@ -388,6 +420,7 @@ class _PlayerButtonState extends State<_PlayerButton> {
             customBorder: const CircleBorder(),
             splashFactory: NoSplash.splashFactory,
             highlightColor: Colors.transparent,
+            hoverColor: widget.colorOnly ? Colors.transparent : null,
             child: AnimatedScale(
               scale: _pressed ? .91 : 1,
               duration: const Duration(milliseconds: 140),
@@ -398,7 +431,7 @@ class _PlayerButtonState extends State<_PlayerButton> {
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: widget.selected
+                  color: widget.selected && !widget.colorOnly
                       ? color.withValues(alpha: .13)
                       : Colors.transparent,
                 ),

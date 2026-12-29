@@ -97,8 +97,8 @@ pub struct PlaylistInfo {
     #[serde(default, rename = "userId")]
     pub user_id: Option<i64>,
     /// 网易云特殊歌单类型；5 = 用户的“我喜欢的音乐”红心歌单。
-    #[serde(default, rename = "specialType")]
-    pub special_type: i32,
+    #[serde(default, rename = "specialType", skip_serializing_if = "Option::is_none")]
+    pub special_type: Option<i32>,
     /// weapi `updateTime`（ms），增量同步的关键字段。
     /// 对比本地缓存 update_time：没变就跳过 playlist_detail 拉取。
     #[serde(default, rename = "updateTime")]
@@ -651,6 +651,9 @@ pub struct LyricResp {
     pub lrc: Option<LyricInner>,
     #[serde(default)]
     pub tlyric: Option<LyricInner>,
+    /// Translation on the word-synced timeline, independent of tlyric.
+    #[serde(default)]
+    pub ytlrc: Option<LyricInner>,
     /// 逐字（karaoke）歌词。网易云对收录较好的主流流行歌返回，独立 / 民谣常常没有。
     /// 格式：每行 `[lineStartMs,lineDurMs](charStartMs,charDurMs,0)char(charStartMs,charDurMs,0)char...`
     /// 用 lyric 字段透传给前端解析。
@@ -672,6 +675,8 @@ pub struct LyricData {
     pub lyric: Option<String>,
     /// 译词（可能为 None 或空串）
     pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ytlrc: Option<String>,
     /// 逐字 yrc 原文（karaoke 时间）。冷门歌没收录，None。
     /// 格式见 [yrc.ts](src/lib/yrc.ts) parser。
     #[serde(default)]

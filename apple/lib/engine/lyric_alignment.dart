@@ -6,8 +6,8 @@ class _LocalLyricRecording implements LyricRecording {
   _LocalLyricRecording(_Segment segment, this.cache, this.owner)
     : input = segment.input,
       progressStream = switch (segment.audio) {
-        _MacCachingSource source => source.downloadProgressStream,
-        _MacCacheReader reader => reader.writer.downloadProgressStream,
+        _PlaybackCachingSource source => source.downloadProgressStream,
+        _PlaybackCacheReader reader => reader.writer.downloadProgressStream,
         _ => null,
       };
 
@@ -30,7 +30,9 @@ class _LocalLyricRecording implements LyricRecording {
       return const Stream.empty();
     }
     final file = File(path);
-    final useMacDecoder = input.dolby || path.toLowerCase().endsWith('.mp4');
+    final useMacDecoder =
+        Platform.isMacOS &&
+        (input.dolby || path.toLowerCase().endsWith('.mp4'));
     final request = 'lyric-align-${DateTime.now().microsecondsSinceEpoch}';
     final output = StreamController<bool>();
     StreamSubscription<double>? progress;

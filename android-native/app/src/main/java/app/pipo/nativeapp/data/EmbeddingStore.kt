@@ -1,6 +1,11 @@
 package app.pipo.nativeapp.data
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -20,7 +25,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class EmbeddingStore(context: Context) {
 
-    private val file: File = File(context.applicationContext.filesDir, FILE_NAME)
+    private val app = context.applicationContext
+    private val file: File by lazy { File(app.filesDir, FILE_NAME) }
     private val memory = ConcurrentHashMap<String, FloatArray>()
     private val sourceHashes = ConcurrentHashMap<String, Long>()
 
@@ -28,26 +34,33 @@ class EmbeddingStore(context: Context) {
     var dim: Int = 0
         private set
 
-    init {
+    private val loaded = CoroutineScope(SupervisorJob() + Dispatchers.IO).async {
         loadAll()
     }
 
-    fun get(trackId: String): FloatArray? = memory[trackId]
+    /** 推荐/索引在读取前挂起等待，不在主线程阻塞历史文件读取。 */
+    suspend fun awaitLoaded() { loaded.await() }
+
+    fun get(trackId: String): FloatArray? = if (loaded.isCompleted) memory[trackId] else null
     fun has(trackId: String, sourceHash: Long): Boolean =
-        sourceHashes[trackId] == sourceHash && memory.containsKey(trackId)
-    fun count(): Int = memory.size
+        loaded.isCompleted && sourceHashes[trackId] == sourceHash && memory.containsKey(trackId)
+    fun count(): Int = if (loaded.isCompleted) memory.size else 0
 
     /** 批量写入。dim 第一次写入时锁定；后续不一致条目跳过。 */
-    @Synchronized
-    fun putAll(entries: List<Triple<String, Long, FloatArray>>) {
+    suspend fun putAll(entries: List<Triple<String, Long, FloatArray>>) {
         if (entries.isEmpty()) return
-        if (dim == 0) dim = entries.first().third.size
-        for ((id, hash, vec) in entries) {
-            if (vec.size != dim) continue
-            memory[id] = vec
-            sourceHashes[id] = hash
+        awaitLoaded()
+        withContext(Dispatchers.IO) {
+            synchronized(this@EmbeddingStore) {
+                if (dim == 0) dim = entries.first().third.size
+                for ((id, hash, vec) in entries) {
+                    if (vec.size != dim) continue
+                    memory[id] = vec
+                    sourceHashes[id] = hash
+                }
+                persist()
+            }
         }
-        persist()
     }
 
     fun computeSourceHash(text: String): Long {

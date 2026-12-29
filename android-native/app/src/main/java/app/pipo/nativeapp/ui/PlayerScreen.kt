@@ -1,6 +1,7 @@
 package app.pipo.nativeapp.ui
 
 import android.content.res.Configuration
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
@@ -29,28 +30,34 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -59,10 +66,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.Image
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
-import app.pipo.nativeapp.R
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -74,11 +78,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.playback.PlayerLyricPlaybackPositionProvider
 import app.pipo.nativeapp.playback.PlayerViewModel
+import app.pipo.nativeapp.playback.listentogether.ListenTogetherHost
 import app.pipo.nativeapp.runtime.Amp
 import kotlinx.coroutines.delay
+
+internal val LocalPlayerMotionEnabled = compositionLocalOf { true }
+
+internal const val PortraitPlayerCoverZoom = 1.025f
 
 /**
  * 主播放卡片 —— 镜像 src/components/PlayerCard.tsx 的 compact 布局，按 React clamp() 1:1。
@@ -92,13 +103,28 @@ fun PlayerScreen(
     showTranslation: Boolean,
     hasTranslation: Boolean,
     onToggleTranslation: () -> Unit,
+    portraitCoverHeight: Dp,
     isVisible: Boolean = true,
     viewModel: PlayerViewModel = viewModel(),
-) = CompositionLocalProvider(LocalCoverTransitionVisible provides (isVisible && viewModel.state.isReady)) {
-    val state = viewModel.state
+    coverEdges: EdgeColors,
+    portraitSurfaceColor: State<Color> = rememberAppleMusicPortraitSurfaceColor(coverEdges),
+    motionArtworkEnabled: Boolean = false,
+) = CompositionLocalProvider(
+    LocalCoverTransitionVisible provides (isVisible && viewModel.displayedState.isReady),
+    LocalPlayerArtworkMediaId provides viewModel.displayedState.currentTrackId,
+) {
+    val state = viewModel.displayedState
+    val landing = LocalQueueCoverLanding.current
+    val visualArtworkUrl = landing.visualArtworkUrl(state.currentTrackId, state.artworkUrl)
     val lifecycleOwner = LocalLifecycleOwner.current
+    val refreshForDisplay = isVisible && LocalPlayerMotionEnabled.current
+    val motionArtwork = rememberPlayerMotionArtwork(
+        track = state.queue.getOrNull(state.currentIndex)?.takeIf { it.id == state.currentTrackId },
+        enabled = motionArtworkEnabled && refreshForDisplay && landing.preview == null,
+        isPlaying = state.isPlaying,
+    )
 
-    LaunchedEffect(state.isPlaying, isVisible) {
+    LaunchedEffect(state.isPlaying, refreshForDisplay) {
         // 不在播 → 单次 reset Amp,然后退出。之前 while(true) 在暂停态也每 420ms tick。
         // refreshPosition 现在只更新位置/续播快照和到点预热；Media3 事件负责全量同步。
         // isPlaying 变 true 时 LaunchedEffect 自动 relaunch,重新进入 30Hz tick 循环。
@@ -114,7 +140,7 @@ fun PlayerScreen(
             // 子页覆盖或 Activity 不在前台时仍低频刷新，保留续杯、预热与快照逻辑。
             // 每轮直接读取 lifecycle，避免后台后 Compose 未重组而继续 30Hz 刷新。
             val tickDelayMs = if (
-                isVisible && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                refreshForDisplay && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             ) {
                 33L
             } else {
@@ -124,11 +150,18 @@ fun PlayerScreen(
         }
     }
 
-    // 进度 / 位置改为在叶子(进度条、时间标签、歌词时钟)里惰性读取 viewModel.positionMs,
+    // 进度 / 位置改为在叶子(进度条、时间标签、歌词时钟)里惰性读取 viewModel.displayedPositionMs,
     // 避免高频进度让 PlayerScreen / PortraitPlayerContent 整屏 30Hz 重组。durationMs 是低频元数据。
     val durationMs = state.durationMs
+    val seekTrack = state.currentTrackId
+    val seekEpoch = state.roomMediaEpoch
+    val onProgressSeek: (Float) -> Unit = remember(viewModel, seekTrack, seekEpoch, durationMs) {
+        if (seekTrack != null && seekEpoch != null) {
+            { fraction -> viewModel.seekRoomAt(fraction, durationMs, seekTrack, seekEpoch) }
+        } else viewModel::seekTo
+    }
     val progressProvider: () -> Float = {
-        if (durationMs > 0) (viewModel.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+        if (durationMs > 0) (viewModel.displayedPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     }
     val positionProvider = remember(viewModel) {
         PlayerLyricPlaybackPositionProvider(viewModel)
@@ -137,82 +170,137 @@ fun PlayerScreen(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
         configuration.screenWidthDp > configuration.screenHeightDp
 
-    AnimatedContent(
-        targetState = isLandscape,
-        modifier = Modifier.fillMaxSize(),
-        transitionSpec = {
-            val enter = fadeIn(
-                animationSpec = tween(260, delayMillis = 70, easing = PipoMotion.FlipEase),
-            ) + scaleIn(
-                initialScale = 0.982f,
-                animationSpec = tween(300, easing = PipoMotion.FlipEase),
-            )
-            val exit = fadeOut(
-                animationSpec = tween(170, easing = PipoMotion.CloseEase),
-            ) + scaleOut(
-                targetScale = 1.018f,
-                animationSpec = tween(220, easing = PipoMotion.CloseEase),
-            )
-            enter togetherWith exit using SizeTransform(clip = false)
-        },
-        label = "playerOrientation",
-    ) { landscape ->
-        if (landscape) {
-            LandscapePlayerLyricsScreen(
-                coverUrl = state.artworkUrl,
-                title = state.title,
-                artist = state.artist,
-                album = state.album,
-                trackId = state.currentTrackId,
-                lyrics = state.lyrics,
-                isLyricsLoading = state.isLyricsLoading,
-                durationMs = state.durationMs,
-                positionProvider = positionProvider,
-                progressProvider = progressProvider,
-                isPlaying = state.isPlaying,
-                isLoading = state.isLoading,
-                controlsEnabled = state.queue.isNotEmpty(),
-                showTranslation = showTranslation,
-                hasTranslation = hasTranslation,
-                onToggle = viewModel::toggle,
-                onNext = viewModel::next,
-                onToggleTranslation = onToggleTranslation,
-                onSeek = viewModel::seekTo,
-                onSeekToMs = viewModel::seekToMs,
-            )
-        } else {
-            PortraitPlayerContent(
-                artworkUrl = state.artworkUrl,
-                isPlaying = state.isPlaying,
-                title = state.title,
-                artist = state.artist,
-                album = state.album,
-                lyricsReady = state.lyrics.isNotEmpty(),
-                queueReady = state.queue.isNotEmpty(),
-                isLoading = state.isLoading,
-                positionProvider = positionProvider,
-                durationMs = state.durationMs,
-                progressProvider = progressProvider,
-                transitionProgress = immersiveProgress,
-                onOpenLyrics = onOpenLyrics,
-                onOpenDistill = onOpenDistill,
-                onOpenTaste = onOpenTaste,
-                onPrevious = viewModel::previous,
-                onToggle = viewModel::toggle,
-                onNext = viewModel::next,
-                onSeek = viewModel::seekTo,
-            )
+    Box(Modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = isLandscape,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                val enter = fadeIn(
+                    animationSpec = tween(260, delayMillis = 70, easing = PipoMotion.FlipEase),
+                ) + scaleIn(
+                    initialScale = 0.982f,
+                    animationSpec = tween(300, easing = PipoMotion.FlipEase),
+                )
+                val exit = fadeOut(
+                    animationSpec = tween(170, easing = PipoMotion.CloseEase),
+                ) + scaleOut(
+                    targetScale = 1.018f,
+                    animationSpec = tween(220, easing = PipoMotion.CloseEase),
+                )
+                enter togetherWith exit using SizeTransform(clip = false)
+            },
+            label = "playerOrientation",
+        ) { landscape ->
+            if (landscape) {
+                LandscapePlayerLyricsScreen(
+                    coverUrl = visualArtworkUrl,
+                    motionArtwork = motionArtwork.takeIf { isLandscape },
+                    coverEdges = coverEdges,
+                    title = state.title,
+                    artist = state.artist,
+                    album = state.album,
+                    trackId = state.currentTrackId,
+                    lyrics = state.lyrics,
+                    isLyricsLoading = state.isLyricsLoading,
+                    durationMs = state.durationMs,
+                    positionProvider = positionProvider,
+                    progressProvider = progressProvider,
+                    isPlaying = state.isPlaying,
+                    isLoading = state.isLoading,
+                    controlsEnabled = state.queue.isNotEmpty(),
+                    showTranslation = showTranslation,
+                    hasTranslation = hasTranslation,
+                    onToggle = viewModel::toggle,
+                    onNext = viewModel::next,
+                    onOpenQueue = onOpenDistill,
+                    onToggleTranslation = onToggleTranslation,
+                    onSeek = onProgressSeek,
+                    onSeekToMs = viewModel::seekToMs,
+                )
+            } else {
+                // Preview only presentation data. The playback session is authoritative
+                // as soon as the queue has accepted the selection.
+                val pending = LocalHomeCoverFlight.current?.track?.takeUnless { isVisible }
+                    ?: landing.preview?.track?.takeIf {
+                        landing.shelfReveal != null && it.id != state.currentTrackId
+                    }
+                val apple = if (pending == null) state.isAppleMusic
+                    else pending.musicSource?.providerId == MusicProviders.APPLE
+                PortraitPlayerContent(
+                    artworkUrl = if (pending != null) pending.artworkUrl else visualArtworkUrl,
+                    motionArtwork = motionArtwork.takeIf { !isLandscape },
+                    coverEdges = coverEdges,
+                    surfaceColor = portraitSurfaceColor,
+                    coverHeight = portraitCoverHeight,
+                    isPlaying = pending == null && state.isPlaying,
+                    title = pending?.title ?: state.title,
+                    artist = pending?.artist ?: state.artist,
+                    album = pending?.album ?: state.album,
+                    isDolbyStream = pending == null && state.isDolbyStream,
+                    lyricsReady = apple || (pending == null && state.lyrics.isNotEmpty()),
+                    queueReady = pending != null || state.queue.isNotEmpty(),
+                    isLoading = pending != null || state.isLoading,
+                    positionProvider = if (pending != null) ({ 0L }) else positionProvider,
+                    durationMs = pending?.durationMs ?: state.durationMs,
+                    progressProvider = if (pending != null) ({ 0f }) else progressProvider,
+                    transitionProgress = immersiveProgress,
+                    onOpenLyrics = onOpenLyrics,
+                    onOpenDistill = onOpenDistill,
+                    onOpenTaste = onOpenTaste,
+                    onPrevious = viewModel::previous,
+                    onToggle = viewModel::toggle,
+                    onNext = viewModel::next,
+                    onSeek = onProgressSeek,
+                )
+            }
         }
+        if (isVisible && (isLandscape || immersiveProgress < 0.5f)) {
+            ListenTogetherPlayerNotice(isLandscape)
+        }
+    }
+}
+
+@Composable
+private fun ListenTogetherPlayerNotice(landscape: Boolean) {
+    val room by ListenTogetherHost.state.collectAsStateWithLifecycle()
+    val message = when {
+        room.roomActive && room.reconnecting -> "一起听正在重连…"
+        room.localPlaybackNoticeUntilMs > SystemClock.elapsedRealtime() -> "一起听已断开，已切回本机播放"
+        else -> return
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val toolbarClearance = 60.dp
+        val availableWidth = if (landscape) landscapePlayerCoverWidth(maxWidth, maxHeight) - toolbarClearance
+            else maxWidth - toolbarClearance * 2
+        Text(
+            text = message,
+            color = Color.White,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(if (landscape) Alignment.TopStart else Alignment.TopCenter)
+                .padding(start = if (landscape) toolbarClearance else 0.dp, top = 8.dp)
+                .widthIn(max = availableWidth.coerceAtLeast(0.dp))
+                .background(Color(0xE6222731), RoundedCornerShape(20.dp))
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
     }
 }
 
 @Composable
 private fun PortraitPlayerContent(
     artworkUrl: String?,
+    motionArtwork: PlayerMotionArtwork?,
+    coverEdges: EdgeColors,
+    surfaceColor: State<Color>,
+    coverHeight: Dp,
     isPlaying: Boolean,
     title: String,
     artist: String,
     album: String,
+    isDolbyStream: Boolean,
     lyricsReady: Boolean,
     queueReady: Boolean,
     isLoading: Boolean,
@@ -229,7 +317,7 @@ private fun PortraitPlayerContent(
     onSeek: (Float) -> Unit,
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
-        AppleMusicPlayerBackdrop(coverUrl = artworkUrl)
+        AppleMusicPlayerBackdrop(artworkUrl, motionArtwork, coverEdges, surfaceColor, coverHeight, isPlaying)
 
         BoxWithConstraints(
             modifier = Modifier
@@ -245,8 +333,7 @@ private fun PortraitPlayerContent(
             val shellPad = clampDp(16.dp, viewportW * 0.04f, 40.dp)
             val titleFs = clampSp(17, viewportW.value * 0.04f, 22)
             val subtitleFs = clampSp(12, viewportW.value * 0.032f, 14)
-            val controlEdges = useCoverEdgeColors(artworkUrl)
-            val controlTone = toneForColor(appleMusicPortraitSurfaceColor(controlEdges))
+            val controlTone by remember(surfaceColor) { derivedStateOf { toneForColor(surfaceColor.value) } }
             val fg = pickFg(controlTone)
             val fgDim = pickFgDim(controlTone)
             val fgFaint = if (controlTone == Tone.Dark) {
@@ -314,18 +401,33 @@ private fun PortraitPlayerContent(
                                     transformOrigin = TransformOrigin(0f, 0f)
                                 },
                         ) {
-                            Text(
-                                text = title,
-                                color = fg,
-                                style = TextStyle(
-                                    fontSize = titleFs,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.sp,
-                                    lineHeight = (titleFs.value * 1.25f).sp,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = title,
+                                    color = fg,
+                                    style = TextStyle(
+                                        fontSize = titleFs,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.sp,
+                                        lineHeight = (titleFs.value * 1.25f).sp,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    // 不撑满：短标题时图标紧跟在标题后，长标题省略号让位给图标。
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (isDolbyStream) {
+                                    // 当前流是杜比全景声版本。只标内容，不标渲染，与 Apple Music 一致。
+                                    Icon(
+                                        imageVector = DolbyGlyph,
+                                        contentDescription = "杜比全景声",
+                                        tint = fg,
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .size(with(LocalDensity.current) { (titleFs.value * 1.15f).sp.toDp() }),
+                                    )
+                                }
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = buildString {
@@ -376,6 +478,7 @@ private fun PortraitPlayerContent(
                         TriCol(
                             a = {
                                 FlatBtn(
+                                    label = "上一首",
                                     onClick = onPrevious,
                                     enabled = queueReady,
                                     size = sideButtonSize,
@@ -388,6 +491,7 @@ private fun PortraitPlayerContent(
                             },
                             b = {
                                 FlatBtn(
+                                    label = if (isPlaying) "暂停" else "播放",
                                     onClick = onToggle,
                                     enabled = queueReady,
                                     size = centerButtonSize,
@@ -404,6 +508,7 @@ private fun PortraitPlayerContent(
                             },
                             c = {
                                 FlatBtn(
+                                    label = "下一首",
                                     onClick = onNext,
                                     enabled = queueReady,
                                     size = sideButtonSize,
@@ -417,23 +522,21 @@ private fun PortraitPlayerContent(
                         )
 
                         Spacer(modifier = Modifier.height(removedVolumeGap))
-                        TriCol(
-                            a = {
-                                NavIconBtn(onClick = onOpenLyrics, enabled = lyricsReady) {
-                                    LyricsIcon(color = fg, modifier = Modifier.size(24.dp))
-                                }
-                            },
-                            b = {
-                                NavIconBtn(onClick = onOpenDistill) {
-                                    ListIcon(color = fg, modifier = Modifier.size(24.dp))
-                                }
-                            },
-                            c = {
-                                NavIconBtn(onClick = onOpenTaste) {
-                                    ProfileIcon(color = fg, modifier = Modifier.size(24.dp).semantics { contentDescription = "音乐口味" })
-                                }
-                            },
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceAround,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            NavIconBtn(label = "歌词", onClick = onOpenLyrics, enabled = lyricsReady) {
+                                LyricsIcon(color = fg, modifier = Modifier.size(24.dp))
+                            }
+                            NavIconBtn(label = "播放队列", onClick = onOpenDistill) {
+                                ListIcon(color = fg, modifier = Modifier.size(24.dp))
+                            }
+                            NavIconBtn(label = "音乐口味", onClick = onOpenTaste) {
+                                ProfileIcon(color = fg, modifier = Modifier.size(24.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -442,81 +545,46 @@ private fun PortraitPlayerContent(
 }
 
 @Composable
-private fun AppleMusicPlayerBackdrop(coverUrl: String?) {
-    val configuration = LocalConfiguration.current
-    val screenW = configuration.screenWidthDp.dp
-    val screenH = configuration.screenHeightDp.dp
-    val clearCoverHeight = (screenW * 1.20f)
-        .coerceAtLeast(screenW)
-        .coerceAtMost(screenH * 0.64f)
-    val edges = useCoverEdgeColors(coverUrl)
-    // 取色与归一化只在封面 palette 真正变化时计算一次，避免在切歌动画中重复 HSV 分配。
-    val targetSurfaceColor = remember(edges) { appleMusicPortraitSurfaceColor(edges) }
-    val targetMiddleColor = remember(edges, targetSurfaceColor) {
-        rgbToColor(edges.bottomMiddle ?: edges.seam ?: edges.bottom, fallback = targetSurfaceColor)
+internal fun rememberAppleMusicPortraitSurfaceColor(edges: EdgeColors): State<Color> {
+    return queueAwareCoverColor(edges, "playerBackdropSurface") { appleMusicPortraitSurfaceColor(it).readingSurface() }
+}
+
+@Composable
+private fun AppleMusicPlayerBackdrop(
+    coverUrl: String?,
+    motionArtwork: PlayerMotionArtwork?,
+    edges: EdgeColors,
+    surfaceColor: State<Color>,
+    clearCoverHeight: Dp,
+    isPlaying: Boolean,
+) {
+    val coverHeightPx = with(LocalDensity.current) { clearCoverHeight.toPx() }
+    val middleColor = queueAwareCoverColor(edges, "playerBackdropMiddle") {
+        rgbToColor(it.bottomMiddle ?: it.seam ?: it.bottom, appleMusicPortraitSurfaceColor(it))
     }
-    val targetLeftColor = remember(edges, targetMiddleColor) {
-        rgbToColor(edges.bottomLeft, fallback = targetMiddleColor)
+    val leftColor = queueAwareCoverColor(edges, "playerBackdropLeft") {
+        rgbToColor(it.bottomLeft ?: it.bottomMiddle ?: it.bottom, appleMusicPortraitSurfaceColor(it))
     }
-    val targetRightColor = remember(edges, targetMiddleColor) {
-        rgbToColor(edges.bottomRight, fallback = targetMiddleColor)
+    val rightColor = queueAwareCoverColor(edges, "playerBackdropRight") {
+        rgbToColor(it.bottomRight ?: it.bottomMiddle ?: it.bottom, appleMusicPortraitSurfaceColor(it))
     }
-    // 调色板与封面共用 1100ms 软切。只在切歌/新封面采样完成时运行，
-    // 正常播放期不更新，不会与歌词 60fps 动画争抢帧预算。
-    val surfaceColor = animateColorAsState(
-        targetValue = targetSurfaceColor,
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "playerBackdropSurface",
-    )
-    val middleColor = animateColorAsState(
-        targetValue = targetMiddleColor,
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "playerBackdropMiddle",
-    )
-    val leftColor = animateColorAsState(
-        targetValue = targetLeftColor,
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "playerBackdropLeft",
-    )
-    val rightColor = animateColorAsState(
-        targetValue = targetRightColor,
-        animationSpec = tween(PipoMotion.CoverFadeMs, easing = PipoMotion.FlipEase),
-        label = "playerBackdropRight",
-    )
     Box(
         modifier = Modifier
             .fillMaxSize()
-            // 底部三个分区的原色向下延展，再在控制区渐收为同一底色。
-            // 动画状态在绘制阶段读取；切歌只更新画笔，不带动播放器内容重组。
-            .drawWithCache {
-                val edgeField = Brush.horizontalGradient(
-                    colorStops = arrayOf(
-                        0.00f to leftColor.value,
-                        0.20f to leftColor.value,
-                        0.50f to middleColor.value,
-                        0.80f to rightColor.value,
-                        1.00f to rightColor.value,
-                    ),
-                )
-                val coverEnd = clearCoverHeight.toPx().coerceAtMost(size.height)
-                val surfaceWash = Brush.verticalGradient(
-                    colorStops = arrayOf(
-                        0.00f to surfaceColor.value.copy(alpha = 0f),
-                        0.45f to surfaceColor.value.copy(alpha = 0.25f),
-                        1.00f to surfaceColor.value,
-                    ),
-                    startY = coverEnd * 0.60f,
-                    endY = maxOf(coverEnd, size.height * 0.78f),
-                )
-                onDrawBehind {
-                    drawRect(brush = edgeField)
-                    drawRect(brush = surfaceWash)
-                }
-            },
+            .coverBlendBackground(
+                horizontal = false,
+                coverExtent = { coverHeightPx },
+                nearStart = { leftColor.value },
+                nearMiddle = { middleColor.value },
+                nearEnd = { rightColor.value },
+                surface = { surfaceColor.value },
+            ),
     ) {
         AppleMusicTopCover(
             coverUrl = coverUrl,
+            motionArtwork = motionArtwork,
             height = clearCoverHeight,
+            isPlaying = isPlaying,
         )
     }
 }
@@ -524,8 +592,13 @@ private fun AppleMusicPlayerBackdrop(coverUrl: String?) {
 @Composable
 private fun AppleMusicTopCover(
     coverUrl: String?,
+    motionArtwork: PlayerMotionArtwork?,
     height: Dp,
+    isPlaying: Boolean,
 ) {
+    // Hide the entire masked cover (including its underlay) only while the flight
+    // owns these pixels. The normal painter is already installed at touchdown.
+    val inFlight = LocalHomeCoverFlight.current?.arrived == false
     // 固定溶解 mask 不依赖尺寸，切歌封面 cross-fade 每帧重画时直接复用；
     // 避免每帧新建 colorStops 数组和 Brush，不把背景过渡的开销传到歌词动画。
     val dissolveMask = remember {
@@ -539,12 +612,19 @@ private fun AppleMusicTopCover(
             ),
         )
     }
-    Box(
+    PlayerMotionArtworkLayer(
+        artwork = motionArtwork,
+        staticUrl = coverUrl,
+        imageScale = PortraitPlayerCoverZoom,
         modifier = Modifier
             .fillMaxWidth()
             .height(height)
             .reportCoverRect()
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .reportQueueCoverLanding(QueueCoverMask.Vertical, imageScale = PortraitPlayerCoverZoom)
+            .graphicsLayer {
+                compositingStrategy = CompositingStrategy.Offscreen
+                alpha = if (inFlight) 0f else 1f
+            }
             .drawWithContent {
                 drawContent()
                 drawRect(
@@ -553,21 +633,7 @@ private fun AppleMusicTopCover(
                 )
             },
     ) {
-        if (coverUrl != null) {
-            CrossfadeCoverImage(
-                url = coverUrl,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = 1.025f
-                        scaleY = 1.025f
-                    }
-                    .background(Color(0xFF11151D)),
-                contentScale = ContentScale.Crop,
-                durationMs = PipoMotion.CoverFadeMs,
-                maxDecodeSizePx = 960,
-            )
-        } else {
+        if (coverUrl == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -581,13 +647,19 @@ private fun AppleMusicTopCover(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                Image(
-                    painter = painterResource(R.mipmap.ic_launcher_round),
-                    contentDescription = null,
+                PipoVinylLogo(
+                    isPlaying = isPlaying,
                     modifier = Modifier.fillMaxSize(0.22f),
                 )
             }
         }
+        PlayerCoverImage(
+            url = coverUrl,
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                scaleX = PortraitPlayerCoverZoom
+                scaleY = PortraitPlayerCoverZoom
+            }.then(if (coverUrl != null) Modifier.background(Color(0xFF11151D)) else Modifier),
+        )
     }
 }
 
@@ -638,6 +710,7 @@ private fun CompactCover(coverUrl: String?, isPlaying: Boolean, hidden: Boolean)
         if (coverUrl != null) {
             CrossfadeCoverImage(
                 url = coverUrl,
+                reportPlayerArtwork = true,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
@@ -655,9 +728,8 @@ private fun CompactCover(coverUrl: String?, isPlaying: Boolean, hidden: Boolean)
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = androidx.compose.ui.Alignment.Center,
             ) {
-                Image(
-                    painter = painterResource(R.mipmap.ic_launcher_round),
-                    contentDescription = null,
+                PipoVinylLogo(
+                    isPlaying = isPlaying,
                     modifier = Modifier
                         .fillMaxSize(0.42f)
                         .graphicsLayer {
@@ -686,8 +758,8 @@ internal fun PipoProgressBar(
     fillColor: Color = Color(0xEBF5F7FF),
     barHeight: Dp = 4.dp,
 ) {
-    var draggingProgress by remember { mutableStateOf<Float?>(null) }
-    // progress() 在此惰性读取 viewModel.positionMs —— 仅本进度条随进度 30Hz 重组,父级不受影响。
+    var draggingProgress by remember(onSeek) { mutableStateOf<Float?>(null) }
+    // progress() 在此惰性读取 viewModel.displayedPositionMs —— 仅本进度条随进度 30Hz 重组,父级不受影响。
     val displayProgress = (draggingProgress ?: progress()).coerceIn(0f, 1f)
     val animated by animateFloatAsState(
         targetValue = displayProgress,
@@ -793,21 +865,25 @@ private fun TriCol(
 
 @Composable
 private fun FlatBtn(
+    label: String,
     onClick: () -> Unit,
     enabled: Boolean,
     size: Dp = PipoDimens.SkipButtonSize,
     content: @Composable () -> Unit,
 ) {
+    val press = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(size)
             .clip(RoundedCornerShape(50))
             .clickable(
                 enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = press,
                 indication = null,
                 onClick = onClick,
             )
+            .pipoPressMotion(press)
+            .semantics { contentDescription = label }
             .alpha(if (enabled) 1f else 0.32f),
         contentAlignment = Alignment.Center,
     ) {
@@ -817,20 +893,24 @@ private fun FlatBtn(
 
 @Composable
 private fun NavIconBtn(
+    label: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
+    val press = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(44.dp)
             .clip(RoundedCornerShape(50))
             .clickable(
                 enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = press,
                 indication = null,
                 onClick = onClick,
             )
+            .pipoPressMotion(press)
+            .semantics { contentDescription = label }
             .alpha(if (enabled) 0.82f else 0.32f),
         contentAlignment = Alignment.Center,
     ) {

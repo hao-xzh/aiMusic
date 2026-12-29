@@ -30,41 +30,70 @@ class QqMusicProvider(private val transport: QqNativeTransport) : MusicProvider 
         require(limit > 0) { "QQ Music search limit must be positive" }
         require(offset >= 0) { "QQ Music search offset cannot be negative" }
         val page = offset / limit + 1
-        val data = transport.call(
-            module = SEARCH_MODULE,
-            method = SEARCH_METHOD,
-            param = JSONObject().apply {
-                put("searchid", nextSearchId())
-                put("query", query)
-                put("search_type", SEARCH_TYPE_SONG)
-                put("num_per_page", limit)
-                put("page_num", page)
-                put("highlight", true)
-                put("grp", true)
-                put("selectors", JSONObject())
-                put("vec_selectors", JSONArray())
-            },
-            authenticated = false,
-        )
+        // Signed in, search with the account: the mobile search service may refuse an anonymous
+        // device session, which used to fail every QQ lookup (agent search, cross-platform adds).
+        val signedIn = !transport.accountId.isNullOrBlank()
+        val param = JSONObject().apply {
+            put("searchid", nextSearchId())
+            put("query", query)
+            put("search_type", SEARCH_TYPE_SONG)
+            put("num_per_page", limit)
+            put("page_num", page)
+            put("highlight", true)
+            put("grp", true)
+            put("selectors", JSONObject())
+            put("vec_selectors", JSONArray())
+        }
+        suspend fun searchCall(authenticated: Boolean): JSONObject = try {
+            transport.call(module = SEARCH_MODULE, method = SEARCH_METHOD, param = param, authenticated = authenticated)
+        } catch (error: MusicProviderException) {
+            DiagnosticsLogStore.record("qq_search", "failed", mapOf(
+                "authenticated" to authenticated, "code" to error.code.name, "message" to error.message.orEmpty().take(160),
+            ))
+            throw error
+        }
+        val data = try {
+            searchCall(authenticated = signedIn)
+        } catch (error: MusicProviderException) {
+            // A rejected or expired credential must not make search worse than anonymous access.
+            if (!signedIn || error.code !in setOf(MusicProviderError.STALE_SESSION, MusicProviderError.AUTH_REQUIRED)) throw error
+            searchCall(authenticated = false)
+        }
         val meta = data.requiredObject("meta", "QQ 搜索响应缺少 meta")
         val body = data.requiredObject("body", "QQ 搜索响应缺少 body")
-        val songs = body.requiredArray("item_song", "QQ 搜索响应缺少歌曲列表")
-        val items = songs.requiredObjects("QQ 搜索歌曲项无效").map(::trackFromSong)
+        val songs = body.requiredArray("item_song", "QQ 搜索响应缺少歌曲列表").requiredObjects("QQ 搜索歌曲项无效")
+        // One incomplete row (no file info, unnamed singer...) skips that song, not the whole search.
+        var firstSkip: String? = null
+        val items = songs.mapNotNull { song ->
+            try {
+                trackFromSong(song)
+            } catch (error: MusicProviderException) {
+                if (firstSkip == null) firstSkip = error.message
+                null
+            }
+        }
+        if (items.size < songs.size) {
+            DiagnosticsLogStore.record("qq_search", "rows_skipped", mapOf(
+                "skipped" to songs.size - items.size, "total" to songs.size, "firstReason" to firstSkip,
+            ))
+            if (items.isEmpty()) throw remote(firstSkip ?: "QQ 搜索歌曲项无效")
+        }
         val total = meta.requiredNonNegativeInt("sum", "QQ 搜索响应缺少总数")
         val nextPage = meta.requiredInt("nextpage", "QQ 搜索响应缺少下一页")
-        if (nextPage < -1 || (nextPage != -1 && items.isEmpty())) {
+        if (nextPage < -1 || (nextPage != -1 && songs.isEmpty())) {
             throw remote("QQ 搜索分页响应没有进展")
         }
         return MusicPage(
             items = items,
             total = total,
-            nextOffset = if (nextPage == -1) null else offset + items.size,
+            // The request translates offsets to page numbers; short pages still advance one page.
+            nextOffset = if (nextPage == -1) null else page * limit,
         )
     }
 
     override suspend fun resolveAudio(source: MusicSourceRef, quality: String): MusicAudioSource {
         val qq = source.requireQqSource()
-        val file = QQ_AUDIO_TYPES[quality] ?: QQ_AUDIO_TYPES.getValue(DEFAULT_QUALITY)
+        val file = QQ_AUDIO_TYPES.getValue(QqStreamQuality.forLevel(quality))
         val mediaFileId = qq.mediaFileId?.trim().takeUnless { it.isNullOrEmpty() } ?: qq.mediaId
         val data = transport.call(
             module = VKEY_MODULE,
@@ -172,21 +201,22 @@ class QqMusicProvider(private val transport: QqNativeTransport) : MusicProvider 
                 if (playlist.isFavorites) put("enc_host_uin", requireEncryptUin())
             },
         )
-        val songs = data.requiredArray("songlist", "QQ 歌单响应缺少 songlist")
-        val items = songs.requiredObjects("QQ 歌单歌曲项无效").map(::trackFromSong)
+        val songs = data.requiredArray("songlist", "QQ 歌单响应缺少 songlist").requiredObjects("QQ 歌单歌曲项无效")
+        // A greyed-out or incomplete row skips that song; it must not fail the whole playlist read,
+        // which used to leave the playlist flagged for retry indefinitely.
+        val items = songs.mapNotNull { song -> runCatching { trackFromSong(song) }.getOrNull() }
         val total = data.requiredNonNegativeInt("total_song_num", "QQ 歌单响应缺少总数")
         val reportedMore = if (data.has("hasmore")) data.requiredBooleanFlag("hasmore", "QQ 歌单分页标记无效") else false
-        val hasMore = reportedMore || offset + items.size < total
-        DiagnosticsLogStore.record("qq_library", "tracks_page", mapOf("offset" to offset, "count" to items.size, "total" to total, "has_more" to hasMore))
-        if (hasMore && items.isEmpty()) throw remote("QQ 歌单分页没有进展")
+        val hasMore = reportedMore || offset + songs.size < total
+        DiagnosticsLogStore.record("qq_library", "tracks_page", mapOf(
+            "offset" to offset, "count" to items.size, "skipped" to songs.size - items.size, "total" to total, "has_more" to hasMore,
+        ))
+        if (hasMore && songs.isEmpty()) throw remote("QQ 歌单分页没有进展")
         return MusicPage(
             items = items,
             total = total,
-            nextOffset = if (hasMore) {
-                offset + items.size
-            } else {
-                null
-            },
+            // Paging follows the rows QQ returned, including skipped ones.
+            nextOffset = if (hasMore) offset + songs.size else null,
         )
     }
 
@@ -371,8 +401,6 @@ class QqMusicProvider(private val transport: QqNativeTransport) : MusicProvider 
         const val FAVORITES_DIRECTORY_ID = 201L
         const val DEFAULT_STREAM_DOMAIN = "http://dl.stream.qqmusic.qq.com/"
         const val QQ_ALBUM_COVER_PREFIX = "https://y.gtimg.cn/music/photo_new/T002R300x300M000"
-        const val DEFAULT_QUALITY = "128"
-
         val QQ_AUDIO_TYPES = mapOf(
             "m4a" to QqAudioType("m4a", "C400", ".m4a"),
             "128" to QqAudioType("128", "M500", ".mp3"),
@@ -380,6 +408,20 @@ class QqMusicProvider(private val transport: QqNativeTransport) : MusicProvider 
             "ape" to QqAudioType("ape", "A000", ".ape"),
             "flac" to QqAudioType("flac", "F000", ".flac"),
         )
+    }
+}
+
+/**
+ * 解析器的档位链用网易云命名（见 PlaybackStreamLevels.STEREO），QQ 在这里翻译成自己的文件档位。
+ * 没权限的档位 QQ 只返回空 purl，resolveAudio 抛异常后解析器自然试下一档。
+ */
+internal object QqStreamQuality {
+    fun forLevel(level: String): String = when (level) {
+        // 超清母带 / Hi-Res 在 QQ 没有对应档，取 QQ 的最高档 flac，不能落到默认 128。
+        "jymaster", "hires", "lossless" -> "flac"
+        "exhigh" -> "320"
+        // higher(192k)/standard(128k) 在 QQ 都只有 128k 可对应；未知档位名同样回退 128。
+        else -> "128"
     }
 }
 

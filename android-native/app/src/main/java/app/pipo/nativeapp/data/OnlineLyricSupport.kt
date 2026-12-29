@@ -1,5 +1,6 @@
 package app.pipo.nativeapp.data
 
+import app.pipo.nativeapp.DiagnosticsLogStore
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -52,6 +53,8 @@ internal data class LyricDocumentSemantics(
 internal object OnlineLyricSupport {
     private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
     private const val MAX_DURATION_DIFFERENCE_MS = 2_000L
+    private const val EVEN_SPLIT_MIN_SEGMENTS = 4
+    private const val EVEN_SPLIT_TOLERANCE_MS = 2L
     private val client by lazy {
         PipoHttp.client.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
@@ -118,13 +121,19 @@ internal object OnlineLyricSupport {
         if (versions.isNotEmpty() &&
             (track.album.isBlank() || album.isBlank() || normalize(track.album) != normalize(album))
         ) return null
-        val requestedArtists = track.artist.split(ARTIST_SEPARATOR).filter { it.isNotBlank() }
-        val candidateArtists = artists.flatMap { it.split(ARTIST_SEPARATOR) }.filter { it.isNotBlank() }
+        val requestedArtists = artistNames(track.artist)
+        val candidateArtists = artists.flatMap(::artistNames)
         if (requestedArtists.isEmpty() || candidateArtists.isEmpty()) return null
         if (requestedArtists.any { requested -> candidateArtists.none { sameArtist(requested, it) } }) return null
         if (candidateArtists.any { candidate -> requestedArtists.none { sameArtist(it, candidate) } }) return null
         val albumBonus = if (track.album.isNotBlank() && normalize(track.album) == normalize(album)) 20 else 0
         return 100 + albumBonus - (durationDifference / 100L).toInt()
+    }
+
+    /** Same recording title after bracketed version/credit annotations are normalized away. */
+    fun sameCoreTitle(left: String, right: String): Boolean {
+        val normalized = normalize(coreTitle(left))
+        return normalized.isNotBlank() && normalized == normalize(coreTitle(right))
     }
 
     /** Validate source timestamps; never manufacture syllable timing from a line duration. */
@@ -158,6 +167,13 @@ internal object OnlineLyricSupport {
             // Repeated timestamps do not become finer data just because text was split into chars.
             val segments = line.chars.flatMap { it.timingPartsOrSelf() }
                 .groupBy { it.startMs to it.durationMs }
+            // A line duration divided evenly across its words is line timing in word clothing:
+            // it carries no information about when each word is actually sung.
+            if (isEvenlySplit(segments.keys)) {
+                timedSegments++
+                coarseUnits += (units - 1).coerceAtLeast(0)
+                continue
+            }
             var lineCoarseUnits = 0
             for (parts in segments.values) {
                 val segmentUnits = pronunciationUnits(parts.joinToString("") { it.text })
@@ -167,6 +183,14 @@ internal object OnlineLyricSupport {
             coarseUnits += lineCoarseUnits.coerceAtMost(units)
         }
         return LyricWordQuality(textUnits, timedSegments, coarseUnits, untimedUnits)
+    }
+
+    private fun isEvenlySplit(spans: Collection<Pair<Long, Long>>): Boolean {
+        if (spans.size < EVEN_SPLIT_MIN_SEGMENTS) return false
+        val ordered = spans.sortedBy { it.first }
+        val durations = ordered.map { it.second }
+        if (durations.max() - durations.min() > EVEN_SPLIT_TOLERANCE_MS) return false
+        return ordered.zipWithNext().all { (a, b) -> abs(b.first - (a.first + a.second)) <= EVEN_SPLIT_TOLERANCE_MS }
     }
 
     fun documentSemantics(lines: List<PipoLyricLine>): LyricDocumentSemantics {
@@ -190,34 +214,71 @@ internal object OnlineLyricSupport {
     fun hasTranslation(line: PipoLyricLine): Boolean =
         line.companionLines.any { it.role == PipoLyricRole.Translation && it.text.isNotBlank() }
 
-    /** Reuse a translation only when the original sentence and its recording position agree. */
+    /** 两个方向都只有一个最近邻时才允许绑定。相同时间的双主唱不能按数组下标硬配。 */
+    fun nearestLine(lines: List<PipoLyricLine>, startMs: Long, toleranceMs: Long): PipoLyricLine? {
+        var best: PipoLyricLine? = null
+        var distance = toleranceMs + 1L
+        for (candidate in lines) {
+            val delta = abs(candidate.startMs - startMs)
+            if (delta < distance) {
+                distance = delta
+                best = candidate
+            } else if (delta == distance) {
+                best = null
+            }
+        }
+        return best
+    }
+
+    /** 只在同一录音的候选内补译。原文、演唱角色和时间均匹配，已有译文优先。 */
     fun withMissingTranslations(
         primary: List<PipoLyricLine>,
-        donor: List<PipoLyricLine>,
+        donors: List<OnlineLyrics>,
     ): List<PipoLyricLine> {
-        val translatedByText = donor.filter { it.role == PipoLyricRole.Primary && hasTranslation(it) }
-            .groupBy { normalize(it.text) }
-        if (translatedByText.isEmpty()) return primary
+        fun vocals(lines: List<PipoLyricLine>) = lines.flatMap { line ->
+            listOf(line) + line.companionLines.filter { it.role == PipoLyricRole.Companion }
+        }
+        fun PipoLyricLine.translation() = companionLines.firstOrNull {
+            it.role == PipoLyricRole.Translation && it.text.isNotBlank()
+        }?.text?.trim()
+        fun key(line: PipoLyricLine) = line.role to normalize(line.text)
+        val targets = vocals(primary)
+        if (targets.all(::hasTranslation)) return primary
+        val byText = targets.groupBy(::key)
+        // 同一份歌词里出现重复副歌，只有完整长句的各次译文一致时才复用。
+        val repeated = byText.mapNotNull { (key, occurrences) ->
+            if (key.second.length < 6 || occurrences.size < 2) return@mapNotNull null
+            occurrences.mapNotNull { it.translation() }.distinct().singleOrNull()?.let { key to it }
+        }.toMap()
+        val sources = donors.mapNotNull { donor ->
+            val lines = vocals(donor.lines)
+            val count = lines.count(::hasTranslation)
+            if (count == 0) null else count to lines.groupBy(::key)
+        }.sortedByDescending { it.first }
+        if (repeated.isEmpty() && sources.isEmpty()) return primary
+        fun complete(line: PipoLyricLine): PipoLyricLine {
+            if (hasTranslation(line)) return line
+            val key = key(line)
+            if (key.second.isEmpty()) return line
+            val text = repeated[key] ?: sources.firstNotNullOfOrNull { (_, source) ->
+                val match = nearestLine(source[key] ?: return@firstNotNullOfOrNull null, line.startMs,
+                    MAX_DURATION_DIFFERENCE_MS) ?: return@firstNotNullOfOrNull null
+                if (nearestLine(byText[key].orEmpty(), match.startMs, MAX_DURATION_DIFFERENCE_MS) !== line) {
+                    return@firstNotNullOfOrNull null
+                }
+                match.translation()?.takeIf { normalize(it) != key.second }
+            } ?: return line
+            val translation = PipoLyricLine(
+                line.startMs, line.durationMs, text, role = PipoLyricRole.Translation, alignment = line.alignment,
+            )
+            return line.copy(companionLines = line.companionLines + translation)
+        }
         return primary.map { line ->
-            if (line.role != PipoLyricRole.Primary || hasTranslation(line)) return@map line
-            val textKey = normalize(line.text)
-            if (textKey.isEmpty()) return@map line
-            val candidates = translatedByText[textKey].orEmpty()
-                .filter { abs(it.startMs - line.startMs) <= MAX_DURATION_DIFFERENCE_MS }
-            val nearestDistance = candidates.minOfOrNull { abs(it.startMs - line.startMs) } ?: return@map line
-            val nearest = candidates.filter { abs(it.startMs - line.startMs) == nearestDistance }
-                .singleOrNull() ?: return@map line
-            val translations = nearest.companionLines.filter {
-                it.role == PipoLyricRole.Translation && it.text.isNotBlank()
-            }.map { translation ->
-                translation.copy(
-                    startMs = line.startMs, durationMs = line.durationMs,
-                    chars = emptyList(), timing = PipoLyricTiming.Line,
-                    companionLines = emptyList(),
-                )
-            }
-            // Only the companion changes. Original text, word timestamps and animation stay intact.
-            line.copy(companionLines = line.companionLines + translations)
+            val filled = complete(line)
+            if (line.companionLines.none { it.role == PipoLyricRole.Companion }) return@map filled
+            filled.copy(companionLines = filled.companionLines.map {
+                if (it.role == PipoLyricRole.Companion) complete(it) else it
+            })
         }
     }
 
@@ -233,26 +294,80 @@ internal object OnlineLyricSupport {
         val primaryByText = primary.filter {
             it.role == PipoLyricRole.Primary && it.text.isNotBlank()
         }.groupBy { normalize(it.text) }
-        return primary.map { line ->
-            if (line.role != PipoLyricRole.Primary || line.alignment == PipoLyricAlignment.End) return@map line
+        // 两份文档可能把首唱排在相反侧。已有声部出现确定冲突时，不把两种方向混在一起。
+        for (line in primary) {
+            if (!line.hasExplicitSinger && line.alignment != PipoLyricAlignment.End) continue
+            val matched = nearestLine(donorByText[normalize(line.text)].orEmpty(), line.startMs, MAX_DURATION_DIFFERENCE_MS)
+            if (matched != null && matched.hasExplicitSinger && matched.alignment != line.alignment) return primary
+        }
+        val donorPrimary = donor.filter { it.role == PipoLyricRole.Primary }.mapNotNull { line ->
+            normalize(line.text).takeIf { it.isNotEmpty() }?.let { line to it }
+        }.sortedBy { it.first.startMs }
+        return primary.mapIndexed { index, line ->
+            if (line.role != PipoLyricRole.Primary || line.hasExplicitSinger ||
+                line.alignment == PipoLyricAlignment.End
+            ) return@mapIndexed line
+            // 不能只搬一侧，把同刻原本分开的两条主唱都挪到右边。
+            fun paired(other: PipoLyricLine?) = other != null && other.alignment == PipoLyricAlignment.End &&
+                abs(other.startMs - line.startMs) < NEAR_SIMULTANEOUS_LINE_MS
+            if (paired(primary.getOrNull(index - 1)) || paired(primary.getOrNull(index + 1))) return@mapIndexed line
             val textKey = normalize(line.text)
-            if (textKey.isEmpty()) return@map line
+            if (textKey.isEmpty()) return@mapIndexed line
             // 同句可能被左右歌手轮流唱，必须把两侧都纳入消歧，不能只找右侧行。
             val candidates = donorByText[textKey].orEmpty()
                 .filter { abs(it.startMs - line.startMs) <= MAX_DURATION_DIFFERENCE_MS }
-            val matched = candidates.singleOrNull() ?: return@map line
-            if (matched.alignment != PipoLyricAlignment.End) return@map line
-            val reverseMatches = primaryByText[textKey].orEmpty()
-                .count { abs(it.startMs - matched.startMs) <= MAX_DURATION_DIFFERENCE_MS }
-            if (reverseMatches != 1) return@map line
-            line.withAlignment(matched.alignment)
+            val sameTextLines = primaryByText[textKey].orEmpty()
+            val alignment = if (candidates.isEmpty()) {
+                splitLineAlignment(line, textKey, donorPrimary, sameTextLines)
+            } else {
+                val matched = candidates.singleOrNull() ?: return@mapIndexed line
+                val reverseMatches = sameTextLines
+                    .count { abs(it.startMs - matched.startMs) <= MAX_DURATION_DIFFERENCE_MS }
+                matched.alignment.takeIf { reverseMatches == 1 }
+            }
+            if (alignment != PipoLyricAlignment.End) return@mapIndexed line
+            line.withAlignment(PipoLyricAlignment.End)
         }
     }
 
-    private fun PipoLyricLine.withAlignment(alignment: PipoLyricAlignment): PipoLyricLine = copy(
-        alignment = alignment,
-        companionLines = companionLines.map { it.withAlignment(alignment) },
-    )
+    /**
+     * 平台断句不同（QQ 把网易的一句拆成两行）时，整句必须恰好由时间窗内几条源行按顺序拼成，
+     * 且这些行同侧才搬侧别；拼不齐或两侧混唱就保持原样。
+     */
+    private fun splitLineAlignment(
+        line: PipoLyricLine,
+        textKey: String,
+        donorPrimary: List<Pair<PipoLyricLine, String>>,
+        sameTextLines: List<PipoLyricLine>,
+    ): PipoLyricAlignment? {
+        if (sameTextLines.count { abs(it.startMs - line.startMs) <= MAX_DURATION_DIFFERENCE_MS } != 1) return null
+        val windowStart = line.startMs - MAX_DURATION_DIFFERENCE_MS
+        val windowEnd = line.startMs + line.durationMs + MAX_DURATION_DIFFERENCE_MS
+        val pieces = donorPrimary.filter { (piece, pieceKey) ->
+            piece.startMs in windowStart..windowEnd && pieceKey.length < textKey.length && textKey.contains(pieceKey)
+        }
+        if (pieces.size < 2 || pieces.joinToString("") { it.second } != textKey) return null
+        return pieces.map { it.first.alignment }.distinct().singleOrNull()
+    }
+
+    /**
+     * 平台返回空时分清是没匹配到录音、平台没有歌词，还是歌词时间不合格；
+     * 否则诊断里只剩一个 no_valid_lyrics，看不出该查匹配还是数据。
+     */
+    fun recordMiss(track: NativeTrack, source: String, searchedSongs: Int, matchedSongs: Int, rejectedDocuments: Int) {
+        DiagnosticsLogStore.record(
+            area = "lyrics",
+            event = "source_miss",
+            fields = mapOf(
+                "trackId" to track.id, "source" to source,
+                "searchedSongs" to searchedSongs, "matchedSongs" to matchedSongs,
+                "rejectedDocuments" to rejectedDocuments,
+            ),
+        )
+    }
+
+    fun artistNames(value: String): List<String> =
+        value.split(ARTIST_SEPARATOR).map { it.trim() }.filter { it.isNotEmpty() }
 
     private fun pronunciationUnits(text: String): Int {
         var units = 0
@@ -308,7 +423,7 @@ internal object OnlineLyricSupport {
         return lines.all(::valid)
     }
 
-    private fun sameArtist(left: String, right: String): Boolean {
+    fun sameArtist(left: String, right: String): Boolean {
         if (normalize(left) == normalize(right)) return true
         // Chinese artist names sometimes carry a Latin alias, e.g. G.E.M.邓紫棋.
         val leftHan = left.filter { it in '\u3400'..'\u9fff' }

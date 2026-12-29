@@ -112,9 +112,14 @@ List<Json> _storedObjects(Object? values) =>
 Json _savedTrack(Track track) => {
   ..._trackRow(track),
   if (track.extra.containsKey('recordingId') ||
-      track.extra.containsKey('versionKey'))
+      track.extra.containsKey('versionKey') ||
+      track.provider == 'qq' && track.extra.containsKey('numericId'))
     'extra': {
-      for (final key in ['recordingId', 'versionKey'])
+      for (final key in [
+        'recordingId',
+        'versionKey',
+        if (track.provider == 'qq') ...['numericId', 'songType'],
+      ])
         if (track.extra.containsKey(key)) key: track.extra[key],
     },
   if (track.provider == 'local' && Uri.tryParse(track.url)?.scheme == 'file')
@@ -164,17 +169,8 @@ String _effectKey(String name, Json args) =>
 
 dynamic _orderedArguments(Object? args) {
   if (args is Map) {
-    final entries =
-        args.entries
-            .where(
-              (entry) => ![
-                'operation_id',
-                'expected_revision',
-                'action_id',
-              ].contains(entry.key),
-            )
-            .toList()
-          ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
+    final entries = args.entries.toList()
+      ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
     return {
       for (final entry in entries) entry.key: _orderedArguments(entry.value),
     };

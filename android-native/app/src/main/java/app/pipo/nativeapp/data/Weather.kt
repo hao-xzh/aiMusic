@@ -1,9 +1,15 @@
 package app.pipo.nativeapp.data
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 轻量天气 —— wttr.in 免 key、根据 IP 自动定位。镜像 src/lib/weather.ts。
@@ -15,6 +21,8 @@ object Weather {
 
     @Volatile private var cached: Pair<Long, Snapshot?>? = null
     private const val MEMO_TTL_MS = 60L * 60 * 1000
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshing = AtomicBoolean(false)
 
     // 复用全 app 共享连接池,超时与旧值一致(连接 3s / 读 3s)。
     private val http by lazy {
@@ -29,11 +37,30 @@ object Weather {
         cached?.let { (at, data) ->
             if (now - at < MEMO_TTL_MS) return data
         }
+        // OkHttp execute 是阻塞调用：放到 IO，避免主线程调用直接抛 NetworkOnMainThread 而永远拿不到天气。
         val data = withTimeoutOrNull(4000L) {
-            runCatching { fetchOnce() }.getOrNull()
+            withContext(Dispatchers.IO) { runCatching { fetchOnce() }.getOrNull() }
         }
         cached = now to data
         return data
+    }
+
+    /** 不等网络：返回缓存内的天气；缓存过期或为空时在后台刷新，供下一次使用。 */
+    fun peekOrRefresh(): Snapshot? {
+        val snapshot = cached
+        val ageMs = snapshot?.let { System.currentTimeMillis() - it.first } ?: Long.MAX_VALUE
+        if (ageMs < MEMO_TTL_MS) return snapshot?.second
+        if (refreshing.compareAndSet(false, true)) {
+            refreshScope.launch {
+                try {
+                    get()
+                } finally {
+                    refreshing.set(false)
+                }
+            }
+        }
+        // 刷新期间最多沿用 3 小时内的旧值，更旧的天气宁可不提。
+        return snapshot?.second?.takeIf { ageMs < 3 * MEMO_TTL_MS }
     }
 
     private fun fetchOnce(): Snapshot? {

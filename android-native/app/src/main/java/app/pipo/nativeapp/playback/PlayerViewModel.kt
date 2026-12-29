@@ -1,7 +1,9 @@
 package app.pipo.nativeapp.playback
 
+import app.pipo.nativeapp.data.agent.lifecycle.launchWithAgentStorageLease
 import android.app.Application
 import android.content.ComponentName
+import android.net.ConnectivityManager
 import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.runtime.getValue
@@ -17,26 +19,36 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.runtime.AppForeground
+import app.pipo.nativeapp.data.AudioAnalysisIds
 import app.pipo.nativeapp.data.BehaviorType
 import app.pipo.nativeapp.data.ContinuousQueueSource
 import app.pipo.nativeapp.data.Discovery
 import app.pipo.nativeapp.data.LastPlaybackStore
 import app.pipo.nativeapp.data.LyricTiming
-import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.PipoGraph
+import app.pipo.nativeapp.data.updateSettings
 import app.pipo.nativeapp.data.PipoRepository
 import app.pipo.nativeapp.data.PipoLyricLine
 import app.pipo.nativeapp.data.PipoLyricAlignment
+import app.pipo.nativeapp.data.QueueContinuationExclusions
 import app.pipo.nativeapp.data.RecommendationLog
 import app.pipo.nativeapp.data.SmoothQueue
 import app.pipo.nativeapp.data.TrackDedupe
 import app.pipo.nativeapp.data.TransitionScore
 import app.pipo.nativeapp.data.coverImageRequest
+import app.pipo.nativeapp.data.dj.DjContinuousSource
+import app.pipo.nativeapp.data.dj.DjLyricRepeats
+import app.pipo.nativeapp.data.dj.DjMode
 import app.pipo.nativeapp.data.agent.memory.AgentLedgerStore
+import app.pipo.nativeapp.data.studio.StudioMixtapeRecord
 import app.pipo.nativeapp.playback.orchestrator.AgentQueueRequest
+import app.pipo.nativeapp.playback.splice.SpliceItems
+import app.pipo.nativeapp.playback.splice.SpliceRuntime
 import app.pipo.nativeapp.playback.orchestrator.CommittedQueuePlan
 import app.pipo.nativeapp.playback.orchestrator.CommittedQueuePlanStore
+import app.pipo.nativeapp.playback.orchestrator.MixMode
+import app.pipo.nativeapp.playback.orchestrator.MixPolicy
 import app.pipo.nativeapp.playback.orchestrator.PlaybackOrchestrator
 import app.pipo.nativeapp.playback.orchestrator.PlaybackQueueWriter
 import app.pipo.nativeapp.playback.orchestrator.PlaybackSessionManager
@@ -45,16 +57,26 @@ import app.pipo.nativeapp.playback.orchestrator.QueueOperation
 import app.pipo.nativeapp.playback.orchestrator.TransitionPreparer
 import coil.Coil
 import coil.request.SuccessResult
+import app.pipo.nativeapp.BuildConfig
+import app.pipo.nativeapp.apple.MixedPlayback
+import app.pipo.nativeapp.apple.ApplePlaybackPresentation
+import app.pipo.nativeapp.data.MusicProviders
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import app.pipo.nativeapp.playback.listentogether.ListenTogetherHost
+import app.pipo.nativeapp.playback.listentogether.ListenTogetherRoomState
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 /**
  * 播放状态 —— 镜像 src/lib/player-state.tsx 的 PlayerState。
@@ -70,6 +92,8 @@ data class PlayerUiState(
     val album: String = "",
     val currentTrackId: String? = null,
     val artworkUrl: String? = null,
+    /** 当前流是杜比全景声版本：播放页在标题后显示杜比图标。 */
+    val isDolbyStream: Boolean = false,
     val isPlaying: Boolean = false,
     val durationMs: Long = 0L,
     val lyrics: List<PipoLyricLine> = emptyList(),
@@ -77,6 +101,10 @@ data class PlayerUiState(
     val isReady: Boolean = false,
     val isLoading: Boolean = false,
     val playbackMode: PlaybackQueueMode = PlaybackQueueMode.ShufflePlay,
+    val isRoomPlayback: Boolean = false,
+    val isAppleMusic: Boolean = false,
+    val roomMediaEpoch: String? = null,
+    val sourceProviderId: String? = queue.getOrNull(currentIndex)?.musicSource?.providerId,
 )
 
 enum class PlaybackQueueMode {
@@ -99,6 +127,8 @@ class PlayerViewModel(
     ).buildAsync()
 
     private var controller: MediaController? = null
+    private var localPresentation: Pair<PlayerUiState, Long>? = null
+    private var presentedRoomEpoch: String? = null
     private var loadedLyricsFor: String? = null
     /** 每发一次 lyrics 拉取递增；fetch 完成时跟该值对比，过期 fetch 丢弃。
      *  比对 trackId 的方案在 A→B→A 的快速切歌下会误把 B 的延迟响应判成 "目标还是 A" 写入。 */
@@ -119,11 +149,40 @@ class PlayerViewModel(
     ) {
         var result: Result<List<PipoLyricLine>>? = null
             private set
+        var studioRecord: StudioMixtapeRecord? = null
+            private set
+
+        /** 结构分析就绪后按对齐度重选的结果；优先于首次结果。 */
+        @Volatile
+        var refined: List<PipoLyricLine>? = null
+
+        private var preview: List<PipoLyricLine>? = null
+        var onPreview: ((List<PipoLyricLine>) -> Unit)? = null
+        val lines: List<PipoLyricLine>? get() = refined ?: result?.getOrNull()?.takeIf { it.isNotEmpty() } ?: preview
 
         val deferred = scope.async {
             val loaded = try {
                 Result.success(
-                    if (track != null) repository.lyricsForTrack(track)
+                    if (trackId.startsWith("studio-mixtape:")) {
+                        studioRecord = withContext(Dispatchers.IO) {
+                            app.pipo.nativeapp.data.studio.StudioPlaybackSlice.resultId(trackId)?.let { PipoGraph.studioMixtapes.hydrateResult(it) }
+                        }
+                        val presentation = studioRecord?.presentation?.let { base ->
+                            track?.studioPlayback?.let { base.slice(it.startMs,it.endMs) } ?: base
+                        }
+                        presentation?.lyrics(repository).orEmpty().also { lines ->
+                            DiagnosticsLogStore.record("lyrics", "studio_mapping_loaded", mapOf(
+                                "trackId" to trackId,
+                                "sourceCount" to (presentation?.sources?.size ?: 0),
+                                "mappingStatus" to (presentation?.status ?: "delivery_record_unavailable"),
+                                "lyricsStatus" to (presentation?.lyricsStatus ?: "not_requested"),
+                                "lineCount" to lines.size,
+                            ))
+                        }
+                    } else if (track != null) repository.lyricsForPlayback(track) { lines ->
+                        preview = lines
+                        onPreview?.invoke(lines)
+                    }
                     else repository.lyricsForTrack(trackId),
                 )
             } catch (error: CancellationException) {
@@ -132,6 +191,14 @@ class PlayerViewModel(
                 Result.failure(error)
             }
             result = loaded
+            onPreview = null
+            if (!loaded.getOrNull().isNullOrEmpty()) preview = null
+            // 歌词时间轴就是最准的人声区间：给智能切歌判断“最后一句何时唱完/第一句何时开口”。
+            loaded.getOrNull()?.takeIf { it.isNotEmpty() }?.let { lines ->
+                // 重复歌词行先写：结构缓存一更新就会触发重新规划，规划时要能看到副歌线索。
+                DjLyricRepeats.put(trackId, lines)
+                PipoGraph.trackStructureStore.putLyrics(trackId, lines)
+            }
             loaded
         }
 
@@ -148,8 +215,18 @@ class PlayerViewModel(
      *  对比,不一致说明用户已经启了新的播放,phase-2 的 addMediaItems 不能往
      *  新队列尾部追(否则会污染新歌单)。 */
     private var playGen: Int = 0
+    private data class SearchSelection(
+        val requestId: String, val track: NativeTrack, val owner: String, val selectedAtMs: Long,
+        val resolvedId: String? = null, val generation: Int = -1,
+    )
+    private var searchSelection: SearchSelection? = null
     private var queueSelectionJob: Job? = null
     private var queueSelectionGeneration: Long = 0L
+    private var startupPlaybackJob: Job? = null
+    private var startupPlaybackSequence = 0L
+    private var startupPlaybackPending = false
+    private var startupPlayRequested = false
+    private var pendingControllerAction: (() -> Unit)? = null
 
     private sealed interface PendingAgentPlayback {
         data class Replace(
@@ -159,22 +236,11 @@ class PlayerViewModel(
             val requestId: String,
         ) : PendingAgentPlayback
 
-        data class Insert(val track: NativeTrack, val queueVersion: Long, val requestId: String) : PendingAgentPlayback
-        data class QueueNext(val track: NativeTrack, val queueVersion: Long, val requestId: String) : PendingAgentPlayback
-        data class InsertBatch(
-            val tracks: List<NativeTrack>,
-            val jumpToInserted: Boolean,
-            val queueVersion: Long,
-            val requestId: String,
-        ) : PendingAgentPlayback
+
     }
 
-    private var pendingAgentPlayback: PendingAgentPlayback? = null
-
-    private data class QueueRecommendationExclusions(
-        val trackIds: Set<Long>,
-        val songKeys: Set<String>,
-    )
+    private val pendingAgentPlayback = ArrayDeque<PendingAgentPlayback>()
+    private val agentInsertMutex = Mutex()
 
     private val queueRecommendationAvoidIds = LinkedHashSet<Long>()
     private val queueRecommendationAvoidSongKeys = LinkedHashSet<String>()
@@ -191,16 +257,26 @@ class PlayerViewModel(
     /** 默认续杯源 —— RecommendEngine 多路召回 + 多因子打分 + 多样性 rerank。
      *  本地库 + 听歌行为 + 口味画像越丰富，结果越准；冷启动也能给"音色 + 标签"召回。
      *  在 RecommendEngine 之上再加一层"排除当前队列已有 songKey"做最终安全网。 */
-    private val defaultContinuousSource = ContinuousQueueSource { excludeIds ->
+    private val defaultContinuousSource = object : ContinuousQueueSource {
+        override suspend fun fetchMore(excludeIds: Set<Long>) = fetchDefaultRecommendations(excludeIds)
+        override suspend fun fetchMore(exclusions: QueueContinuationExclusions) =
+            fetchDefaultRecommendations(exclusions.neteaseIds, exclusions.songKeys)
+        override fun acceptsResolved(track: NativeTrack) = !PipoGraph.userTaste.dislikesArtist(track.artist)
+    }
+
+    private suspend fun fetchDefaultRecommendations(
+        excludeIds: Set<Long>, excludeSongKeys: Set<String> = emptySet(),
+    ): List<NativeTrack> {
         val current = state.queue.getOrNull(state.currentIndex)
         val raw = PipoGraph.recommendEngine.fetchMore(
             anchor = current,
             excludeIds = excludeIds,
             wantCount = QUEUE_EXTEND_FETCH_CANDIDATE_COUNT,
+            excludeSongKeys = excludeSongKeys,
         )
         val existingSongKeys = state.queue.mapTo(HashSet()) { TrackDedupe.songKey(it) }
         val unique = raw.filter { TrackDedupe.songKey(it) !in existingSongKeys }
-        if (current != null && unique.size > 1) {
+        return if (current != null && unique.size > 1) {
             SmoothQueue.smooth(
                 tracks = listOf(current) + unique,
                 featuresStore = featuresStore,
@@ -218,15 +294,20 @@ class PlayerViewModel(
     private var lastAgentContinuousSource: ContinuousQueueSource? = null
     /** 续杯调用是否在飞行中 —— 防短时间内重复触发 */
     private var fetchingMore = false
-    /** current 后剩 < N 首时触发续杯。3 = 至少留 2 首缓冲 */
-    private val extendThreshold = 3
-    /** URL 获取优先保留无损；无损不可用时自动降级，保证长时间播放不断。 */
-    private val streamLevelFallbacks = listOf("lossless", "exhigh", "higher", "standard")
+    /** current 后剩 < N 首时触发续杯。3 = 至少留 2 首缓冲；DJ set 要提前分析和编排，剩 6 首就补。 */
+    private val extendThreshold: Int
+        get() = if (DjMode.isActive()) DJ_EXTEND_THRESHOLD else 3
     private val urlResolver by lazy {
-        PlaybackUrlResolver(repository, PipoGraph.music, streamLevelFallbacks, STREAM_URL_TIMEOUT_MS)
+        PlaybackUrlResolver(
+            repository, PipoGraph.music, PlaybackStreamLevels::playback, STREAM_URL_TIMEOUT_MS,
+            verifiedTrack = ::verifiedMixtapeAudioTrack,
+            allowVerifiedTrackFallback = ::isPlayingChatWorkbench,
+        )
     }
     private val mediaFactory by lazy { PlayerMediaFactory(featuresStore) }
-    private val behaviorTracker by lazy { PlaybackBehaviorTracker(PipoGraph.behaviorLog, viewModelScope) }
+    private val behaviorTracker by lazy {
+        PlaybackBehaviorTracker(PipoGraph.behaviorLog, viewModelScope, PipoGraph.recommendationFeedbackLog)
+    }
 
     // gapless 模式不需要 currentPlan / overlapStartedFor / fadeOutScheduledFor / fadeJob
     // 所有跨曲过渡交给 ExoPlayer 自己处理（ConcatenatingMediaSource 内部已经做缓冲预拉）
@@ -242,14 +323,16 @@ class PlayerViewModel(
             PlayerUiState(
                 queue = snap.queue,
                 currentIndex = snap.currentIndex,
+                currentTrackId = cur?.id,
                 title = cur?.title.orEmpty(),
                 artist = cur?.artist.orEmpty(),
                 album = cur?.album.orEmpty(),
                 artworkUrl = cur?.artworkUrl,
+                isDolbyStream = PlaybackStreamLevels.isDolby(cur?.streamCacheKey),
                 isPlaying = false,
                 durationMs = cur?.durationMs ?: 0L,
                 isReady = false,
-                playbackMode = if (lastPlaybackStore.hasContinuation()) {
+                playbackMode = if (snap.mixed != null || lastPlaybackStore.hasContinuation()) {
                     PlaybackQueueMode.entries.firstOrNull { it.name == lastPlaybackStore.savedPlaybackMode() }
                         ?: PlaybackQueueMode.AiRadio
                 } else PlaybackQueueMode.ShufflePlay,
@@ -276,6 +359,7 @@ class PlayerViewModel(
     var lyricPlaybackSpeed by mutableStateOf(1f)
         private set
 
+    private var lyricSeekUntilMs = 0L
     var lyricPlaybackDiscontinuitySequence by mutableLongStateOf(0L)
         private set
 
@@ -367,30 +451,12 @@ class PlayerViewModel(
     }
 
     private fun recommendationFeedbackContext(): String? {
+        if (BackgroundAgentContinuation.isActive()) {
+            return BackgroundAgentContinuation.currentSource()?.snapshot()?.userText
+        }
         activeRecommendationContextText?.let { return it }
         val planText = CommittedQueuePlanStore.current()?.sourceUserText?.trim().orEmpty()
         return planText.takeIf { it.isNotBlank() && !isSystemRecommendationContext(it) }
-    }
-
-    private fun recordRecommendationRejection(track: NativeTrack, contextText: String?) {
-        // Queue removal is an explicit, cross-context dislike. Keep the context signal too,
-        // but do not make persistence depend on an active AI request.
-        runCatching { PipoGraph.recommendationFeedbackLog.reject(track) }
-        val text = contextText?.trim().orEmpty()
-        if (text.isNotBlank()) {
-            runCatching { PipoGraph.recommendationFeedbackLog.rejectForContext(track, text) }
-        }
-        DiagnosticsLogStore.record(
-            area = "ai_agent",
-            event = "recommendation_context_rejected",
-            fields = mapOf(
-                "trackId" to track.id,
-                "neteaseId" to track.neteaseId,
-                "title" to track.title,
-                "artist" to track.artist,
-                "context" to text.take(96),
-            ),
-        )
     }
 
     private fun isSystemRecommendationContext(text: String): Boolean {
@@ -414,11 +480,17 @@ class PlayerViewModel(
     private var nextArtworkPrefetched = false
     private var nextArtworkRetryAtMs = 0L
     private var prewarmingNextKey: String? = null
-    private var prewarmedNextKey: String? = null
+    private var prewarmingResolvedKey: String? = null
+    /**
+     * 整曲完成时同时记住队列侧请求 key 与实际预热 key：交接/拼接保护下一首时重签地址
+     * 不回写队列，两者不同；只记实际 key 会让每个位置 tick 都把同一首重新排队。
+     */
+    private var prewarmedNextKeys: Set<String> = emptySet()
     /** 让路后复用同一首已解析 URL，恢复水位时不反复触发重签。 */
     private var resolvedPrewarmTrackId: String? = null
     private var resolvedPrewarmTrack: NativeTrack? = null
     private val prewarmFailureBackoffUntilMs = HashMap<String, Long>()
+    private var nextEarlyPrewarmNetworkCheckAtMs = 0L
     private var autoMixFeatureJob: Job? = null
     private var autoMixFeatureKey: String? = null
     private val autoMixFeatureBackoffUntilMs = HashMap<String, Long>()
@@ -450,10 +522,48 @@ class PlayerViewModel(
 
     private var queueLookup: QueueLookup? = null
 
+    private data class LyricQueueRemoval(
+        val generation: Int,
+        val fromId: String, val fromIndex: Int, val fromMs: Long,
+        val toId: String, val toIndex: Int, val toMs: Long,
+    )
+
+    private data class ManualTrackSelection(val fromId: String, val targetId: String)
+
+    private var manualTrackSelection: ManualTrackSelection? = null
+
     private val listener = object : Player.Listener {
+        private var pendingAppleHandoffId: String? = null
+        private var lastLyricRemoval: LyricQueueRemoval? = null
+
         override fun onEvents(player: Player, events: Player.Events) {
+            if (ListenTogetherHost.isActive) return
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED) && PlaybackSessionClock.ownsExternalTimeline) {
+                // External tools replace the complete timeline; obsolete foreground phases
+                // must not append their old planned remainder into that timeline.
+                playGen += 1
+                cancelStartupPlayback()
+                queueSelectionJob?.cancel()
+            }
+            // The playback service distinguishes a genuine takeover from a parked player's focus callback.
             syncFrom(player, timelineChanged = events.contains(Player.EVENT_TIMELINE_CHANGED))
+            val manual = manualTrackSelection
+            // MediaController can mask a seek before the service plays the selected item.
+            if (manual != null && player.currentMediaItem?.mediaId == manual.targetId &&
+                LocalLyricClock.read(player) >= 0L
+            ) {
+                manualTrackSelection = null
+                ManualTrackChanges.report(manual.fromId, manual.targetId)
+            }
             behaviorTracker.onIsPlayingChanged(player, state, player.isPlaying)
+            // 搜索、提交队列或解析失败都不算听歌。只消费这一轮点选真正开始播放的首曲。
+            val selected = searchSelection
+            if (selected?.resolvedId != null && player.isPlaying) {
+                searchSelection = null
+                if (selected.generation == playGen && player.currentMediaItem?.mediaId == selected.resolvedId) {
+                    PipoGraph.recommendationFeedbackLog.onSearchPlayback(selected.track, selected.owner, selected.selectedAtMs)
+                }
+            }
         }
 
         override fun onMediaItemTransition(
@@ -461,6 +571,11 @@ class PlayerViewModel(
             reason: Int,
         ) {
             lyricPlaybackDiscontinuitySequence += 1L
+            val manual = manualTrackSelection
+            if (manual != null && (mediaItem?.mediaId != manual.targetId || reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)) {
+                manualTrackSelection = null
+            }
+            if (ListenTogetherHost.isActive) return
             controller?.let { behaviorTracker.onMediaItemTransition(it, state) }
             DiagnosticsLogStore.record(
                 area = "playback",
@@ -472,6 +587,12 @@ class PlayerViewModel(
                 ),
             )
             updateUrlRefreshTriedOnTransition(mediaItem?.mediaId, reason)
+            // Preparing a paused native item under Apple must not count as a listen.
+            pendingAppleHandoffId = mediaItem?.mediaId?.takeIf {
+                MixedPlayback.timeline?.current?.musicSource?.providerId == MusicProviders.APPLE &&
+                    controller?.playWhenReady == false
+            }
+            if (pendingAppleHandoffId != null) return
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 if (behaviorTracker.previousReachedCompletionThreshold()) {
                     logEventForPrev(BehaviorType.Completed, completionPctOverride = 1f)
@@ -492,39 +613,82 @@ class PlayerViewModel(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            if (ListenTogetherHost.isActive) return
             val sameItem = oldPosition.mediaItem?.mediaId == newPosition.mediaItem?.mediaId &&
                 oldPosition.mediaItemIndex == newPosition.mediaItemIndex
             val sourceAdjustment = sameItem && (
                 reason == Player.DISCONTINUITY_REASON_INTERNAL ||
                     reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
                 )
-            // 起播/seek 后的数据源位置修正不是一次新的用户跳转，不能重播已画出的歌词。
-            // 显式 seek、切歌和单曲循环仍立即重锚，包括真正的向后拖动。
-            if (!sourceAdjustment) lyricPlaybackDiscontinuitySequence += 1L
+            // 后台补齐队列可能重发上次换曲的 REMOVE。当前曲已经向前播过落点时，
+            // 同一批播放里完全相同的旧事件不应再次打断歌词的跟随动画。
+            val fromId = oldPosition.mediaItem?.mediaId
+            val toId = newPosition.mediaItem?.mediaId
+            val removal = if (reason == Player.DISCONTINUITY_REASON_REMOVE &&
+                !fromId.isNullOrEmpty() && !toId.isNullOrEmpty() && fromId != toId
+            ) {
+                LyricQueueRemoval(
+                    playGen,
+                    fromId, oldPosition.mediaItemIndex, oldPosition.positionMs,
+                    toId, newPosition.mediaItemIndex, newPosition.positionMs,
+                )
+            } else null
+            val repeatedRemoval = removal != null && removal == lastLyricRemoval &&
+                controller?.let { player ->
+                    player.isConnected && player.currentMediaItem?.mediaId == removal.toId &&
+                        player.currentMediaItemIndex == removal.toIndex &&
+                        player.currentPosition - removal.toMs > 500L
+                } == true
+            // 真正的 seek、切歌和单曲循环仍立即重锚。数据源的微调由逐帧时钟处理。
+            val resetClock = !sourceAdjustment && !repeatedRemoval
+            if (resetClock) {
+                lastLyricRemoval = removal
+                // 控制器先响应拖动，服务稍后执行。交接期间只跟随用户指定的落点。
+                lyricSeekUntilMs = if (sameItem && reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    SystemClock.elapsedRealtime() + 160L
+                } else 0L
+                lyricPlaybackDiscontinuitySequence += 1L
+            }
             DiagnosticsLogStore.record(
                 area = "lyrics",
                 event = "position_discontinuity",
                 fields = mapOf(
                     "trackId" to newPosition.mediaItem?.mediaId,
-                    "reason" to reason, "clockReset" to !sourceAdjustment,
+                    "reason" to reason, "clockReset" to resetClock, "repeatedRemoval" to repeatedRemoval,
                     "fromMs" to oldPosition.positionMs, "toMs" to newPosition.positionMs,
                 ),
             )
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            manualTrackSelection = null
+            if (ListenTogetherHost.isActive) return
             handlePlaybackError(error)
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST &&
+                !ListenTogetherHost.isActive && !startupPlaybackPending
+            ) {
+                cancelPendingQueueSelection()
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (ListenTogetherHost.isActive) return
             if (playbackState == Player.STATE_ENDED) {
                 recoverEndedPlaybackState()
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (ListenTogetherHost.isActive) return
             controller?.let { behaviorTracker.onIsPlayingChanged(it, state, isPlaying) }
             if (isPlaying) {
+                if (pendingAppleHandoffId != null && pendingAppleHandoffId == controller?.currentMediaItem?.mediaId) {
+                    pendingAppleHandoffId = null
+                    logEventForCurrent(BehaviorType.PlayStarted)
+                }
                 userPausedPlayback = false
                 recoverySkipCount = 0
                 scheduleStablePlaybackReset()
@@ -577,7 +741,7 @@ class PlayerViewModel(
     ) {
         val player = controller ?: initialPlayer
         if (refreshingUrlForTrack == track.id) return
-        if (CrossfadeController.protectsMediaItem(track.id)) return
+        if (protectsForUrlRefresh(track.id)) return
         val endedRecovery = reason == "ended-recovery"
         val recoveryMediaId = player.currentMediaItem?.mediaId
         val recoveryQueueVersion = PlaybackSessionClock.currentQueueVersion()
@@ -617,20 +781,20 @@ class PlayerViewModel(
             ?: maxOf(player.currentPosition, positionMs).coerceAtLeast(0L)
         val targetTrackId = track.id
         setResolvingPlayback(true)
-        viewModelScope.launch {
+        viewModelScope.launchWithAgentStorageLease {
             try {
                 val fresh = fetchPlayable(track)
                 val livePlayer = controller ?: run {
                     urlRefreshTried.remove(targetTrackId)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
-                if (CrossfadeController.protectsMediaItem(targetTrackId) ||
+                if (protectsForUrlRefresh(targetTrackId) ||
                     (endedRecovery &&
                         (CrossfadeController.ownsTransition ||
-                            livePlayer.playbackState != Player.STATE_ENDED ||
+                            !livePlayer.playWhenReady || livePlayer.playbackState != Player.STATE_ENDED ||
                             livePlayer.currentMediaItem?.mediaId != recoveryMediaId ||
                             !PlaybackSessionClock.isCurrent(recoveryQueueVersion) || userPausedPlayback))
-                ) return@launch
+                ) return@launchWithAgentStorageLease
                 if (fresh == null) {
                     DiagnosticsLogStore.record(
                         area = "playback",
@@ -638,7 +802,7 @@ class PlayerViewModel(
                         fields = trackFields(track) + mapOf("reason" to reason),
                     )
                     controller?.let(::skipToNextOrStop)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
                 DiagnosticsLogStore.record(
                     area = "playback",
@@ -670,14 +834,24 @@ class PlayerViewModel(
                         userPausedPlayback = false
                         livePlayer.play()
                     }
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
                 val updatedQueueIndex = state.queue.indexOfFirst { it.id == targetTrackId }
                 // replace 可能暂时把播放器的位置归零；必须在改音源之前保存当前听到的位置。
                 val replacingCurrent = livePlayer.currentMediaItemIndex == updatedIdx
-                val positionBeforeReplacement = if (replacingCurrent) livePlayer.currentPosition.coerceAtLeast(0L) else 0L
+                // 拼接条目：控制器报告的是源时间，换回原始条目后要按原条目坐标续播。
+                val itemBeforeReplacement = livePlayer.getMediaItemAt(updatedIdx)
+                val splice = SpliceRuntime.coordinator
+                fun toReplacementPosition(positionMs: Long): Long =
+                    splice?.originalItemPositionFromSource(itemBeforeReplacement, positionMs) ?: positionMs
+                val positionBeforeReplacement = if (replacingCurrent) {
+                    toReplacementPosition(livePlayer.currentPosition.coerceAtLeast(0L))
+                } else {
+                    0L
+                }
+                val convertedResumePosMs = toReplacementPosition(resumePosMs)
                 val replacement = if (replacingCurrent) {
-                    livePlayer.getMediaItemAt(updatedIdx).buildUpon()
+                    (splice?.replacementBase(itemBeforeReplacement) ?: itemBeforeReplacement).buildUpon()
                         .setUri(fresh.url)
                         .setCustomCacheKey(fresh.cacheKey)
                         .build()
@@ -700,7 +874,7 @@ class PlayerViewModel(
                     } else {
                         0L
                     }
-                    val latestResumePosMs = maxOf(resumePosMs, positionBeforeReplacement, liveCurrentPosMs)
+                    val latestResumePosMs = maxOf(convertedResumePosMs, positionBeforeReplacement, liveCurrentPosMs)
                     livePlayer.seekTo(updatedIdx, latestResumePosMs)
                     livePlayer.prepare()
                     userPausedPlayback = false
@@ -713,12 +887,23 @@ class PlayerViewModel(
         }
     }
 
+    /**
+     * 换签/恢复前的保护判断：实时交接期间不动；拼接提交只是“下一首被换成本地条目、当前曲结束点缩短”，
+     * 恢复当前曲时先撤销提交再继续（以前直接放弃，播放键成了空操作）。
+     */
+    private fun protectsForUrlRefresh(mediaId: String): Boolean {
+        if (CrossfadeController.protectsRealtimeTransition(mediaId)) return true
+        return SpliceRuntime.coordinator?.releaseForRecovery(mediaId) == true
+    }
+
     private fun recoverEndedPlaybackState() {
+        // The physical queue may end just before Apple. Only the mixed owner may advance it.
+        if (MixedPlayback.active) return
         val player = controller ?: return
         if (BackgroundAgentContinuation.isActive()) return
         // 下一首可能已由辅助播放器播出了头段，ENDED 的唯一接管者此时是 Service。
         if (CrossfadeController.ownsTransition || player.playbackState != Player.STATE_ENDED) return
-        if (state.queue.isEmpty() || userPausedPlayback) return
+        if (state.queue.isEmpty() || userPausedPlayback || !player.playWhenReady) return
         if (state.playbackMode == PlaybackQueueMode.OrderOnce) return
         DiagnosticsLogStore.record(
             area = "playback",
@@ -831,6 +1016,10 @@ class PlayerViewModel(
     }
 
     private fun skipToNextOrStop(p: Player) {
+        if (DjMode.current()?.stationId != null) {
+            p.pause()
+            return
+        }
         if (recoverySkipCount >= MAX_RECOVERY_SKIPS) {
             DiagnosticsLogStore.record(
                 area = "playback",
@@ -895,7 +1084,7 @@ class PlayerViewModel(
     }
 
     private fun deferAgentPlayback(request: PendingAgentPlayback, reason: String) {
-        pendingAgentPlayback = request
+        pendingAgentPlayback.addLast(request)
         DiagnosticsLogStore.record(
             area = "queue",
             event = "agent_play_deferred",
@@ -903,15 +1092,9 @@ class PlayerViewModel(
                 "reason" to reason,
                 "type" to when (request) {
                     is PendingAgentPlayback.Replace -> "replace"
-                    is PendingAgentPlayback.Insert -> "insert"
-                    is PendingAgentPlayback.QueueNext -> "queue_next"
-                    is PendingAgentPlayback.InsertBatch -> "insert_batch"
                 },
                 "count" to when (request) {
                     is PendingAgentPlayback.Replace -> request.initialBatch.size
-                    is PendingAgentPlayback.Insert -> 1
-                    is PendingAgentPlayback.QueueNext -> 1
-                    is PendingAgentPlayback.InsertBatch -> request.tracks.size
                 },
             ),
         )
@@ -939,9 +1122,8 @@ class PlayerViewModel(
     }
 
     private fun drainPendingAgentPlayback(reason: String) {
-        val request = pendingAgentPlayback ?: return
         if (controller == null) return
-        pendingAgentPlayback = null
+        val request = pendingAgentPlayback.removeFirstOrNull() ?: return
         DiagnosticsLogStore.record(
             area = "queue",
             event = "agent_play_deferred_flush",
@@ -949,22 +1131,153 @@ class PlayerViewModel(
                 "reason" to reason,
                 "type" to when (request) {
                     is PendingAgentPlayback.Replace -> "replace"
-                    is PendingAgentPlayback.Insert -> "insert"
-                    is PendingAgentPlayback.QueueNext -> "queue_next"
-                    is PendingAgentPlayback.InsertBatch -> "insert_batch"
                 },
             ),
         )
         when (request) {
             is PendingAgentPlayback.Replace -> playFromAgent(request.initialBatch, request.source, request.queueVersion, request.requestId)
-            is PendingAgentPlayback.Insert -> insertNext(request.track, request.queueVersion, request.requestId)
-            is PendingAgentPlayback.QueueNext -> queueNext(request.track, request.queueVersion, request.requestId)
-            is PendingAgentPlayback.InsertBatch ->
-                queueNextBatch(request.tracks, request.jumpToInserted, request.queueVersion, request.requestId)
+        }
+        if (pendingAgentPlayback.isNotEmpty()) drainPendingAgentPlayback(reason)
+    }
+
+    // Both engines share MixedPlayback. Only the currently playing Apple item uses this projection.
+    private val apple = if (BuildConfig.THREE_CHANNELS) ApplePlaybackPresentation(appContext, viewModelScope, repository) {
+        playGen++
+        cancelStartupPlayback()
+        cancelPendingQueueSelection()
+        pendingControllerAction = null
+        pendingAgentPlayback.clear()
+        searchSelection = null
+        if (controller?.playWhenReady == true) controller?.pause()
+    } else null
+
+    private val activeApple get() = apple?.takeIf { projection ->
+        val frame = MixedPlayback.timeline
+        frame != null && frame.current.musicSource?.providerId == MusicProviders.APPLE &&
+            projection.state?.currentTrackId == frame.current.id && !ListenTogetherHost.isActive
+    }
+    val displayedState: PlayerUiState
+        get() {
+            val frame = MixedPlayback.timeline
+            val visible = activeApple?.state ?: state
+            if (frame == null || ListenTogetherHost.isActive) return visible
+            // The previous player's last item can outlive its transport. Never splice it into the live shelf.
+            val current = frame.current
+            if (current.id != visible.currentTrackId || frame.appleUnavailable && activeApple == null) {
+                return PlayerUiState(
+                    queue = frame.tracks, currentIndex = frame.index, playbackMode = frame.mode,
+                    currentTrackId = current.id, title = current.title, artist = current.artist, album = current.album,
+                    artworkUrl = current.artworkUrl, durationMs = current.durationMs, isReady = true,
+                    isAppleMusic = current.musicSource?.providerId == MusicProviders.APPLE,
+                    isLoading = !frame.appleUnavailable || MixedPlayback.switching,
+                )
+            }
+            return visible.copy(queue = frame.tracks, currentIndex = frame.index, playbackMode = frame.mode,
+                isLoading = visible.isLoading || MixedPlayback.switching,
+                sourceProviderId = visible.sourceProviderId ?: current.musicSource?.providerId)
+        }
+    private val awaitingMixedTrack get() = !ListenTogetherHost.isActive && MixedPlayback.timeline?.let {
+        it.current.id != (activeApple?.state ?: state).currentTrackId
+    } == true
+    private val parkedPosition get() = MixedPlayback.timeline?.takeIf {
+        it.appleUnavailable && !ListenTogetherHost.isActive
+    }?.parkedPositionMs
+    val displayedPositionMs: Long get() = parkedPosition ?: if (awaitingMixedTrack) 0L else activeApple?.positionMs ?: positionMs
+    internal val displayedSpeed: Float get() = activeApple?.speed ?: lyricPlaybackSpeed
+    internal val displayedDiscontinuity: Long get() = activeApple?.discontinuity ?: lyricPlaybackDiscontinuitySequence
+    internal fun displayedTime(): Long = parkedPosition ?: if (awaitingMixedTrack) 0L else activeApple?.currentPosition() ?: currentPlaybackPositionMs()
+
+    fun playMixedQueue(
+        tracks: List<NativeTrack>, source: ContinuousQueueSource?, fromSearch: Boolean,
+        onReady: () -> Unit, onFailure: (String) -> Unit, onSettled: () -> Unit,
+    ) {
+        val bridge = apple ?: return onFailure("无法播放，请稍后重试")
+        val search = if (fromSearch && tracks.size == 1) SearchSelection(
+            manualRequestId("mixed-search"), tracks.first(), PipoGraph.recommendationFeedbackLog.currentAccountKey(),
+            System.currentTimeMillis(),
+        ) else null
+        val seed = if (search != null) MixedPlayback.nativeTimeline(state.queue, state.currentIndex, state.playbackMode.name)
+            else null
+        bridge.play(tracks, source, preferSettings = search == null, nativeTimeline = seed, onReady = {
+            val selected = MixedPlayback.timeline?.current
+            if (search != null && selected != null) {
+                if (selected.musicSource?.providerId == MusicProviders.APPLE ||
+                    (controller?.isPlaying == true && controller?.currentMediaItem?.mediaId == selected.id)) {
+                    PipoGraph.recommendationFeedbackLog.onSearchPlayback(search.track, search.owner, search.selectedAtMs)
+                } else searchSelection = search.copy(resolvedId = selected.id, generation = playGen)
+            }
+            onReady()
+        }, onFailure = onFailure, onSettled = onSettled)
+    }
+
+    suspend fun queueNextSelection(track: NativeTrack): Boolean {
+        if (ListenTogetherHost.isActive) return track.musicSource?.providerId != MusicProviders.APPLE && queueNext(track)
+        if (!MixedPlayback.active && track.musicSource?.providerId != MusicProviders.APPLE &&
+            (!MixedPlayback.eligible(state.queue) || !MixedPlayback.eligible(listOf(track)))) return queueNext(track)
+        val selection = PlaybackSessionClock.currentSelectionRevision()
+        return try {
+            if (!MixedPlayback.active && !MixedPlayback.adoptNative(
+                    appContext, state.queue, state.currentIndex, state.playbackMode.name, selection,
+                )) return false
+            MixedPlayback.command("insert", org.json.JSONObject(), listOf(track), selection)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
     }
 
     init {
+        viewModelScope.launch {
+            ListenTogetherHost.roomPlayback.collect { room ->
+                if (room != null) {
+                    if (MixedPlayback.active) apple?.releaseToLocal()
+                    syncRoomPresentation(room)
+                } else {
+                    localPresentation?.let { (previous, previousPosition) ->
+                        localPresentation = null
+                        presentedRoomEpoch = null
+                        loadedLyricsFor = null
+                        state = previous
+                        positionMs = previousPosition
+                        controller?.let { syncFrom(it) }
+                    }
+                }
+            }
+        }
+        PlayerPresentationState.attach(this) {
+            val shown = displayedState
+            val request = currentLyricsRequest?.takeIf { it.trackId == shown.currentTrackId }
+            val observedPositionMs = displayedTime()
+            org.json.JSONObject().put("media_id", shown.currentTrackId)
+                .put("title", shown.title).put("artist", shown.artist).put("album", shown.album)
+                .put("has_artwork_uri", !shown.artworkUrl.isNullOrBlank())
+                .put("lyrics_status", when {
+                    shown.isLyricsLoading -> "loading"
+                    shown.lyrics.isNotEmpty() -> "loaded"
+                    request?.result?.isFailure == true -> "load_failed"
+                    request?.result != null || shown.isAppleMusic -> "no_lyrics_returned"
+                    else -> "not_requested"
+                })
+                .put("lyrics_line_count", shown.lyrics.size)
+                .put("current_lyric", shown.lyrics.lastOrNull {
+                    observedPositionMs >= it.startMs && observedPositionMs - it.startMs < it.durationMs
+                }?.text?.take(160) ?: org.json.JSONObject.NULL)
+                .put("mixtape_mapping_status", request?.studioRecord?.presentation?.status ?: org.json.JSONObject.NULL)
+        }
+        viewModelScope.launch {
+            PipoGraph.studioMixtapes.metadataUpdates.collect { resultId ->
+                if (app.pipo.nativeapp.data.studio.StudioPlaybackSlice.resultId(nextLyricsRequest?.trackId) == resultId) {
+                    nextLyricsRequest?.deferred?.cancel()
+                    nextLyricsRequest = null
+                }
+                val player = controller
+                if (player != null && app.pipo.nativeapp.data.studio.StudioPlaybackSlice.resultId(player.currentMediaItem?.mediaId) == resultId) {
+                    loadedLyricsFor = null
+                    syncFrom(player) // Reload display data only; keep the audio, position and queue.
+                }
+            }
+        }
         lastAgentContinuousSource = BackgroundAgentContinuation.currentSource()
             ?: lastPlaybackStore.restoreContinuation(repository, state.queue.getOrNull(state.currentIndex), state.queue)
         if (lastAgentContinuousSource != null) {
@@ -987,9 +1300,10 @@ class PlayerViewModel(
                 .collect { mode ->
                     preferredPlaybackMode = mode
                     val preserveRestoredMode = firstSettings &&
-                        (lastAgentContinuousSource != null || BackgroundAgentContinuation.isActive())
+                        (savedSnapshot?.mixed != null || lastAgentContinuousSource != null || BackgroundAgentContinuation.isActive() ||
+                            RestoredPlaybackQueue.savedMode() != null)
                     firstSettings = false
-                    if (!preserveRestoredMode && state.playbackMode != mode) {
+                    if (!MixedPlayback.active && !preserveRestoredMode && state.playbackMode != mode) {
                         applyPlaybackModePreference(mode, persist = false)
                     }
                 }
@@ -1001,57 +1315,28 @@ class PlayerViewModel(
                     controller = player
                     lyricPlaybackDiscontinuitySequence += 1L
                     player.addListener(listener)
-                    if (pendingAgentPlayback != null) {
+                    if (ListenTogetherHost.isActive) {
+                        ListenTogetherHost.roomPlayback.value?.let(::syncRoomPresentation)
+                        return@runCatching
+                    }
+                    if (MixedPlayback.active) {
+                        if (activeApple != null && player.playWhenReady) player.pause()
+                        syncFrom(player)
+                        return@runCatching
+                    }
+                    val pendingAction = pendingControllerAction
+                    pendingControllerAction = null
+                    if (pendingAction != null) {
+                        pendingAgentPlayback.clear()
+                        if (player.mediaItemCount > 0) {
+                            state = state.copy(queue = queueMatchingPlayerTimeline(player, state.queue))
+                            syncFrom(player)
+                        }
+                        pendingAction()
+                    } else if (pendingAgentPlayback.isNotEmpty()) {
                         drainPendingAgentPlayback("controller_ready")
                     } else if (player.mediaItemCount == 0) {
-                        // 优先复原上次播放快照（同步立即装上，杀掉黑屏 + 跳到 playlist[0] 的尴尬）
-                        val snap = savedSnapshot
-                        if (snap != null && snap.queue.isNotEmpty()) {
-                            val restoreGeneration = playGen
-                            viewModelScope.launch {
-                                runCatching {
-                                    val resolved = resolvePlayableQueue(snap.queue)
-                                        .filter { it.streamUrl.isNotBlank() }
-                                    if (resolved.isEmpty()) return@runCatching
-                                    if (playGen != restoreGeneration || player.mediaItemCount > 0) return@runCatching
-                                    val targetIdx = snap.currentIndex.coerceIn(0, resolved.size - 1)
-                                    state = state.copy(
-                                        queue = resolved,
-                                        currentIndex = targetIdx,
-                                        playbackMode = if (lastAgentContinuousSource != null) state.playbackMode else preferredPlaybackMode,
-                                    )
-                                    player.setMediaItems(
-                                        toMediaItems(resolved),
-                                        targetIdx,
-                                        safeResumePosition(
-                                            snap.positionMs,
-                                            resolved.getOrNull(targetIdx)?.durationMs ?: 0L,
-                                        ),
-                                    )
-                                    applyPlaybackMode(player)
-                                    player.prepare()
-                                    // 不要 play()——等用户点
-                                    syncFrom(player)
-                                }
-                            }
-                        } else {
-                            viewModelScope.launch {
-                                runCatching {
-                                    repository.refreshAccount()
-                                    repository.refreshPlaylists()
-                                    val playlistId = repository.playlists.first().firstOrNull()?.id
-                                        ?: return@runCatching
-                                    val tracks = resolvePlayableQueue(repository.tracksForPlaylist(playlistId))
-                                        .filter { it.streamUrl.isNotBlank() }
-                                    if (tracks.isEmpty()) return@runCatching
-                                    state = state.copy(queue = tracks, playbackMode = preferredPlaybackMode)
-                                    player.setMediaItems(toMediaItems(tracks))
-                                    applyPlaybackMode(player)
-                                    player.prepare()
-                                    syncFrom(player)
-                                }
-                            }
-                        }
+                        startStartupPlayback(player, savedSnapshot)
                     } else {
                         // Service 可在界面离开期间换队列或续歌，重连必须先读取实际时间线。
                         state = state.copy(queue = queueMatchingPlayerTimeline(player, state.queue))
@@ -1072,16 +1357,180 @@ class PlayerViewModel(
         )
     }
 
+    private fun cancelStartupPlayback() {
+        startupPlaybackSequence += 1L
+        startupPlaybackJob?.cancel()
+        startupPlaybackJob = null
+        startupPlaybackPending = false
+        startupPlayRequested = false
+    }
+
+    /** 先恢复持久曲目身份；后续分批插入其前后歌曲，不移动当前曲或沿用失效曲的进度。 */
+    private fun startStartupPlayback(
+        player: Player,
+        snapshot: LastPlaybackStore.Snapshot?,
+        playRequested: Boolean = false,
+        allowNextFallback: Boolean = true,
+    ) {
+        cancelStartupPlayback()
+        val sequence = startupPlaybackSequence
+        val generation = playGen
+        val replacingTimeline = playRequested && player.mediaItemCount > 0
+        startupPlaybackPending = true
+        startupPlayRequested = playRequested
+        fun isCurrent() = sequence == startupPlaybackSequence && generation == playGen && controller === player
+        startupPlaybackJob = viewModelScope.launchWithAgentStorageLease {
+            try {
+                val snap = snapshot ?: run {
+                    repository.refreshAccount()
+                    repository.refreshPlaylists()
+                    val playlistId = repository.playlists.first().firstOrNull()?.id
+                        ?: return@launchWithAgentStorageLease
+                    val tracks = repository.tracksForPlaylist(playlistId)
+                    LastPlaybackStore.Snapshot(tracks, 0, 0L)
+                }
+                if (!isCurrent() || (!replacingTimeline && player.mediaItemCount > 0) || snap.queue.isEmpty()) return@launchWithAgentStorageLease
+                if (snap.mixed != null && MixedPlayback.eligible(snap.queue) && !replacingTimeline) {
+                    val restored = MixedPlayback.restore(appContext, snap, PlaybackSessionClock.currentSelectionRevision(),
+                        playRequested = { startupPlayRequested }, valid = ::isCurrent)
+                    if (!restored && isCurrent() && !MixedPlayback.active) {
+                        // Never discard Apple rows just because the current URL could not be resolved.
+                        state = state.copy(isReady = true, isLoading = false)
+                    }
+                    return@launchWithAgentStorageLease
+                }
+                val targetIndex = snap.queue.indexOfFirst { it.id == snap.currentTrackId }
+                    .takeIf { it >= 0 } ?: snap.currentIndex.coerceIn(0, snap.queue.lastIndex)
+                val failedIds = HashSet<String>()
+                var resolvedTarget: NativeTrack? = null
+                for (index in targetIndex..snap.queue.lastIndex) {
+                    val track = snap.queue[index]
+                    if (snapshot != null && state.queue.none { it.id == track.id }) continue
+                    val resolved = resolveSinglePlayable(track)?.takeIf { it.streamUrl.isNotBlank() }
+                    if (!isCurrent() || (!replacingTimeline && player.mediaItemCount > 0)) return@launchWithAgentStorageLease
+                    if (snapshot != null && state.queue.none { it.id == track.id }) continue
+                    if (resolved != null) {
+                        resolvedTarget = resolved
+                        break
+                    }
+                    failedIds.add(track.id)
+                    if (!allowNextFallback) break
+                }
+                // 队尾已无可播项时保持暂停，不能绕回前面的歌并套上旧进度。
+                val target = resolvedTarget ?: run {
+                    if (startupPlayRequested) {
+                        android.widget.Toast.makeText(appContext, "这首歌暂时无法播放，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    return@launchWithAgentStorageLease
+                }
+                val plannedQueue = (if (snapshot != null) state.queue else snap.queue).mapNotNull { track ->
+                    if (track.id in failedIds) null else if (track.id == target.id) target else track
+                }
+                val currentIndex = plannedQueue.indexOfFirst { it.id == target.id }
+                val resumePosition = if (target.id == snap.currentTrackId) {
+                    safeResumePosition(snap.positionMs, target.durationMs)
+                } else 0L
+                state = state.copy(
+                    queue = plannedQueue,
+                    currentIndex = currentIndex,
+                    currentTrackId = target.id,
+                    sourceProviderId = target.musicSource?.providerId,
+                    playbackMode = if (lastAgentContinuousSource != null) state.playbackMode else preferredPlaybackMode,
+                )
+                positionMs = resumePosition
+                userPausedPlayback = !startupPlayRequested
+                player.pause()
+                player.setMediaItems(listOf(toMediaItem(target, plannedQueue, currentIndex)), 0, resumePosition)
+                applyPlaybackMode(player)
+                player.prepare()
+                if (startupPlayRequested) {
+                    userPausedPlayback = false
+                    player.play()
+                }
+                syncFrom(player)
+                // 先补接下来要听的，再补前面的；插入按完整计划定位，顺序始终不变。
+                val remaining = plannedQueue.drop(currentIndex + 1) + plannedQueue.take(currentIndex)
+                for (chunk in appendResolveChunks(remaining)) {
+                    if (!isCurrent()) return@launchWithAgentStorageLease
+                    val resolved = resolvePlayableQueue(chunk).filter { it.streamUrl.isNotBlank() }
+                    if (!isCurrent()) return@launchWithAgentStorageLease
+                    appendResolvedQueueTracks(player, resolved)
+                }
+                if (!isCurrent()) return@launchWithAgentStorageLease
+                val loadedQueue = queueMatchingPlayerTimeline(player, state.queue)
+                state = state.copy(queue = loadedQueue, currentIndex = currentQueueIndexFor(player, loadedQueue))
+                syncFrom(player)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrent()) {
+                    DiagnosticsLogStore.record("playback", "startup_restore_failed", mapOf("error" to error.message))
+                    if (startupPlayRequested) {
+                        android.widget.Toast.makeText(appContext, "这首歌暂时无法播放，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                if (sequence == startupPlaybackSequence) {
+                    startupPlaybackPending = false
+                    startupPlayRequested = false
+                }
+            }
+        }
+    }
+
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun toggle() {
-        val player = controller ?: return
+        if (ListenTogetherHost.toggle()) return
+        if (MixedPlayback.timeline?.appleUnavailable == true) return MixedPlayback.resumeParked()
+        activeApple?.let { it.toggle(); return }
+        val player = controller ?: run {
+            if (pendingControllerAction == null && pendingAgentPlayback.isEmpty()) {
+                pendingControllerAction = { toggle() }
+            }
+            return
+        }
+        if (startupPlaybackPending) {
+            if (player.mediaItemCount == 0) {
+                startupPlayRequested = !startupPlayRequested
+            } else {
+                startupPlayRequested = !player.playWhenReady
+                userPausedPlayback = !startupPlayRequested
+                if (startupPlayRequested) {
+                    ensurePlayerLive(player)
+                    player.play()
+                } else player.pause()
+                syncFrom(player)
+            }
+            if (!startupPlayRequested) {
+                queueSelectionGeneration += 1L
+                queueSelectionJob?.cancel()
+                queueSelectionJob = null
+                setResolvingPlayback(false)
+            }
+            return
+        }
+        if (player.mediaItemCount == 0) {
+            if (resolvingPlayback) return
+            val snapshot = state.queue.takeIf { it.isNotEmpty() }?.let {
+                savedSnapshot?.takeIf { snap -> snap.mixed != null && snap.queue === it &&
+                    snap.currentIndex == state.currentIndex }?.copy(positionMs = positionMs)
+                    ?: LastPlaybackStore.Snapshot(it, state.currentIndex, positionMs)
+            }
+            if (snapshot != null || !state.isReady) {
+                startStartupPlayback(player, snapshot, playRequested = true)
+            }
+            return
+        }
+        val shouldPause = player.isPlaying || (player.playWhenReady &&
+            player.playbackState == Player.STATE_BUFFERING && player.playerError == null)
         DiagnosticsLogStore.record(
             area = "playback",
-            event = if (player.isPlaying) "pause_tap" else "play_tap",
+            event = if (shouldPause) "pause_tap" else "play_tap",
             fields = currentTrackFields() + mapOf("positionMs" to positionMs),
         )
-        if (player.isPlaying) {
+        if (shouldPause) {
             userPausedPlayback = true
+            cancelPendingQueueSelection()
             player.pause()
         } else {
             // STATE_IDLE/ENDED/error 时直接 play() 经常只会拿同一条死 URL 再失败。
@@ -1157,12 +1606,20 @@ class PlayerViewModel(
      */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun applyAgentQueueRequest(request: AgentQueueRequest): QueueCommitResult {
+        if (ListenTogetherHost.isActive) return QueueCommitResult.Rejected(
+            request, "room_uses_server_queue", listOf("请在一起听的房间队列中操作。"),
+        )
+        if (request.tracks.any { it.musicSource?.providerId == MusicProviders.APPLE }) {
+            // This synchronous path commits Media3-only DJ/room plans. Mixed queues require engine confirmation.
+            return QueueCommitResult.Rejected(request, "mixed_queue_required", listOf("当前播放方式不支持 Apple Music。"))
+        }
         val result = playbackOrchestrator.applyAgentRequest(request)
         when (result) {
             is QueueCommitResult.Success -> {
                 // 前台已接管新的主队列（包括 continuous=null 的普通替换），后台 service
                 // 持有的旧 source 不能在稍后完成 fetch 后再向这个队列追加。
                 if (request.operation != QueueOperation.InsertNext) {
+                    apple?.releaseToLocal()
                     BackgroundAgentContinuation.clear()
                 }
                 rememberActiveRecommendationContext(request)
@@ -1186,8 +1643,8 @@ class PlayerViewModel(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun scheduleTransitionPrepare(plan: CommittedQueuePlan) {
-        if (!SeamlessRuntimeFlags.current.transitionPreparerEnabled) return
         transitionPrepareJob?.cancel()
+        if (!SeamlessRuntimeFlags.current.transitionPreparerEnabled || plan.tracks.any { it.id.startsWith("studio-mixtape:") }) return
         transitionPrepareJob = viewModelScope.launch {
             val report = transitionPreparer.prepareAhead(plan)
             applyPreparedTracks(report.resolvedTracks, plan.queueVersion)
@@ -1241,6 +1698,7 @@ class PlayerViewModel(
         queueVersion: Long? = null,
         requestId: String = "",
     ): Boolean {
+        if (ListenTogetherHost.command("select", track = track)) return true
         if (queueVersion == null) {
             return applyAgentQueueRequest(
                 AgentQueueRequest(
@@ -1253,80 +1711,7 @@ class PlayerViewModel(
                 ),
             ) is QueueCommitResult.Success
         }
-        val committedQueueVersion = queueVersion
-        if (!track.canResolveAudio) return false
-        if (controller == null) {
-            deferAgentPlayback(PendingAgentPlayback.Insert(track, committedQueueVersion, requestId), "controller_not_ready")
-            return true
-        }
-        DiagnosticsLogStore.record("queue", "insert_next", trackFields(track) + mapOf("queueVersion" to committedQueueVersion))
-        val gen = ++playGen
-        setResolvingPlayback(true)
-        viewModelScope.launch {
-            try {
-                val resolved = resolveSinglePlayable(track) ?: run {
-                    markAgentPlaybackStartFailed(requestId, committedQueueVersion, "insert_resolve_failed")
-                    return@launch
-                }
-                if (gen != playGen) return@launch
-                val live = controller ?: run {
-                    deferAgentPlayback(PendingAgentPlayback.Insert(track, committedQueueVersion, requestId), "controller_lost_during_resolve")
-                    return@launch
-                }
-                // 当前队列空（还没开始放过）→ 退化成"装队列 + 播"，避免插队进虚空
-                if (live.mediaItemCount == 0) {
-                    val singleQueue = listOf(resolved)
-                    state = state.copy(queue = singleQueue, currentIndex = 0)
-                    live.setMediaItems(listOf(toMediaItem(resolved, singleQueue, 0)), 0, 0L)
-                    applyPlaybackMode(live)
-                    live.volume = 1f
-                    live.prepare()
-                    userPausedPlayback = false
-                    live.play()
-                    return@launch
-                }
-                val baseQueue = queueMatchingPlayerTimeline(live, state.queue)
-                if (!sameQueueOrder(baseQueue, state.queue)) {
-                    DiagnosticsLogStore.record(
-                        area = "queue",
-                        event = "state_queue_reconciled",
-                        fields = mapOf(
-                            "reason" to "insert_next",
-                            "stateQueueSize" to state.queue.size,
-                            "mediaItemCount" to live.mediaItemCount,
-                            "alignedQueueSize" to baseQueue.size,
-                        ),
-                    )
-                    state = state.copy(
-                        queue = baseQueue,
-                        currentIndex = currentQueueIndexFor(live, baseQueue),
-                    )
-                }
-                val curIdx = live.currentMediaItemIndex.coerceAtLeast(0)
-                val insertIdx = (curIdx + 1).coerceAtMost(live.mediaItemCount)
-                // state.queue 跟着 player 队列一起插
-                val newQueue = baseQueue.toMutableList().apply {
-                    add(insertIdx.coerceAtMost(size), resolved)
-                }
-                state = state.copy(queue = newQueue)
-                live.addMediaItem(insertIdx, toMediaItem(resolved, newQueue, insertIdx.coerceIn(0, newQueue.lastIndex)))
-                val previousIdx = insertIdx - 1
-                if (previousIdx in newQueue.indices && hasContinuousAudioNeighbor(newQueue, previousIdx)) {
-                    runCatching {
-                        live.replaceMediaItem(previousIdx, toMediaItem(newQueue[previousIdx], newQueue, previousIdx))
-                    }
-                }
-                // 跳过去立刻播 —— "插队"语义是"我现在就要听 X"
-                live.seekTo(insertIdx, 0L)
-                ensurePlayerLive(live)
-                applyPlaybackMode(live)
-                userPausedPlayback = false
-                live.play()
-            } finally {
-                setResolvingPlayback(false)
-            }
-        }
-        return true
+        return queueNextBatch(listOf(track), true, queueVersion, requestId)
     }
 
     /**
@@ -1339,6 +1724,7 @@ class PlayerViewModel(
         queueVersion: Long? = null,
         requestId: String = "",
     ): Boolean {
+        if (ListenTogetherHost.command("playNext", track = track)) return true
         if (queueVersion == null) {
             return applyAgentQueueRequest(
                 AgentQueueRequest(
@@ -1351,72 +1737,7 @@ class PlayerViewModel(
                 ),
             ) is QueueCommitResult.Success
         }
-        val committedQueueVersion = queueVersion
-        if (!track.canResolveAudio) return false
-        if (controller == null) {
-            deferAgentPlayback(PendingAgentPlayback.QueueNext(track, committedQueueVersion, requestId), "controller_not_ready")
-            return true
-        }
-        DiagnosticsLogStore.record("queue", "queue_next", trackFields(track) + mapOf("queueVersion" to committedQueueVersion))
-        val gen = ++playGen
-        setResolvingPlayback(true)
-        viewModelScope.launch {
-            try {
-                val resolved = resolveSinglePlayable(track) ?: run {
-                    markAgentPlaybackStartFailed(requestId, committedQueueVersion, "queue_next_resolve_failed")
-                    return@launch
-                }
-                if (gen != playGen) return@launch
-                val live = controller ?: run {
-                    deferAgentPlayback(PendingAgentPlayback.QueueNext(track, committedQueueVersion, requestId), "controller_lost_during_resolve")
-                    return@launch
-                }
-                if (live.mediaItemCount == 0) {
-                    val singleQueue = listOf(resolved)
-                    state = state.copy(queue = singleQueue, currentIndex = 0)
-                    live.setMediaItems(listOf(toMediaItem(resolved, singleQueue, 0)), 0, 0L)
-                    applyPlaybackMode(live)
-                    live.volume = 1f
-                    live.prepare()
-                    userPausedPlayback = false
-                    live.play()
-                    return@launch
-                }
-                val baseQueue = queueMatchingPlayerTimeline(live, state.queue)
-                if (!sameQueueOrder(baseQueue, state.queue)) {
-                    DiagnosticsLogStore.record(
-                        area = "queue",
-                        event = "state_queue_reconciled",
-                        fields = mapOf(
-                            "reason" to "queue_next",
-                            "stateQueueSize" to state.queue.size,
-                            "mediaItemCount" to live.mediaItemCount,
-                            "alignedQueueSize" to baseQueue.size,
-                        ),
-                    )
-                    state = state.copy(
-                        queue = baseQueue,
-                        currentIndex = currentQueueIndexFor(live, baseQueue),
-                    )
-                }
-                val curIdx = live.currentMediaItemIndex.coerceAtLeast(0)
-                val insertIdx = (curIdx + 1).coerceAtMost(live.mediaItemCount)
-                val newQueue = baseQueue.toMutableList().apply {
-                    add(insertIdx.coerceAtMost(size), resolved)
-                }
-                state = state.copy(queue = newQueue, currentIndex = currentQueueIndexFor(live, newQueue))
-                live.addMediaItem(insertIdx, toMediaItem(resolved, newQueue, insertIdx.coerceIn(0, newQueue.lastIndex)))
-                val previousIdx = insertIdx - 1
-                if (previousIdx in newQueue.indices && hasContinuousAudioNeighbor(newQueue, previousIdx)) {
-                    runCatching {
-                        live.replaceMediaItem(previousIdx, toMediaItem(newQueue[previousIdx], newQueue, previousIdx))
-                    }
-                }
-            } finally {
-                setResolvingPlayback(false)
-            }
-        }
-        return true
+        return queueNextBatch(listOf(track), false, queueVersion, requestId)
     }
 
     /**
@@ -1431,120 +1752,74 @@ class PlayerViewModel(
         queueVersion: Long,
         requestId: String = "",
     ): Boolean {
-        val playable = tracks.filter(NativeTrack::canResolveAudio)
-        if (playable.isEmpty()) return false
-        if (playable.size == 1) {
-            val single = playable.first()
-            return if (jumpToInserted) {
-                insertNext(single, queueVersion, requestId)
-            } else {
-                queueNext(single, queueVersion, requestId)
-            }
-        }
-        if (controller == null) {
-            deferAgentPlayback(
-                PendingAgentPlayback.InsertBatch(playable, jumpToInserted, queueVersion, requestId),
-                "controller_not_ready",
-            )
+        if (ListenTogetherHost.isActive) {
+            if (tracks.isEmpty()) return false
+            tracks.asReversed().forEach { ListenTogetherHost.command("playNext", track = it) }
+            if (jumpToInserted) ListenTogetherHost.command("select", track = tracks.first())
             return true
         }
-        DiagnosticsLogStore.record(
-            area = "queue",
-            event = "queue_next_batch",
-            fields = mapOf(
-                "count" to playable.size,
-                "jumpToInserted" to jumpToInserted,
-                "queueVersion" to queueVersion,
-            ) + trackFields(playable.first()),
-        )
-        val gen = ++playGen
-        setResolvingPlayback(true)
-        viewModelScope.launch {
-            try {
-                // 当前歌还在放、插入并不紧急：整批先解析，失败的丢掉不阻塞。
-                val resolvedAll = resolvePlayableQueue(playable).filter { it.streamUrl.isNotBlank() }
-                if (resolvedAll.isEmpty()) {
-                    markAgentPlaybackStartFailed(requestId, queueVersion, "insert_batch_resolve_failed")
-                    return@launch
-                }
-                if (gen != playGen) return@launch
-                val live = controller ?: run {
-                    deferAgentPlayback(
-                        PendingAgentPlayback.InsertBatch(playable, jumpToInserted, queueVersion, requestId),
-                        "controller_lost_during_resolve",
-                    )
-                    return@launch
-                }
-                // 队列还是空的（没开始放过）→ 退化成装队列+播
-                if (live.mediaItemCount == 0) {
-                    state = state.copy(queue = resolvedAll, currentIndex = 0)
-                    live.setMediaItems(toMediaItems(resolvedAll, resolvedAll), 0, 0L)
-                    applyPlaybackMode(live)
-                    live.volume = 1f
-                    live.prepare()
-                    userPausedPlayback = false
-                    live.play()
-                    return@launch
-                }
-                val baseQueue = queueMatchingPlayerTimeline(live, state.queue)
-                if (!sameQueueOrder(baseQueue, state.queue)) {
-                    DiagnosticsLogStore.record(
-                        area = "queue",
-                        event = "state_queue_reconciled",
-                        fields = mapOf(
-                            "reason" to "queue_next_batch",
-                            "stateQueueSize" to state.queue.size,
-                            "mediaItemCount" to live.mediaItemCount,
-                            "alignedQueueSize" to baseQueue.size,
-                        ),
-                    )
-                    state = state.copy(
-                        queue = baseQueue,
-                        currentIndex = currentQueueIndexFor(live, baseQueue),
-                    )
-                }
-                val curIdx = live.currentMediaItemIndex.coerceAtLeast(0)
-                val insertIdx = (curIdx + 1).coerceAtMost(live.mediaItemCount)
-                val newQueue = baseQueue.toMutableList().apply {
-                    addAll(insertIdx.coerceAtMost(size), resolvedAll)
-                }
-                state = state.copy(queue = newQueue, currentIndex = currentQueueIndexFor(live, newQueue))
-                live.addMediaItems(
-                    insertIdx,
-                    resolvedAll.mapIndexed { i, track ->
-                        toMediaItem(track, newQueue, (insertIdx + i).coerceIn(0, newQueue.lastIndex))
-                    },
-                )
-                val previousIdx = insertIdx - 1
-                if (previousIdx in newQueue.indices && hasContinuousAudioNeighbor(newQueue, previousIdx)) {
-                    runCatching {
-                        live.replaceMediaItem(previousIdx, toMediaItem(newQueue[previousIdx], newQueue, previousIdx))
+        if (tracks.isEmpty() || tracks.any { !it.canResolveAudio }) return false
+        val selectionRevision = PlaybackSessionClock.currentSelectionRevision()
+        // Serialized batches do not invalidate each other through playGen. Only manual
+        // selection supersedes a queued insert, and every track must resolve before writing.
+        viewModelScope.launchWithAgentStorageLease {
+            agentInsertMutex.withLock {
+                setResolvingPlayback(true)
+                try {
+                    val resolved = ArrayList<NativeTrack>(tracks.size)
+                    for (track in tracks) {
+                        val item = resolveSinglePlayable(track)
+                        if (item == null || item.streamUrl.isBlank()) {
+                            markAgentPlaybackStartFailed(requestId, queueVersion, "insert_batch_track_unplayable")
+                            return@withLock
+                        }
+                        resolved.add(item)
                     }
+                    val ready = withTimeoutOrNull(8_000L) {
+                        while (controller == null) delay(40L)
+                        controller
+                    } ?: run {
+                        markAgentPlaybackStartFailed(requestId, queueVersion, "controller_not_ready")
+                        return@withLock
+                    }
+                    if (!PlaybackSessionClock.isSelectionCurrent(selectionRevision)) {
+                        markAgentPlaybackStartFailed(requestId, queueVersion, "playback_selection_changed")
+                        return@withLock
+                    }
+                    val base = queueMatchingPlayerTimeline(ready, state.queue)
+                    val index = (ready.currentMediaItemIndex + 1).coerceIn(0, ready.mediaItemCount)
+                    val queue = base.take(index) + resolved + base.drop(index)
+                    ready.addMediaItems(index, resolved.mapIndexed { offset, track -> toMediaItem(track, queue, index + offset) })
+                    if (jumpToInserted) {
+                        ready.seekTo(index, 0L)
+                        ready.prepare()
+                        userPausedPlayback = false
+                        ready.play()
+                    }
+                    state = state.copy(queue = queueMatchingPlayerTimeline(ready, queue), currentIndex = currentQueueIndexFor(ready, queue))
+                    syncFrom(ready)
+                } finally {
+                    setResolvingPlayback(false)
                 }
-                if (jumpToInserted) {
-                    live.seekTo(insertIdx, 0L)
-                    ensurePlayerLive(live)
-                    applyPlaybackMode(live)
-                    userPausedPlayback = false
-                    live.play()
-                }
-            } finally {
-                setResolvingPlayback(false)
             }
         }
+        // This legacy UI API only acknowledges scheduling. Agent tools await Media3 readback.
         return true
     }
 
     fun removeTrack(trackId: String) {
+        if (MixedPlayback.active && !ListenTogetherHost.isActive) return MixedPlayback.remove(trackId)
+        if (ListenTogetherHost.command("remove", id = trackId)) return
         val player = controller ?: return
         val stateIdx = state.queue.indexOfFirst { it.id == trackId }
         if (stateIdx < 0) return
         val removedTrack = state.queue[stateIdx]
-        val feedbackContext = recommendationFeedbackContext()
+        val feedbackContext = recommendationFeedbackContext()?.trim()?.takeUnless(::isSystemRecommendationContext)
         val queueVersion = PlaybackSessionClock.bump("remove_track")
         CommittedQueuePlanStore.clear()
         rememberQueueRecommendationAvoidance(listOf(removedTrack))
-        recordRecommendationRejection(removedTrack, feedbackContext)
+        BackgroundAgentContinuation.onManualRemoval(removedTrack)
+        runCatching { PipoGraph.recommendationFeedbackLog.recordRemoval(removedTrack, feedbackContext) }
         
         val playerIdx = player.indexOfMediaId(trackId)
         if (playerIdx != null) {
@@ -1570,8 +1845,7 @@ class PlayerViewModel(
                 "neteaseId" to removedTrack.neteaseId,
                 "title" to removedTrack.title,
                 "artist" to removedTrack.artist,
-                "blockedFromRecommendation" to true,
-                "feedbackContext" to feedbackContext?.take(96),
+                "contextualSkip" to !feedbackContext.isNullOrBlank(),
                 "queueVersion" to queueVersion,
                 "queueSize" to newQueue.size,
             ),
@@ -1580,8 +1854,18 @@ class PlayerViewModel(
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun playCurrentQueueTrack(trackId: String) {
-        val player = controller ?: return
+    fun playCurrentQueueTrack(trackId: String, skipDirection: Int = 0) {
+        if (ListenTogetherHost.command("select", id = trackId)) return
+        if (MixedPlayback.active) return MixedPlayback.select(trackId)
+        val player = controller ?: run {
+            val queue = state.queue
+            val selected = queue.firstOrNull { it.id == trackId } ?: return
+            pendingControllerAction = {
+                if (state.queue.any { it.id == trackId }) playCurrentQueueTrack(trackId, skipDirection)
+                else playTrack(selected, queue)
+            }
+            return
+        }
         val queueSnapshot = state.queue
         val stateIdx = queueSnapshot.indexOfFirst { it.id == trackId }
         if (stateIdx < 0) return
@@ -1605,7 +1889,7 @@ class PlayerViewModel(
         if (playerIdx != null) {
             setResolvingPlayback(false)
             applyPlaybackMode(player)
-            player.seekTo(playerIdx, 0L)
+            seekToManuallySelectedTrack(player, playerIdx)
             ensurePlayerLive(player)
             player.prepare()
             userPausedPlayback = false
@@ -1618,18 +1902,39 @@ class PlayerViewModel(
         // 计划队列已显示，但初始批次可能只装入首曲。优先解析点击的单曲，
         // 保留原批次补齐其余歌曲；不能等待整队解析，也不能废弃原加载任务。
         val gen = playGen
+        val startupSelection = startupPlaybackPending || player.mediaItemCount == 0
+        fun isSelectionCurrent() = gen == playGen && selectionGeneration == queueSelectionGeneration &&
+            (startupSelection || PlaybackSessionClock.isCurrent(queueVersion))
         setResolvingPlayback(true)
-        queueSelectionJob = viewModelScope.launch {
+        queueSelectionJob = viewModelScope.launchWithAgentStorageLease {
             try {
-                val resolved = resolveSinglePlayable(queueSnapshot[stateIdx])
-                    ?: error("selected_track_unplayable")
-                if (gen != playGen || !PlaybackSessionClock.isCurrent(queueVersion)) return@launch
-                val live = controller ?: return@launch
+                // 点名选歌只播该曲。上一首/下一首允许沿同一方向跳过不可播条目，
+                // 不跨越顺序播放的首尾，也不把原曲当成成功切歌。
+                val resolved = if (skipDirection == 0 || queueSnapshot.size == 1) {
+                    resolveSinglePlayable(queueSnapshot[stateIdx])
+                } else {
+                    val currentId = player.currentMediaItem?.mediaId ?: state.currentTrackId
+                    val candidates = generateSequence(stateIdx) { index ->
+                        offsetTargetIndex(index, queueSnapshot.size, skipDirection)
+                    }.take(minOf(queueSnapshot.size, RECOVERY_SCAN_LIMIT))
+                        .map { queueSnapshot[it] }.takeWhile { it.id != currentId }.toList()
+                    resolveFirstPlayable(candidates)
+                }?.takeIf { it.streamUrl.isNotBlank() } ?: error("selected_track_unplayable")
+                if (!isSelectionCurrent()) return@launchWithAgentStorageLease
+                val live = controller ?: return@launchWithAgentStorageLease
+                if (startupSelection) {
+                    val queue = mergeResolvedTracks(state.queue, listOf(resolved))
+                    val targetIndex = queue.indexOfFirst { it.id == resolved.id }
+                    if (targetIndex < 0) return@launchWithAgentStorageLease
+                    startStartupPlayback(live, LastPlaybackStore.Snapshot(queue, targetIndex, 0L),
+                        playRequested = true, allowNextFallback = false)
+                    return@launchWithAgentStorageLease
+                }
                 // 初始批次可能已抢先装入同一首，统一按 live timeline 去重。
                 appendResolvedQueueTracks(live, listOf(resolved))
-                val selectedIndex = live.indexOfMediaId(trackId) ?: error("selected_track_no_longer_in_queue")
+                val selectedIndex = live.indexOfMediaId(resolved.id) ?: error("selected_track_no_longer_in_queue")
                 applyPlaybackMode(live)
-                live.seekTo(selectedIndex, 0L)
+                seekToManuallySelectedTrack(live, selectedIndex)
                 ensurePlayerLive(live)
                 userPausedPlayback = false
                 live.play()
@@ -1637,7 +1942,7 @@ class PlayerViewModel(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (gen == playGen && PlaybackSessionClock.isCurrent(queueVersion)) {
+                if (isSelectionCurrent()) {
                     DiagnosticsLogStore.record(
                         area = "queue",
                         event = "queue_selection_failed",
@@ -1673,37 +1978,38 @@ class PlayerViewModel(
         if (controller == null) {
             return playFromAgent(initialBatch, source, queueVersion, requestId)
         }
+        cancelStartupPlayback()
         val gen = ++playGen
         setResolvingPlayback(true)
-        viewModelScope.launch {
+        viewModelScope.launchWithAgentStorageLease {
             try {
                 val initialPlayer = controller ?: run {
                     playFromAgent(initialBatch, source, queueVersion, requestId)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
                 val preservedMediaId = initialPlayer.currentMediaItem?.mediaId
                 val preservedTrack = currentTrackFor(initialPlayer)
                 if (preservedMediaId == null || preservedTrack == null) {
                     playFromAgent(initialBatch, source, queueVersion, requestId)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
                 val preservedPositionMs = initialPlayer.currentPosition.coerceAtLeast(0L)
                 val preservedIsPlaying = initialPlayer.isPlaying
                 val firstResolved = resolveSinglePlayable(first) ?: run {
                     markAgentPlaybackStartFailed(requestId, queueVersion, "preserve_current_first_resolve_failed")
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
-                if (gen != playGen) return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
                 val live = controller ?: run {
                     playFromAgent(initialBatch, source, queueVersion, requestId)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
-                if (live.currentMediaItem?.mediaId != preservedMediaId) return@launch
+                if (live.currentMediaItem?.mediaId != preservedMediaId) return@launchWithAgentStorageLease
 
                 val baseQueue = queueMatchingPlayerTimeline(live, state.queue)
                 val currentIndex = currentQueueIndexFor(live, baseQueue)
                 val preservedPrefix = baseQueue.take(currentIndex + 1)
-                if (preservedPrefix.lastOrNull()?.id != preservedMediaId) return@launch
+                if (preservedPrefix.lastOrNull()?.id != preservedMediaId) return@launchWithAgentStorageLease
                 val futureQueue = buildCommittedOrder(
                     firstResolved = firstResolved,
                     initialBatch = initialBatch,
@@ -1714,7 +2020,7 @@ class PlayerViewModel(
                 // 接管后才能发送播放器事件，避免同步状态时读到旧后台队列的模式。
                 BackgroundAgentContinuation.clear()
                 lastAgentContinuousSource = source
-                val queueMode = modeForNewQueue(source)
+                val queueMode = modeForNewQueue(source, initialBatch)
                 continuousSource = continuousSourceForMode(queueMode, explicitSource = source)
                 rememberContinuationSource(source, queueMode)
                 app.pipo.nativeapp.ui.PetBubbleStateAccessor.resetForNewQueue()
@@ -1746,11 +2052,11 @@ class PlayerViewModel(
                 maybePrepareAutoMix(live)
 
                 for (chunk in appendResolveChunks(futureQueue.drop(1))) {
-                    if (gen != playGen) return@launch
+                    if (gen != playGen) return@launchWithAgentStorageLease
                     val resolvedChunk = resolvePlayableQueue(chunk).filter { it.streamUrl.isNotBlank() }
-                    if (gen != playGen) return@launch
+                    if (gen != playGen) return@launchWithAgentStorageLease
                     if (resolvedChunk.isEmpty()) continue
-                    val livePlayer = controller ?: return@launch
+                    val livePlayer = controller ?: return@launchWithAgentStorageLease
                     appendResolvedQueueTracks(livePlayer, resolvedChunk)
                     val mergedQueue = mergeResolvedTracks(state.queue, resolvedChunk)
                     state = state.copy(
@@ -1774,6 +2080,12 @@ class PlayerViewModel(
         queueVersion: Long? = null,
         requestId: String = "",
     ): Boolean {
+        if (ListenTogetherHost.isActive) {
+            val first = initialBatch.firstOrNull() ?: return false
+            ListenTogetherHost.command("select", track = first)
+            initialBatch.drop(1).forEach { ListenTogetherHost.command("enqueue", track = it) }
+            return true
+        }
         if (queueVersion == null) {
             return applyAgentQueueRequest(
                 AgentQueueRequest(
@@ -1791,16 +2103,18 @@ class PlayerViewModel(
         val first = initialBatch.first()
         if (!first.canResolveAudio) return false
         val player = controller ?: run {
+            pendingControllerAction = null
             deferAgentPlayback(PendingAgentPlayback.Replace(initialBatch, source, committedQueueVersion, requestId), "controller_not_ready")
             return true
         }
+        cancelStartupPlayback()
         DiagnosticsLogStore.record(
             area = "queue",
             event = "play_from_agent",
             fields = mapOf(
                 "count" to initialBatch.size,
                 "hasContinuousSource" to (source != null),
-                "queueMode" to modeForNewQueue(source).name,
+                "queueMode" to modeForNewQueue(source, initialBatch).name,
                 "preferredPlaybackMode" to preferredPlaybackMode.name,
                 "queueVersion" to committedQueueVersion,
             ) + trackFields(initialBatch.first()),
@@ -1811,19 +2125,19 @@ class PlayerViewModel(
         // "上一次歌单的剩余歌" 追到 "这一次新歌单" 的尾部 → 队列脏掉。
         val gen = ++playGen
         setResolvingPlayback(true)
-        viewModelScope.launch {
+        viewModelScope.launchWithAgentStorageLease {
             var firstResolvedForAppend: NativeTrack? = null
             try {
                 // -------- 阶段 1：解析第 1 首立刻播 --------
                 val firstResolved: NativeTrack = resolveSinglePlayable(first) ?: run {
                     markAgentPlaybackStartFailed(requestId, committedQueueVersion, "first_resolve_failed")
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
-                if (gen != playGen) return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
                 firstResolvedForAppend = firstResolved
                 BackgroundAgentContinuation.clear()
                 lastAgentContinuousSource = source
-                val queueMode = modeForNewQueue(source)
+                val queueMode = modeForNewQueue(source, initialBatch)
                 continuousSource = continuousSourceForMode(queueMode, explicitSource = source)
                 rememberContinuationSource(source, queueMode)
                 app.pipo.nativeapp.ui.PetBubbleStateAccessor.resetForNewQueue()
@@ -1847,8 +2161,11 @@ class PlayerViewModel(
                     playbackMode = queueMode,
                 )
                 lastPlaybackStore.save(pendingQueue, 0, 0L)
+                searchSelection = searchSelection?.takeIf { it.requestId == requestId }
+                    ?.copy(resolvedId = firstResolved.id, generation = gen)
                 player.setMediaItems(listOf(toMediaItem(firstResolved, pendingQueue, 0)), 0, 0L)
                 applyPlaybackMode(player)
+                if (isPlayingChatWorkbench()) player.shuffleModeEnabled = false
                 player.volume = 1f
                 player.prepare()
                 userPausedPlayback = false
@@ -1858,17 +2175,17 @@ class PlayerViewModel(
             }
 
             // -------- 阶段 2：后台补 batch 剩下歌 --------
-            firstResolvedForAppend ?: return@launch
-            if (gen != playGen) return@launch
+            firstResolvedForAppend ?: return@launchWithAgentStorageLease
+            if (gen != playGen) return@launchWithAgentStorageLease
             val plannedQueue = state.queue
             val rest = plannedQueue.drop(1)
-            if (rest.isEmpty()) return@launch
+            if (rest.isEmpty()) return@launchWithAgentStorageLease
             for (chunk in appendResolveChunks(rest)) {
-                if (gen != playGen) return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
                 val resolvedChunk = resolvePlayableQueue(chunk).filter { it.streamUrl.isNotBlank() }
-                if (gen != playGen) return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
                 if (resolvedChunk.isEmpty()) continue
-                val livePlayer = controller ?: return@launch
+                val livePlayer = controller ?: return@launchWithAgentStorageLease
                 appendResolvedQueueTracks(livePlayer, resolvedChunk)
                 val mergedQueue = mergeResolvedTracks(state.queue, resolvedChunk)
                 state = state.copy(
@@ -1878,8 +2195,8 @@ class PlayerViewModel(
                 alignLoadedQueueOrder(livePlayer)
                 maybePrepareAutoMix(livePlayer)
             }
-            if (gen != playGen) return@launch
-            val livePlayer = controller ?: return@launch
+            if (gen != playGen) return@launchWithAgentStorageLease
+            val livePlayer = controller ?: return@launchWithAgentStorageLease
             // 解析失败的歌未装入播放器，批次结束后按实际时间线收口，避免续播
             // 永远卡在 mediaItemCount < queue.size 的 timeline_not_ready 门禁。
             val loadedQueue = queueMatchingPlayerTimeline(livePlayer, state.queue)
@@ -1896,6 +2213,9 @@ class PlayerViewModel(
         firstResolved: NativeTrack,
         initialBatch: List<NativeTrack>,
     ): List<NativeTrack> {
+        if (isPlayingChatWorkbench()) {
+            return listOf(firstResolved) + initialBatch.filterNot { it.id == firstResolved.id }
+        }
         val out = ArrayList<NativeTrack>()
         val seen = HashSet<String>()
         out.add(firstResolved)
@@ -1949,18 +2269,30 @@ class PlayerViewModel(
         smooth: Boolean = true,
         queueVersion: Long? = null,
     ) {
+        if (ListenTogetherHost.command("select", track = track)) return
+        if (MixedPlayback.active && MixedPlayback.timeline?.tracks?.any { it.id == track.id } == true)
+            return MixedPlayback.select(track.id)
+        if (track.musicSource?.providerId == MusicProviders.APPLE) return
         if (queueVersion == null) {
+            if (MixedPlayback.active) apple?.releaseToLocal()
             val tracks = manualQueueFromSelection(track, contextQueue)
             PlaybackSessionClock.noteManualSelection()
+            // 手动换歌单/点歌单里的歌 = 结束这场 DJ；队列内点歌（playCurrentQueueTrack）仍在 set 里。
+            DjMode.stop("manual_play_track")
             val manualQueueVersion = PlaybackSessionClock.bump("manual_play_track")
             CommittedQueuePlanStore.clear()
             playTrack(track, tracks, smooth, queueVersion = manualQueueVersion)
             return
         }
         val committedQueueVersion = queueVersion
-        val player = controller ?: return
+        val player = controller ?: run {
+            pendingAgentPlayback.clear()
+            pendingControllerAction = { playTrack(track, contextQueue, smooth, committedQueueVersion) }
+            return
+        }
         val playable = contextQueue.filter(NativeTrack::canResolveAudio)
         if (playable.isEmpty()) return
+        cancelStartupPlayback()
         DiagnosticsLogStore.record(
             area = "queue",
             event = "play_track",
@@ -1974,13 +2306,13 @@ class PlayerViewModel(
         // 同 playFromAgent 注释:phase-2 过程中用户可能再启播,gen 不一致就放弃。
         val gen = ++playGen
         setResolvingPlayback(true)
-        viewModelScope.launch {
+        viewModelScope.launchWithAgentStorageLease {
             var pickedResolvedForAppend: NativeTrack? = null
             try {
                 // -------- 阶段 1：立刻开播"那一首" --------
                 // 优先用已有 streamUrl；没有就只为这 1 个 id 发 1 次 songUrls 请求
-                val pickedResolved: NativeTrack = resolveSinglePlayable(track) ?: return@launch
-                if (gen != playGen) return@launch
+                val pickedResolved: NativeTrack = resolveSinglePlayable(track) ?: return@launchWithAgentStorageLease
+                if (gen != playGen) return@launchWithAgentStorageLease
                 pickedResolvedForAppend = pickedResolved
                 BackgroundAgentContinuation.clear()
                 // phase-1 期间显式 null —— 此时 queue 只有 1 首，开 continuous 会立刻触发
@@ -2024,17 +2356,17 @@ class PlayerViewModel(
             }
 
             // -------- 阶段 2：后台分批补完整队列 --------
-            val pickedResolved = pickedResolvedForAppend ?: return@launch
+            val pickedResolved = pickedResolvedForAppend ?: return@launchWithAgentStorageLease
             val plannedQueue = state.queue
-            if (plannedQueue.size <= 1) return@launch
+            if (plannedQueue.size <= 1) return@launchWithAgentStorageLease
             val tailCandidates = plannedQueue.drop(1)
             for (chunk in appendResolveChunks(tailCandidates)) {
                 // 同 playFromAgent:resolvePlayableQueue 期间用户可能切到别的歌单
-                if (gen != playGen) return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
                 val resolvedChunk = resolvePlayableQueue(chunk).filter { it.streamUrl.isNotBlank() }
                 if (resolvedChunk.isEmpty()) continue
-                if (gen != playGen) return@launch
-                val livePlayer = controller ?: return@launch
+                if (gen != playGen) return@launchWithAgentStorageLease
+                val livePlayer = controller ?: return@launchWithAgentStorageLease
                 appendResolvedQueueTracks(livePlayer, resolvedChunk)
                 // state.queue 保留完整计划队列，只把已解析到 URL 的条目替换进去。
                 val mergedQueue = mergeResolvedTracks(state.queue, resolvedChunk)
@@ -2047,6 +2379,12 @@ class PlayerViewModel(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun next() {
+        if (ListenTogetherHost.command("next")) return
+        if (MixedPlayback.active) return MixedPlayback.skip(1)
+        if (controller == null) {
+            pendingControllerAction = { next() }
+            return
+        }
         controller?.let { p ->
             val pct = currentCompletionPct()
             val queueVersion = PlaybackSessionClock.bump("manual_next")
@@ -2070,6 +2408,12 @@ class PlayerViewModel(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun previous() {
+        if (ListenTogetherHost.command("previous")) return
+        if (MixedPlayback.active) return MixedPlayback.skip(-1)
+        if (controller == null) {
+            pendingControllerAction = { previous() }
+            return
+        }
         controller?.let { p ->
             val queueVersion = PlaybackSessionClock.bump("manual_previous")
             CommittedQueuePlanStore.clear()
@@ -2087,7 +2431,50 @@ class PlayerViewModel(
         }
     }
 
+    private fun cancelPendingQueueSelection() {
+        if (queueSelectionJob?.isActive != true) return
+        queueSelectionGeneration++
+        queueSelectionJob?.cancel()
+        queueSelectionJob = null
+        setResolvingPlayback(false)
+    }
+
+    private fun seekToManuallySelectedTrack(player: Player, targetIndex: Int) {
+        val fromId = player.currentMediaItem?.mediaId
+        val targetId = targetIndex.takeIf { it in 0 until player.mediaItemCount }
+            ?.let { player.getMediaItemAt(it).mediaId }
+        if (fromId == null || targetId == null || fromId == targetId) {
+            player.seekTo(targetIndex, 0L)
+            return
+        }
+        manualTrackSelection = ManualTrackSelection(fromId, targetId)
+        try {
+            player.seekTo(targetIndex, 0L)
+        } finally {
+            if (player.currentMediaItem?.mediaId != targetId) manualTrackSelection = null
+        }
+    }
+
     private fun seekByOffsetOrReplay(p: Player, offset: Int) {
+        // 分批解析时 Media3 只有已就绪的子集。按界面顺序定位，缺项优先解析，
+        // 避免在临时队尾提前暂停、回绕或触发 AI 续歌。外部时间线仍由其 owner 决定。
+        val partialQueue = state.queue.size > p.mediaItemCount &&
+            !BackgroundAgentContinuation.isActive() && !PlaybackSessionClock.ownsExternalTimeline
+        if (startupPlaybackPending || partialQueue || (p.mediaItemCount == 0 && state.queue.isNotEmpty())) {
+            val queue = state.queue
+            val currentIndex = queue.indexOfFirst { it.id == p.currentMediaItem?.mediaId }
+                .takeIf { it >= 0 } ?: state.currentIndex
+            val targetIndex = offsetTargetIndex(currentIndex, queue.size, offset)
+            if (targetIndex != null) {
+                playCurrentQueueTrack(queue[targetIndex].id, skipDirection = offset)
+            } else if (offset < 0 && p.mediaItemCount > 0) {
+                p.seekTo(0L)
+            } else {
+                startupPlayRequested = false
+                p.pause()
+            }
+            return
+        }
         if (p.mediaItemCount <= 1 && recoverFromStateQueue(p, offset)) {
             return
         }
@@ -2107,20 +2494,23 @@ class PlayerViewModel(
             return
         }
         
-        if (offset > 0 && targetIdx < currentIdx && state.playbackMode == PlaybackQueueMode.AiRadio) {
+        // 后台接管的 AI 队列只在播放时补歌。暂停后点队尾下一首，应先切到可播曲目，
+        // 让后台继续补歌，不能进入不再拥有该队列的前台续歌流程。
+        if (offset > 0 && targetIdx < currentIdx && state.playbackMode == PlaybackQueueMode.AiRadio &&
+            !BackgroundAgentContinuation.isActive()
+        ) {
             triggerForceExtendAndPlayNext(p)
             return
         }
         
         applyPlaybackMode(p)
-        p.seekTo(targetIdx, 0L)
+        seekToManuallySelectedTrack(p, targetIdx)
         p.prepare()
         p.play()
         syncFrom(p)
     }
 
     private fun triggerForceExtendAndPlayNext(player: Player) {
-        if (BackgroundAgentContinuation.isActive()) return
         val anchorMediaId = player.currentMediaItem?.mediaId
         val anchorIndex = player.currentMediaItemIndex
         val sourceSnapshot = continuousSource ?: run {
@@ -2130,7 +2520,7 @@ class PlayerViewModel(
         val queueVersion = PlaybackSessionClock.bump("force_extend_and_play_next")
         val gen = ++playGen
         setResolvingPlayback(true)
-        viewModelScope.launch {
+        viewModelScope.launchWithAgentStorageLease {
             try {
                 val queueSnapshot = queueMatchingPlayerTimeline(player, state.queue)
                 if (!sameQueueOrder(queueSnapshot, state.queue)) {
@@ -2152,13 +2542,13 @@ class PlayerViewModel(
                 val remaining = queueSnapshot.size - state.currentIndex - 1
                 val exclusions = queueRecommendationExclusions(queueSnapshot)
                 val more = try {
-                    sourceSnapshot.fetchMore(exclusions.trackIds)
+                    sourceSnapshot.fetchMore(exclusions)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
                     emptyList()
                 }
-                if (gen != playGen || continuousSource !== sourceSnapshot) return@launch
+                if (gen != playGen || continuousSource !== sourceSnapshot) return@launchWithAgentStorageLease
                 if (more.isEmpty()) {
                     recordQueueExtendFailure(
                         trigger = "force_extend",
@@ -2168,8 +2558,15 @@ class PlayerViewModel(
                         extra = mapOf("source" to continuousSourceKind(sourceSnapshot)),
                     )
                     fallbackWrapAround(player, anchorMediaId, anchorIndex)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
+                val stillAtTail = isPlaybackAnchorCurrent(player, anchorMediaId, anchorIndex)
+                if (adoptRadioCandidates(player, queueSnapshot, sourceSnapshot, more, exclusions, gen)) {
+                    // The mixed controller may already have trimmed native history and changed the index.
+                    if (stillAtTail && MixedPlayback.timeline?.current?.id == anchorMediaId) MixedPlayback.skip(1)
+                    return@launchWithAgentStorageLease
+                }
+                if (MixedPlayback.active || gen != playGen || continuousSource !== sourceSnapshot) return@launchWithAgentStorageLease
                 val resolved = try {
                     resolvePlayableQueue(more).filter { it.streamUrl.isNotBlank() && sourceSnapshot.acceptsResolved(it) }
                 } catch (error: CancellationException) {
@@ -2177,7 +2574,7 @@ class PlayerViewModel(
                 } catch (_: Exception) {
                     emptyList()
                 }
-                if (gen != playGen || continuousSource !== sourceSnapshot) return@launch
+                if (gen != playGen || continuousSource !== sourceSnapshot) return@launchWithAgentStorageLease
                 if (resolved.isEmpty()) {
                     recordQueueExtendFailure(
                         trigger = "force_extend",
@@ -2190,17 +2587,17 @@ class PlayerViewModel(
                         ),
                     )
                     fallbackWrapAround(player, anchorMediaId, anchorIndex)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
                 val append = selectQueueRecommendationAppend(
                     candidates = resolved,
                     currentQueue = queueSnapshot,
-                    excludedIdsBeforeFetch = exclusions.trackIds,
+                    excludedIdsBeforeFetch = exclusions.neteaseIds,
                     trigger = "force_extend",
                     queueSnapshot = queueSnapshot,
                     remaining = remaining,
                 )
-                if (gen != playGen || continuousSource !== sourceSnapshot) return@launch
+                if (gen != playGen || continuousSource !== sourceSnapshot) return@launchWithAgentStorageLease
                 if (append.isEmpty()) {
                     recordQueueExtendFailure(
                         trigger = "force_extend",
@@ -2214,10 +2611,10 @@ class PlayerViewModel(
                         ),
                     )
                     fallbackWrapAround(player, anchorMediaId, anchorIndex)
-                    return@launch
+                    return@launchWithAgentStorageLease
                 }
-                if (BackgroundAgentContinuation.isActive()) return@launch
-                val live = controller ?: return@launch
+                if (BackgroundAgentContinuation.isActive()) return@launchWithAgentStorageLease
+                val live = controller ?: return@launchWithAgentStorageLease
                 val insertIdx = live.mediaItemCount
                 val smartAppend = planAgentAppendForSmartMix(queueSnapshot, append)
                 val plannedQueue = queueSnapshot + smartAppend
@@ -2226,7 +2623,7 @@ class PlayerViewModel(
                 rememberQueueRecommendations(smartAppend)
 
                 if (isPlaybackAnchorCurrent(live, anchorMediaId, anchorIndex)) {
-                    live.seekTo(insertIdx, 0L)
+                    seekToManuallySelectedTrack(live, insertIdx)
                     ensurePlayerLive(live)
                     live.prepare()
                     userPausedPlayback = false
@@ -2306,7 +2703,7 @@ class PlayerViewModel(
         val count = player.mediaItemCount
         if (count > 0) {
             val queueVersion = PlaybackSessionClock.bump("fallback_wrap_around")
-            player.seekTo(0, 0L)
+            seekToManuallySelectedTrack(player, 0)
             player.prepare()
             userPausedPlayback = false
             player.play()
@@ -2422,6 +2819,12 @@ class PlayerViewModel(
     }
 
     fun seekTo(fraction: Float) {
+        if (awaitingMixedTrack) return
+        activeApple?.let { it.seek((displayedState.durationMs * fraction.coerceIn(0f, 1f)).toLong()); return }
+        if (ListenTogetherHost.isActive) {
+            seekToMs((state.durationMs * fraction.coerceIn(0f, 1f)).toLong())
+            return
+        }
         val player = controller ?: return
         val duration = player.duration.takeIf { it > 0 } ?: return
         player.seekTo((duration * fraction.coerceIn(0f, 1f)).toLong())
@@ -2429,6 +2832,9 @@ class PlayerViewModel(
     }
 
     fun seekToMs(positionMs: Long) {
+        if (awaitingMixedTrack) return
+        if (ListenTogetherHost.command("seek", positionMs = positionMs)) return
+        activeApple?.let { it.seek(positionMs); return }
         val player = controller ?: return
         val duration = player.duration.takeIf { it > 0 } ?: state.durationMs
         val targetMs = if (duration > 0L) {
@@ -2448,7 +2854,13 @@ class PlayerViewModel(
         syncFrom(player)
     }
 
+    fun seekRoomAt(fraction: Float, durationMs: Long, trackId: String, epoch: String) {
+        ListenTogetherHost.command("seek", positionMs = (durationMs * fraction.coerceIn(0f, 1f)).toLong(),
+            expectedTrackId = trackId, expectedEpoch = epoch)
+    }
+
     private fun setResolvingPlayback(value: Boolean) {
+        if (ListenTogetherHost.isActive) return
         resolvingPlayback = value
         val player = controller
         state = state.copy(
@@ -2463,24 +2875,80 @@ class PlayerViewModel(
 
     private var originalQueueOrder: List<String> = emptyList()
 
-    fun playBrowseQueue(tracks: List<NativeTrack>, source: ContinuousQueueSource?): QueueCommitResult {
-        val ordered = if (preferredPlaybackMode == PlaybackQueueMode.ShufflePlay && source == null) tracks.take(1) + tracks.drop(1).shuffledAvoidingSameOrder() else tracks
+    fun playBrowseQueue(
+        tracks: List<NativeTrack>, source: ContinuousQueueSource?, fromSearch: Boolean = false,
+    ): QueueCommitResult {
+        val studio = tracks.isNotEmpty() && tracks.all { it.studioPlayback != null }
+        val ordered = if (!studio && preferredPlaybackMode == PlaybackQueueMode.ShufflePlay && source == null) tracks.take(1) + tracks.drop(1).shuffledAvoidingSameOrder() else tracks
+        val requestId = "browse_${System.nanoTime()}"
+        searchSelection = if (fromSearch && tracks.size == 1) SearchSelection(
+            requestId, tracks.first(), PipoGraph.recommendationFeedbackLog.currentAccountKey(), System.currentTimeMillis(),
+        ) else null
         val result = applyAgentQueueRequest(AgentQueueRequest(
-            requestId = "browse_${System.nanoTime()}", sourceUserText = "browse_play 按顺序",
+            requestId = requestId, sourceUserText = "browse_play 按顺序",
             operation = QueueOperation.ReplaceQueue, tracks = ordered, continuous = source,
         ))
         if (result is QueueCommitResult.Success) {
             PlaybackSessionClock.noteManualSelection()
+            DjMode.stop("manual_playlist")
             originalQueueOrder = tracks.map { it.id }
+        } else searchSelection = null
+        return result
+    }
+
+    /**
+     * 播放一个 DJ 电台（串烧）：按冻结顺序整组替换队列，并以电台参数开 DJ 会话（带 stationId，
+     * 只播放这组已验证的接缝；聊天工作台的其余相邻歌曲自然顺播。
+     */
+    fun playDjStation(station: app.pipo.nativeapp.data.dj.station.DjStation): QueueCommitResult {
+        val tracks = station.tracks
+        val sourceUserText = "dj_station 按顺序"
+        val request = AgentQueueRequest(
+            requestId = "dj_station_${System.nanoTime()}", sourceUserText = sourceUserText,
+            operation = QueueOperation.ReplaceQueue, tracks = tracks,
+            mixPolicy = if (station.chatWorkbench) MixPolicy(enabled = false, mode = MixMode.Off)
+                else MixPolicy.forUserText(sourceUserText),
+        )
+        if (!station.hasPlayableMix || (!station.chatWorkbench && !SeamlessRuntimeFlags.current.singlePlayerSpliceEnabled)) {
+            return QueueCommitResult.Rejected(request, "mixtape_not_verified")
+        }
+        val previous = DjMode.current()
+        DjMode.start(station.params, "station", stationId = station.id)
+        val result = applyAgentQueueRequest(request)
+        if (result is QueueCommitResult.Success) {
+            PlaybackSessionClock.noteManualSelection()
+            originalQueueOrder = tracks.map { it.id }
+            DiagnosticsLogStore.record(
+                area = "dj",
+                event = "dj_station_play",
+                fields = mapOf("station" to station.id, "name" to station.name, "tracks" to tracks.size, "boundaries" to station.boundaries.size),
+            )
+        } else {
+            if (previous == null) DjMode.stop("station_commit_failed") else DjMode.start(previous.params, "station_commit_failed", previous.stationId)
         }
         return result
     }
 
     fun setPlaybackMode(mode: PlaybackQueueMode) {
+        if (MixedPlayback.active && !ListenTogetherHost.isActive) {
+            MixedPlayback.setMode(mode)
+            viewModelScope.launch {
+                try {
+                    repository.updateSettings { it.copy(playbackMode = mode.name) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(appContext, "播放模式保存失败", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        if (ListenTogetherHost.isActive) return
         applyPlaybackModePreference(mode, persist = true)
     }
 
     private fun applyPlaybackModePreference(mode: PlaybackQueueMode, persist: Boolean) {
+        if (ListenTogetherHost.isActive) return
         val previousMode = state.playbackMode
         preferredPlaybackMode = mode
         if (persist && BackgroundAgentContinuation.isActive() &&
@@ -2509,14 +2977,17 @@ class PlayerViewModel(
         if (persist) {
             val player = controller
             val queue = if (player != null) queueMatchingPlayerTimeline(player, state.queue) else state.queue
-            if (queue.isNotEmpty()) {
+            if (queue.isNotEmpty() && !RestoredPlaybackQueue.saveIfCurrent(force = true)) {
                 val index = if (player != null) currentQueueIndexFor(player, queue) else state.currentIndex
                 lastPlaybackStore.save(queue, index, currentPlaybackPositionMs())
             }
             viewModelScope.launch {
-                val current = repository.settings.first()
-                if (current.playbackMode != mode.name) {
-                    repository.updateSettings(current.copy(playbackMode = mode.name))
+                try {
+                    repository.updateSettings { it.copy(playbackMode = mode.name) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(appContext, "播放模式保存失败", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -2565,10 +3036,12 @@ class PlayerViewModel(
     }
 
     @Suppress("UNUSED_PARAMETER")
-    private fun modeForNewQueue(explicitSource: ContinuousQueueSource?): PlaybackQueueMode {
+    private fun modeForNewQueue(explicitSource: ContinuousQueueSource?, tracks: List<NativeTrack>): PlaybackQueueMode {
         // 本轮单曲循环、播完停止和 AI 续播由 source 决定，不覆盖用户的默认播放偏好。
         // 手动歌单/插下一首仍走原偏好。
         return when {
+            tracks.isNotEmpty() && tracks.all { it.studioPlayback != null } -> PlaybackQueueMode.OrderOnce
+            DjMode.current()?.stationId != null -> PlaybackQueueMode.OrderOnce
             explicitSource?.repeatsCurrentTrack() == true -> PlaybackQueueMode.SingleLoop
             explicitSource?.startsAutomatically() == false -> PlaybackQueueMode.OrderOnce
             explicitSource != null -> PlaybackQueueMode.AiRadio
@@ -2580,6 +3053,7 @@ class PlayerViewModel(
         mode: PlaybackQueueMode,
         explicitSource: ContinuousQueueSource?,
     ): ContinuousQueueSource? {
+        if (DjMode.current()?.stationId != null) return null
         return if (mode == PlaybackQueueMode.AiRadio) {
             explicitSource ?: lastAgentContinuousSource ?: defaultContinuousSource
         } else {
@@ -2587,7 +3061,16 @@ class PlayerViewModel(
         }
     }
 
+    internal fun localLyricPositionMs(): Long {
+        if (activeApple != null) return -1L
+        if (ListenTogetherHost.isActive || SystemClock.elapsedRealtime() < lyricSeekUntilMs) return -1L
+        val player = controller ?: return -1L
+        if (!player.isConnected) return -1L
+        return LocalLyricClock.read(player)
+    }
+
     fun currentPlaybackPositionMs(): Long {
+        ListenTogetherHost.roomPlayback.value?.let { return it.songPosition() }
         // 保留可观察状态读取，暂停时的 seek/切歌仍能通知叶子 UI；播放帧直接读取
         // MediaController 的媒体时间，其内部会使用实际 playbackSpeed 推进。
         val publishedPositionMs = positionMs
@@ -2599,7 +3082,30 @@ class PlayerViewModel(
         }
     }
 
+    private fun studioDisplayTrack(mediaId: String?, mixPositionMs: Long): NativeTrack? {
+        if (mediaId == null || !mediaId.startsWith("studio-mixtape:")) return null
+        val request = currentLyricsRequest?.takeIf { it.trackId == mediaId } ?: return null
+        val record = request.studioRecord ?: return null
+        return record.presentation.sourceAt(mixPositionMs + (request.track?.studioPlayback?.startMs ?: 0L)) ?: record.track
+    }
+
+    /** 仅切换展示信息；队列身份、整轨时钟和歌词 seek 始终属于混剪成品。 */
+    private fun updateStudioDisplay(mediaId: String?, mixPositionMs: Long) {
+        if (state.currentTrackId != mediaId) return
+        val display = studioDisplayTrack(mediaId, mixPositionMs) ?: return
+        if (state.title != display.title || state.artist != display.artist ||
+            state.album != display.album || state.artworkUrl != display.artworkUrl) {
+            state = state.copy(title = display.title, artist = display.artist,
+                album = display.album, artworkUrl = display.artworkUrl)
+        }
+    }
+
     fun refreshPosition() {
+        activeApple?.let { it.refresh(); return }
+        ListenTogetherHost.roomPlayback.value?.let {
+            positionMs = it.songPosition()
+            return
+        }
         // UI 位置 tick 不能走 syncFrom：后者会解析队列、歌词、续杯和多路预取。
         // Media3 事件负责立即全量同步；这里保留真实位置、续播快照、到点预热和限频重试维护。
         controller?.let { player ->
@@ -2611,18 +3117,20 @@ class PlayerViewModel(
             }
             val speed = player.playbackParameters.speed
             if (lyricPlaybackSpeed != speed) lyricPlaybackSpeed = speed
-            maybePrewarmNextTrack(player)
             // 续杯和预取在事件时立即执行；失败重试仍需随播放推进。保留原有可用性，
             // 只将不依赖逐帧位置的维护从 30Hz 降为 4Hz。
             val now = SystemClock.elapsedRealtime()
             if (now >= nextTickMaintenanceAtMs) {
                 nextTickMaintenanceAtMs = now + 250L
+                maybePrewarmNextTrack(player)
+                updateStudioDisplay(playerMediaId, positionMs)
                 maybeExtendQueue()
                 maybePrefetchNextLyrics(player)
                 maybePrefetchNextArtwork(player)
                 maybePrefetchAutoMixFeatures(player)
             }
-            if (queue.isNotEmpty() && !BackgroundAgentContinuation.isActive()) {
+            if (!MixedPlayback.active && queue.isNotEmpty() && playerMediaId != null && !RestoredPlaybackQueue.saveIfCurrent() &&
+                !BackgroundAgentContinuation.isActive()) {
                 // 缓存命中后不扫描队列，且在回调先后边界仍按 player 的当前项续播。
                 lastPlaybackStore.saveThrottled(queue, queueLookup.currentIndex, positionMs)
             }
@@ -2630,6 +3138,8 @@ class PlayerViewModel(
     }
 
     private fun handoffHomeContinuationIfNeeded() {
+        if (MixedPlayback.active) return
+        if (ListenTogetherHost.isActive) return
         if (AppForeground.isForeground.value || BackgroundAgentContinuation.isActive() ||
             fetchingMore || resolvingPlayback) return
         val source = continuousSource ?: return
@@ -2638,8 +3148,10 @@ class PlayerViewModel(
         val queue = state.queue
         // Let the current queue/append finish before transferring its single owner.
         if (queue.isEmpty() || player.mediaItemCount < queue.size) return
-        lastPlaybackStore.save(queue, currentQueueIndexFor(player, queue), currentPlaybackPositionMs())
-        BackgroundAgentContinuation.install(source, snapshot.goal)
+        if (!RestoredPlaybackQueue.saveIfCurrent(force = true)) {
+            lastPlaybackStore.save(queue, currentQueueIndexFor(player, queue), currentPlaybackPositionMs())
+        }
+        BackgroundAgentContinuation.install(source, snapshot.goal, queueRecommendationAvoidSongKeys)
         BackgroundAgentContinuation.setEnabled(state.playbackMode == PlaybackQueueMode.AiRadio)
         DiagnosticsLogStore.record("queue", "home_continuation_handoff", mapOf(
             "reason" to "background", "queueCount" to queue.size,
@@ -2647,30 +3159,37 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
+        if (BuildConfig.THREE_CHANNELS) MixedPlayback.detachHomeScreen()
+        cancelStartupPlayback()
+        pendingControllerAction = null
         controller?.let { p ->
             val q = state.queue
-            if (q.isNotEmpty() && !BackgroundAgentContinuation.isActive()) {
+            if (!MixedPlayback.active && !ListenTogetherHost.isActive && q.isNotEmpty() && p.currentMediaItem != null && !BackgroundAgentContinuation.isActive()) {
                 runCatching {
-                    lastPlaybackStore.save(q, currentQueueIndexFor(p, q), currentPlaybackPositionMs())
+                    if (!RestoredPlaybackQueue.saveIfCurrent(force = true)) {
+                        lastPlaybackStore.save(q, currentQueueIndexFor(p, q), currentPlaybackPositionMs())
+                    }
                 }
             }
         }
-        val activeSource = if (BackgroundAgentContinuation.isActive())
+        val localUi = localPresentation?.first ?: state
+        val activeSource = if (MixedPlayback.active) null else if (BackgroundAgentContinuation.isActive())
             BackgroundAgentContinuation.currentSource() else lastAgentContinuousSource
         val homeSnapshot = activeSource?.snapshot()?.takeIf { it.homeAccountKey != null }
         if (homeSnapshot != null) {
-            val mode = BackgroundAgentContinuation.playbackMode() ?: state.playbackMode
+            val mode = BackgroundAgentContinuation.playbackMode() ?: localUi.playbackMode
             // The Service must not retain the disposed BrowseViewModel's callback closure.
-            val restored = homeSnapshot.restoreSource(repository, state.queue.getOrNull(state.currentIndex), state.queue)
-            BackgroundAgentContinuation.install(restored, homeSnapshot.goal)
+            val restored = homeSnapshot.restoreSource(repository, localUi.queue.getOrNull(localUi.currentIndex), localUi.queue)
+            BackgroundAgentContinuation.install(restored, homeSnapshot.goal, queueRecommendationAvoidSongKeys)
             BackgroundAgentContinuation.setEnabled(mode == PlaybackQueueMode.AiRadio)
-        } else if (!BackgroundAgentContinuation.isActive() && lastPlaybackStore.hasContinuation()) {
+        } else if (!MixedPlayback.active && !BackgroundAgentContinuation.isActive() && lastPlaybackStore.hasContinuation()) {
             lastAgentContinuousSource?.let { source ->
                 BackgroundAgentContinuation.install(source, lastPlaybackStore.continuationSnapshot()?.goal
-                    ?: app.pipo.nativeapp.data.agent.domain.MusicGoal())
-                BackgroundAgentContinuation.setEnabled(state.playbackMode == PlaybackQueueMode.AiRadio)
+                    ?: app.pipo.nativeapp.data.agent.domain.MusicGoal(), queueRecommendationAvoidSongKeys)
+                BackgroundAgentContinuation.setEnabled(localUi.playbackMode == PlaybackQueueMode.AiRadio)
             }
         }
+        PlayerPresentationState.detach(this)
         controller?.removeListener(listener)
         lyricsJob?.cancel()
         currentLyricsRequest?.deferred?.cancel()
@@ -2680,16 +3199,61 @@ class PlayerViewModel(
         nextTrackPrewarmer.cancelAll()
         autoMixFeatureJob?.cancel()
         stablePlaybackResetJob?.cancel()
-        pendingAgentPlayback = null
+        pendingAgentPlayback.clear()
         MediaController.releaseFuture(controllerFuture)
         controller = null
         super.onCleared()
     }
 
+    fun enqueueRoomTrack(track: NativeTrack): Boolean = ListenTogetherHost.command("enqueue", track = track)
+
+    fun moveRoomTrack(trackId: String, beforeId: String?): Boolean =
+        ListenTogetherHost.command("move", id = trackId, beforeId = beforeId)
+
+    private fun syncRoomPresentation(room: ListenTogetherRoomState) {
+        if (localPresentation == null) {
+            localPresentation = state to positionMs
+            playGen++
+            queueSelectionGeneration += 1L
+            cancelStartupPlayback()
+            queueSelectionJob?.cancel()
+            pendingControllerAction = null
+            pendingAgentPlayback.clear()
+            lyricsRequestSeq += 1L
+            lyricsJob?.cancel()
+            currentLyricsRequest?.deferred?.cancel()
+            nextLyricsRequest?.deferred?.cancel()
+            nextTrackPrewarmer.cancelAll()
+            resolvingPlayback = false
+        }
+        val track = room.track
+        if (state.currentTrackId != track?.id || presentedRoomEpoch != room.mediaEpoch) {
+            lyricPlaybackDiscontinuitySequence += 1L
+        }
+        presentedRoomEpoch = room.mediaEpoch
+        positionMs = room.songPosition()
+        lyricPlaybackSpeed = 1f
+        state = state.copy(
+            queue = room.queue,
+            currentIndex = room.queue.indexOfFirst { it.id == track?.id },
+            title = track?.title.orEmpty(), artist = track?.artist.orEmpty(), album = track?.album.orEmpty(),
+            currentTrackId = track?.id, artworkUrl = track?.artworkUrl, isDolbyStream = false,
+            sourceProviderId = track?.musicSource?.providerId,
+            isPlaying = room.playing, durationMs = room.durationMs, lyrics = room.lyrics,
+            isLyricsLoading = false, isReady = true, isLoading = room.status == "buffering",
+            isRoomPlayback = true,
+            roomMediaEpoch = room.mediaEpoch,
+        )
+    }
+
     private fun syncFrom(player: Player, timelineChanged: Boolean = false) {
+        ListenTogetherHost.roomPlayback.value?.let { syncRoomPresentation(it); return }
+        if (ListenTogetherHost.isActive || player.currentMediaItem?.mediaId?.startsWith("together-v2:") == true) return
         val playerMediaId = player.currentMediaItem?.mediaId
+        if (PlaybackSessionClock.ownsExternalTimeline) userPausedPlayback = !player.playWhenReady
         val previousQueue = state.queue
-        val backgroundOwnsQueue = BackgroundAgentContinuation.isActive()
+        val backgroundOwnsQueue = MixedPlayback.active || BackgroundAgentContinuation.isActive() ||
+            PlaybackSessionClock.ownsExternalTimeline
         // 后台插入下一首不一定启用连续来源，也要在时间线变化时接收新增项。
         val hasNewTimelineItems = if (timelineChanged && !backgroundOwnsQueue) {
             val knownIds = previousQueue.mapTo(HashSet()) { it.id }
@@ -2740,11 +3304,18 @@ class PlayerViewModel(
                 pending.result == null || pending.result?.getOrNull()?.isNotEmpty() == true
             } ?: LyricsRequest(targetTrackId, lyricTrack, viewModelScope, repository)
             currentLyricsRequest = request
-            val readyLines = request.result?.getOrNull()
+            val readyLines = request.lines
             state = state.copy(
                 lyrics = readyLines.orEmpty(),
-                isLyricsLoading = request.result == null,
+                isLyricsLoading = readyLines.isNullOrEmpty() && request.result == null,
             )
+            if (request.result == null && readyLines.isNullOrEmpty()) {
+                request.onPreview = { lines ->
+                    if (lyricsRequestSeq == mySeq && currentLyricsRequest === request && loadedLyricsFor == targetTrackId) {
+                        state = state.copy(lyrics = lines, isLyricsLoading = false)
+                    }
+                }
+            }
             lyricsJob = viewModelScope.launch {
                 val lyricResult = request.deferred.await()
                 lyricResult.exceptionOrNull()?.let { err ->
@@ -2758,8 +3329,8 @@ class PlayerViewModel(
                         ),
                     )
                 }
-                val lines = lyricResult.getOrDefault(emptyList())
-                if (lyricsRequestSeq == mySeq) {
+                val lines = request.lines.orEmpty()
+                if (lyricsRequestSeq == mySeq && currentLyricsRequest === request && loadedLyricsFor == targetTrackId) {
                     DiagnosticsLogStore.record(
                         area = "lyrics",
                         event = "loaded",
@@ -2799,12 +3370,19 @@ class PlayerViewModel(
         }
         lyricPlaybackSpeed = player.playbackParameters.speed
 
-        val newTitle = player.mediaMetadata.title?.toString() ?: track?.title.orEmpty()
-        val newArtist = player.mediaMetadata.artist?.toString() ?: track?.artist.orEmpty()
-        val newAlbum = player.mediaMetadata.albumTitle?.toString() ?: track?.album.orEmpty()
-        val newArtworkUrl = player.mediaMetadata.artworkUri?.toString()
-            ?: track?.artworkUrl
+        val studioDisplay = studioDisplayTrack(authoritativeTrackId, positionMs)
+        val newTitle = studioDisplay?.title ?: player.mediaMetadata.title?.toString() ?: track?.title.orEmpty()
+        val newArtist = studioDisplay?.artist ?: player.mediaMetadata.artist?.toString() ?: track?.artist.orEmpty()
+        val newAlbum = studioDisplay?.album ?: player.mediaMetadata.albumTitle?.toString() ?: track?.album.orEmpty()
+        val newArtworkUrl = studioDisplay?.artworkUrl?.takeIf(String::isNotBlank)
+            ?: player.mediaMetadata.artworkUri?.toString()?.takeIf(String::isNotBlank)
+            ?: track?.artworkUrl?.takeIf(String::isNotBlank)
             ?: embeddedArtworkDataUri(authoritativeTrackId, player.mediaMetadata.artworkData)
+        val newIsDolbyStream = PlaybackStreamLevels.isDolby(track?.streamCacheKey)
+        // A fallback recording can retain the queue ID while the actual audio provider changes.
+        val newProviderId = if (authoritativeTrackId == null || authoritativeTrackId.startsWith("studio-mixtape:")) null
+            else player.currentMediaItem?.mediaMetadata?.let { PlayerMediaFactory.providerIdFrom(it) }
+                ?: track?.takeIf { it.id == authoritativeTrackId }?.musicSource?.providerId
         val newIsPlaying = player.isPlaying
         val newDurationMs = player.duration.takeIf { it > 0 } ?: track?.durationMs ?: 0L
         val newIsLoading = resolvingPlayback || (
@@ -2812,7 +3390,16 @@ class PlayerViewModel(
                 player.playWhenReady &&
                 player.mediaItemCount > 0
         )
-        val newPlaybackMode = BackgroundAgentContinuation.playbackMode() ?: state.playbackMode
+        val newPlaybackMode = if (PlaybackSessionClock.ownsExternalTimeline) {
+            when {
+                player.shuffleModeEnabled -> PlaybackQueueMode.ShufflePlay
+                player.repeatMode == Player.REPEAT_MODE_ONE -> PlaybackQueueMode.SingleLoop
+                player.repeatMode == Player.REPEAT_MODE_ALL -> BackgroundAgentContinuation.playbackMode()
+                    ?: RestoredPlaybackQueue.savedMode()
+                    ?: PlaybackQueueMode.PlaylistLoop
+                else -> PlaybackQueueMode.OrderOnce
+            }
+        } else BackgroundAgentContinuation.playbackMode() ?: state.playbackMode
         // 仅当元数据真正变化时才替换 state —— 避免 30Hz 进度推进每帧重建 PlayerUiState、
         // 触发顶层 shell 与播放页全树重组。这里只比标量 / 字符串(不碰 queue / lyrics 大列表)。
         if (
@@ -2822,6 +3409,8 @@ class PlayerViewModel(
             state.album != newAlbum ||
             state.currentTrackId != authoritativeTrackId ||
             state.artworkUrl != newArtworkUrl ||
+            state.isDolbyStream != newIsDolbyStream ||
+            state.sourceProviderId != newProviderId ||
             state.isPlaying != newIsPlaying ||
             state.durationMs != newDurationMs ||
             !state.isReady ||
@@ -2835,6 +3424,8 @@ class PlayerViewModel(
                 album = newAlbum,
                 currentTrackId = authoritativeTrackId,
                 artworkUrl = newArtworkUrl,
+                isDolbyStream = newIsDolbyStream,
+                sourceProviderId = newProviderId,
                 isPlaying = newIsPlaying,
                 durationMs = newDurationMs,
                 isReady = true,
@@ -2846,7 +3437,8 @@ class PlayerViewModel(
         maybeExtendQueue()
         maybePrepareAutoMix(player)
         // 节流持久化：杀掉冷启动黑屏 + 跳到 playlist[0] 的尴尬
-        if (queue.isNotEmpty() && !BackgroundAgentContinuation.isActive()) {
+        if (!MixedPlayback.active && queue.isNotEmpty() && playerMediaId != null && !RestoredPlaybackQueue.saveIfCurrent() &&
+            !BackgroundAgentContinuation.isActive()) {
             lastPlaybackStore.saveThrottled(queue, index, positionMs)
         }
     }
@@ -2854,8 +3446,28 @@ class PlayerViewModel(
     private fun maybePrepareAutoMix(player: Player) {
         maybePrefetchNextLyrics(player)
         maybePrefetchNextArtwork(player)
+        if (player.currentMediaItem?.mediaId?.startsWith("studio-mixtape:") == true) return
         maybePrewarmNextTrack(player)
         maybePrefetchAutoMixFeatures(player)
+    }
+
+    /** 歌词先于结构分析就绪时，用人声起音在各平台候选里重选对得最准的一份。 */
+    private fun refineLyricsAlignment(trackId: String) {
+        // 成品歌词已经按各原曲映射到混剪时钟，不能再用单曲校准覆盖。
+        if (trackId.startsWith("studio-mixtape:")) return
+        val request = listOfNotNull(currentLyricsRequest, nextLyricsRequest)
+            .firstOrNull { it.trackId == trackId } ?: return
+        viewModelScope.launch {
+            if (request.deferred.await().getOrNull().isNullOrEmpty()) return@launch
+            val refined = runCatching { repository.refineLyricsAlignment(trackId) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: return@launch
+            request.refined = refined
+            DjLyricRepeats.put(trackId, refined)
+            PipoGraph.trackStructureStore.putLyrics(trackId, refined)
+            if (currentLyricsRequest === request && loadedLyricsFor == trackId && !state.isLyricsLoading) {
+                state = state.copy(lyrics = refined)
+            }
+        }
     }
 
     private fun maybePrefetchNextLyrics(player: Player) {
@@ -2921,11 +3533,13 @@ class PlayerViewModel(
         if (!PlaybackPreparationGate.canSeedNextTrack()) return
         val durationMs = player.duration.takeIf { it > 0 } ?: state.durationMs
         if (durationMs <= 0L) return
-        val currentPositionMs = player.currentPosition.coerceAtLeast(positionMs)
+        val currentPositionMs = player.currentPosition.coerceAtLeast(0L)
         val remainingMs = (durationMs - currentPositionMs).coerceAtLeast(0L)
-        val shouldPrewarm = currentPositionMs >= (durationMs * PREWARM_AFTER_PROGRESS).toLong() ||
+        val regularWindow = currentPositionMs >= (durationMs * PREWARM_AFTER_PROGRESS).toLong() ||
             remainingMs <= PREWARM_WHEN_REMAINING_MS
-        if (!shouldPrewarm) return
+        if (!regularWindow && (currentPositionMs < EARLY_PREWARM_AFTER_MS || DjMode.current()?.stationId != null ||
+                player.currentMediaItem?.mediaId?.startsWith("studio-mixtape:") == true)
+        ) return
         val nextTrack = nextTrackFor(player) ?: return
         val now = SystemClock.elapsedRealtime()
         prewarmFailureBackoffUntilMs[nextTrack.id]?.let { until ->
@@ -2933,52 +3547,77 @@ class PlayerViewModel(
             prewarmFailureBackoffUntilMs.remove(nextTrack.id)
         }
         val nextKey = prewarmKey(nextTrack)
-        if (nextKey == prewarmedNextKey || nextKey == prewarmingNextKey) return
+        if (nextKey in prewarmedNextKeys || nextKey == prewarmingNextKey || nextKey == prewarmingResolvedKey) return
+        if (!regularWindow) {
+            // 提前预热仅用不计费网络，且缓冲必须已达到整曲下载的水位。
+            if (!PlaybackPreparationGate.canFillNextTrack() || now < nextEarlyPrewarmNetworkCheckAtMs) return
+            val network = appContext.getSystemService(ConnectivityManager::class.java)
+            if (network?.isActiveNetworkMetered != false) {
+                nextEarlyPrewarmNetworkCheckAtMs = now + EARLY_PREWARM_NETWORK_RECHECK_MS
+                return
+            }
+        }
 
         nextPrewarmJob?.cancel()
         nextTrackPrewarmer.cancel(NextTrackPrewarmPriority.NEAR)
         prewarmingNextKey = nextKey
+        prewarmingResolvedKey = null
         val queueVersion = PlaybackSessionClock.currentQueueVersion()
         nextPrewarmJob = viewModelScope.launch {
+            val verifiedKey = verifiedMixtapeAudioTrack(nextTrack.id)?.streamCacheKey
             val playable = resolvedPrewarmTrack
-                ?.takeIf { resolvedPrewarmTrackId == nextTrack.id && it.streamUrl.isNotBlank() }
+                ?.takeIf {
+                    resolvedPrewarmTrackId == nextTrack.id && it.streamUrl.isNotBlank() &&
+                        (verifiedKey == null || it.streamCacheKey == verifiedKey)
+                }
                 ?: refreshTrackForPrewarm(nextTrack, queueVersion)?.also { refreshed ->
                     resolvedPrewarmTrackId = nextTrack.id
                     resolvedPrewarmTrack = refreshed
                 }
                 ?: run {
                 if (isPrewarmRequestCurrent(queueVersion, nextKey, nextKey)) {
-                    prewarmFailureBackoffUntilMs[nextTrack.id] =
-                        SystemClock.elapsedRealtime() + PREWARM_FAILURE_BACKOFF_MS
+                    deferNextPrewarm(nextTrack.id)
                 }
                 if (prewarmingNextKey == nextKey) prewarmingNextKey = null
                 return@launch
             }
             val playableKey = prewarmKey(playable)
+            prewarmingResolvedKey = playableKey
             when (nextTrackPrewarmer.prewarm(playable, NextTrackPrewarmPriority.NEAR)) {
                 NextTrackPrewarmOutcome.FULL -> {
                     if (isPrewarmRequestCurrent(queueVersion, nextKey, playableKey)) {
-                        prewarmedNextKey = playableKey
+                        prewarmedNextKeys = setOf(nextKey, playableKey)
                         prewarmFailureBackoffUntilMs.remove(playable.id)
                     }
                 }
-                // 与刚结束的远曲头段合并时，下一轮会以 NEAR 再进入并在水位足够后补整曲。
+                // 远曲头段已就绪或等待整曲水位超时，后续仍可在水位充足时补齐。
                 NextTrackPrewarmOutcome.SEEDED -> Unit
                 NextTrackPrewarmOutcome.FAILED -> {
                     if (isPrewarmRequestCurrent(queueVersion, nextKey, playableKey)) {
                         resolvedPrewarmTrackId = null
                         resolvedPrewarmTrack = null
-                        prewarmFailureBackoffUntilMs[playable.id] =
-                            SystemClock.elapsedRealtime() + PREWARM_FAILURE_BACKOFF_MS
+                        deferNextPrewarm(playable.id)
                     }
                 }
                 NextTrackPrewarmOutcome.YIELDED,
                 NextTrackPrewarmOutcome.DEFERRED -> Unit
             }
-            if (prewarmingNextKey == nextKey || prewarmingNextKey == playableKey) {
+            if (prewarmingNextKey == nextKey) {
                 prewarmingNextKey = null
+                prewarmingResolvedKey = null
             }
         }
+    }
+
+    private fun deferNextPrewarm(trackId: String) {
+        // 曲尾固定退避 20 秒可能错过最后一次预热。仅当前曲缓冲充足时把重试提前到剩约 13 秒，
+        // 再失败就正常退避。真正发起时仍会重查队列、播放状态和带宽水位。
+        val playback = PlaybackPreparationGate.snapshots.value
+        val delayMs = if (!DjMode.isActive() && playback.canSeedNextTrack &&
+            playback.remainingMs >= PREWARM_RETRY_LEAD_MS + PREWARM_MIN_BACKOFF_MS
+        ) minOf(PREWARM_FAILURE_BACKOFF_MS, playback.remainingMs - PREWARM_RETRY_LEAD_MS)
+        else PREWARM_FAILURE_BACKOFF_MS
+        prewarmFailureBackoffUntilMs[trackId] = SystemClock.elapsedRealtime() + delayMs
     }
 
     private fun isPrewarmRequestCurrent(
@@ -2994,9 +3633,11 @@ class PlayerViewModel(
     }
 
     private suspend fun refreshTrackForPrewarm(track: NativeTrack, queueVersion: Long): NativeTrack? {
+        val verifiedKey = verifiedMixtapeAudioTrack(track.id)?.streamCacheKey
+        if (verifiedKey != null && track.streamCacheKey == verifiedKey && track.streamUrl.isNotBlank()) return track
         val refreshed = track.takeIf(NativeTrack::canResolveAudio)
             ?.let { playableTrack -> fetchPlayable(playableTrack)?.let { resolved -> track.withPlayable(resolved) } }
-            ?: track.takeIf { it.streamUrl.isNotBlank() }
+            ?: track.takeIf { verifiedKey == null && it.streamUrl.isNotBlank() }
             ?: return null
         if (!PlaybackSessionClock.isCurrent(queueVersion)) return null
         val player = controller ?: return refreshed
@@ -3020,14 +3661,21 @@ class PlayerViewModel(
     }
 
     private fun maybePrefetchAutoMixFeatures(player: Player) {
-        if (!player.isPlaying || player.mediaItemCount <= 1) return
+        if (!player.isPlaying) return
+        // There is no Apple URI in ExoPlayer. We still need the native song's safe tail.
+        val appleNext = player.currentMediaItem?.mediaId?.let(MixedPlayback::needsTailAnalysis) == true &&
+            repository.settings.value.smartSeamlessPlayback
+        if (!appleNext && player.mediaItemCount <= 1) return
         if (!PlaybackPreparationGate.canSeedNextTrack()) return
         val queueVersion = PlaybackSessionClock.currentQueueVersion()
-        val targets = autoMixLookaheadTracks(player).filter { track ->
+        val lookahead = if (appleNext) listOfNotNull(player.currentMediaItem?.let(::trackFromMediaItem))
+            else autoMixLookaheadTracks(player)
+        val targets = lookahead.filter { track ->
             val now = SystemClock.elapsedRealtime()
-            featuresStore.get(track.id) == null &&
-                track.musicSource?.providerId == MusicProviders.NETEASE &&
-                track.neteaseId != null &&
+            // 全平台都分析：已有播放地址的直接用；没有地址时只有网易曲能就地取址。
+            // 结构分析也走这条链：特征已在持久缓存但本进程还没加载结构时同样要补。
+            (featuresStore.get(track.id) == null || structureStore.structure(track.id) == null) &&
+                (track.streamUrl.isNotBlank() || track.neteaseId != null) &&
                 autoMixFeatureBackoffUntilMs[track.id]?.let { now < it } != true
         }
         if (targets.isEmpty()) return
@@ -3041,8 +3689,8 @@ class PlayerViewModel(
                     if (!isAutoMixFeatureRequestCurrent(queueVersion, target.id) ||
                         !PlaybackPreparationGate.canSeedNextTrack()
                     ) break
-                    if (featuresStore.get(target.id) != null) continue
-                    val neteaseId = target.neteaseId ?: continue
+                    if (featuresStore.get(target.id) != null && structureStore.structure(target.id) != null) continue
+                    val analysisId = AudioAnalysisIds.forTrack(target)
                     var resolved = target.streamUrl.takeIf { it.isNotBlank() }
                         ?.let { url ->
                             PlaybackUrlResolver.ResolvedPlaybackUrl(
@@ -3051,8 +3699,13 @@ class PlayerViewModel(
                             )
                     }
                     if (resolved == null) {
+                        val neteaseId = target.neteaseId ?: continue
                         if (!PlaybackPreparationGate.canSeedNextTrack()) break
-                        val fetched = fetchPlayable(neteaseId)
+                        val fetched = if (verifiedMixtapeAudioTrack(target.id) != null) {
+                            fetchPlayable(target)
+                        } else {
+                            fetchPlayable(neteaseId)
+                        }
                         if (fetched == null) {
                             if (isAutoMixFeatureRequestCurrent(queueVersion, target.id) &&
                                 PlaybackPreparationGate.canSeedNextTrack()
@@ -3065,9 +3718,41 @@ class PlayerViewModel(
                     }
                     val playable = resolved ?: continue
                     if (!PlaybackPreparationGate.canSeedNextTrack()) break
-                    val features = withTimeoutOrNull(AUTO_MIX_FEATURE_TIMEOUT_MS) {
-                        runCatching { repository.audioFeatures(neteaseId, playable.url) }.getOrNull()
+                    val cachedFeatures = featuresStore.get(target.id)
+                    val features = cachedFeatures ?: withTimeoutOrNull(AUTO_MIX_FEATURE_TIMEOUT_MS) {
+                        runCatching { repository.audioFeatures(analysisId, playable.url, playable.cacheKey) }.getOrNull()
                     }
+                    // 结构分析复用刚从播放缓存读出的同一份音频，只多一次解码；失败不影响特征链，
+                    // 但要退避，避免每次进度刷新都重新整曲解码。
+                    if (features != null &&
+                        structureStore.structure(target.id) == null &&
+                        PlaybackPreparationGate.canSeedNextTrack()
+                    ) {
+                        val structure = withTimeoutOrNull(AUTO_MIX_FEATURE_TIMEOUT_MS) {
+                            runCatching { repository.audioStructure(analysisId, playable.url, playable.cacheKey) }.getOrNull()
+                        }
+                        if (structure == null && isAutoMixFeatureRequestCurrent(queueVersion, target.id)) {
+                            armAutoMixFeatureBackoff(target.id)
+                        }
+                        structure?.takeIf { isAutoMixFeatureRequestCurrent(queueVersion, target.id) }?.let { structure ->
+                            structureStore.putStructure(target.id, structure)
+                            refineLyricsAlignment(target.id)
+                            DiagnosticsLogStore.record(
+                                area = "automix",
+                                event = "structure_ready",
+                                fields = trackFields(target) + mapOf(
+                                    "bpm" to structure.bpm,
+                                    "beats" to structure.beats.size,
+                                    "bars" to structure.barCount,
+                                    "sections" to structure.sections.size,
+                                    "key" to structure.key,
+                                    "minor" to structure.minor,
+                                    "downbeatConfidence" to "%.2f".format(structure.downbeatConfidence),
+                                ),
+                            )
+                        }
+                    }
+                    if (cachedFeatures != null) continue
                     if (features != null &&
                         PlaybackPreparationGate.canSeedNextTrack() &&
                         isAutoMixFeatureRequestCurrent(queueVersion, target.id)
@@ -3108,7 +3793,12 @@ class PlayerViewModel(
         val queue = state.queue
         if (queue.isEmpty()) return emptyList()
         val currentIndex = queueLookupFor(player, queue).navigationIndex
-        return (0..AUTO_MIX_FEATURE_LOOKAHEAD).mapNotNull { offset ->
+        // 不计费网络下把整条队列（有上限）都提前分析好，切歌时节拍/乐句数据已就绪；
+        // 计费网络只看近处几首，避免为可能被跳过的歌下载整曲。
+        val unmetered = appContext.getSystemService(ConnectivityManager::class.java)
+            ?.isActiveNetworkMetered == false
+        val lookahead = if (unmetered) AUTO_MIX_UNMETERED_LOOKAHEAD else AUTO_MIX_FEATURE_LOOKAHEAD
+        return (0..lookahead).mapNotNull { offset ->
             val idx = offsetTargetIndex(currentIndex, queue.size, offset) ?: return@mapNotNull null
             queue.getOrNull(idx)
         }.distinctBy { it.id }
@@ -3152,6 +3842,7 @@ class PlayerViewModel(
         "${track.id}:${track.streamUrl}:${track.streamCacheKey.orEmpty()}"
 
     private fun applyPlaybackMode(player: Player) {
+        if (MixedPlayback.active) return
         player.repeatMode = when (state.playbackMode) {
             PlaybackQueueMode.OrderOnce -> Player.REPEAT_MODE_OFF
             PlaybackQueueMode.SingleLoop -> Player.REPEAT_MODE_ONE
@@ -3269,7 +3960,21 @@ class PlayerViewModel(
         )
     }
 
+    private suspend fun adoptRadioCandidates(
+        player: Player, queue: List<NativeTrack>, source: ContinuousQueueSource,
+        candidates: List<NativeTrack>, exclusions: QueueContinuationExclusions, generation: Int,
+    ): Boolean {
+        if (!MixedPlayback.eligible(queue)) return false
+        val index = currentQueueIndexFor(player, queue)
+        return MixedPlayback.adoptRadio(appContext, queue, index,
+            source.takeUnless { it === defaultContinuousSource }, candidates, exclusions) {
+            controller === player && !BackgroundAgentContinuation.isActive() &&
+                state.playbackMode == PlaybackQueueMode.AiRadio && isQueueExtendStillCurrent(generation, source, queue)
+        }
+    }
+
     private fun maybeExtendQueue(trigger: String = "sync", logSkips: Boolean = false) {
+        if (MixedPlayback.active) return
         handoffHomeContinuationIfNeeded()
         val queueSnapshot = state.queue
         if (queueSnapshot.isEmpty()) return
@@ -3371,11 +4076,12 @@ class PlayerViewModel(
         )
         viewModelScope.launch {
             try {
+                val timelineQueue = queueMatchingPlayerTimeline(player, queueSnapshot)
                 val initialExclusions = if (pending.isNotEmpty())
-                    queueRecommendationExclusions(queueSnapshot, recentTrackIds = emptySet())
-                else queueRecommendationExclusions(queueSnapshot)
+                    queueRecommendationExclusions(timelineQueue, recentTrackIds = emptySet())
+                else queueRecommendationExclusions(timelineQueue)
                 val more = try {
-                    pending.ifEmpty { sourceSnapshot.fetchMore(initialExclusions.trackIds) }
+                    pending.ifEmpty { sourceSnapshot.fetchMore(initialExclusions) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -3418,6 +4124,8 @@ class PlayerViewModel(
                     resetQueueExtendBackoff()
                     return@launch
                 }
+                if (adoptRadioCandidates(player, timelineQueue, sourceSnapshot, more, initialExclusions, gen)) return@launch
+                if (MixedPlayback.active || !isQueueExtendStillCurrent(gen, sourceSnapshot, queueSnapshot)) return@launch
                 val playable = try {
                     resolvePlayableQueue(more).filter { it.streamUrl.isNotBlank() }
                 } catch (e: CancellationException) {
@@ -3454,7 +4162,7 @@ class PlayerViewModel(
                 val append = selectQueueRecommendationAppend(
                     candidates = resolved,
                     currentQueue = currentQueue,
-                    excludedIdsBeforeFetch = initialExclusions.trackIds,
+                    excludedIdsBeforeFetch = initialExclusions.neteaseIds,
                     trigger = trigger,
                     queueSnapshot = queueSnapshot,
                     remaining = remaining,
@@ -3485,7 +4193,9 @@ class PlayerViewModel(
                     )
                     return@launch
                 }
-                val smartAppend = if (pending.isNotEmpty()) append else planAgentAppendForSmartMix(currentQueue, append)
+                // DJ 续播源已按调性/速度/能量/语种块排好 set，不再按单一特征重排。
+                val djOrdered = sourceSnapshot is DjContinuousSource && DjMode.isActive()
+                val smartAppend = if (pending.isNotEmpty() || djOrdered) append else planAgentAppendForSmartMix(currentQueue, append)
                 val plannedQueue = currentQueue + smartAppend
                 val queueVersion = PlaybackSessionClock.bump("queue_extend_append")
                 state = state.copy(queue = plannedQueue)
@@ -3609,7 +4319,7 @@ class PlayerViewModel(
         recentTrackIds: Set<Long> = runCatching {
             PipoGraph.recommendationLog.recentContext().last24hTrackIds
         }.getOrDefault(emptySet()),
-    ): QueueRecommendationExclusions {
+    ): QueueContinuationExclusions {
         val trackIds = LinkedHashSet<Long>()
         queue.mapNotNullTo(trackIds) { it.neteaseId }
         trackIds.addAll(queueRecommendationAvoidIds)
@@ -3618,18 +4328,20 @@ class PlayerViewModel(
         val songKeys = LinkedHashSet<String>()
         queue.mapTo(songKeys) { TrackDedupe.songKey(it) }
         songKeys.addAll(queueRecommendationAvoidSongKeys)
-        return QueueRecommendationExclusions(trackIds = trackIds, songKeys = songKeys)
+        return QueueContinuationExclusions(
+            neteaseIds = trackIds,
+            mediaIds = queue.mapTo(HashSet()) { it.id },
+            songKeys = songKeys,
+        )
     }
 
     private fun filterQueueRecommendationCandidates(
         candidates: List<NativeTrack>,
-        exclusions: QueueRecommendationExclusions,
+        exclusions: QueueContinuationExclusions,
     ): List<NativeTrack> {
-        val seenSongKeys = exclusions.songKeys.toMutableSet()
+        val seenSongKeys = HashSet<String>()
         return candidates.filter { track ->
-            val neteaseId = track.neteaseId
-            (neteaseId == null || neteaseId !in exclusions.trackIds) &&
-                seenSongKeys.add(TrackDedupe.songKey(track))
+            !exclusions.excludes(track) && seenSongKeys.add(TrackDedupe.songKey(track))
         }
     }
 
@@ -3707,10 +4419,13 @@ class PlayerViewModel(
             artist = metadata.artist?.toString().orEmpty(),
             album = metadata.albumTitle?.toString().orEmpty(),
             artworkUrl = metadata.artworkUri?.toString(),
-            streamUrl = item.localConfiguration?.uri?.toString().orEmpty(),
-            streamCacheKey = item.localConfiguration?.customCacheKey,
+            // 单播放器拼接条目是本地 WAV：对外仍是原始地址与缓存键。
+            streamUrl = SpliceItems.originalUri(item) ?: item.localConfiguration?.uri?.toString()
+                ?: PlayerMediaFactory.studioFileUriFrom(metadata).orEmpty(),
+            streamCacheKey = SpliceItems.originalCacheKey(item) ?: item.localConfiguration?.customCacheKey,
             durationMs = metadata.extras?.getLong(PlayerMediaFactory.SOURCE_DURATION_MS_EXTRA, 0L) ?: 0L,
             sourceRef = source,
+            studioPlayback = PlayerMediaFactory.studioSliceFrom(metadata),
         )
     }
 
@@ -3775,10 +4490,11 @@ class PlayerViewModel(
     private fun toMediaItem(track: NativeTrack, queueContext: List<NativeTrack>, index: Int): androidx.media3.common.MediaItem {
         val prev = queueContext.getOrNull(index - 1)
         val next = queueContext.getOrNull(index + 1)
+        val preserveMixtape = DjMode.current()?.stationId != null
         return mediaFactory.toMediaItem(
             track = track,
-            preserveHeadBoundary = prev != null && strongAudioContinuity(prev, track),
-            preserveTailBoundary = next != null && strongAudioContinuity(track, next),
+            preserveHeadBoundary = preserveMixtape || (prev != null && strongAudioContinuity(prev, track)),
+            preserveTailBoundary = preserveMixtape || (next != null && strongAudioContinuity(track, next)),
         )
     }
 
@@ -3874,6 +4590,7 @@ class PlayerViewModel(
 
     /** 已经分析过的 Symphonia 特征—— 全局 AudioFeaturesStore（跨 session 持久 + 蒸馏复用） */
     private val featuresStore by lazy { PipoGraph.audioFeaturesStore }
+    private val structureStore get() = PipoGraph.trackStructureStore
 
     private suspend fun fetchPlayable(track: NativeTrack): PlaybackUrlResolver.ResolvedPlaybackUrl? =
         urlResolver.fetchPlayable(track)
@@ -3938,8 +4655,13 @@ class PlayerViewModel(
         private const val MAX_RECOVERY_SKIPS = 2
         private const val PREWARM_AFTER_PROGRESS = 0.55f
         private const val PREWARM_WHEN_REMAINING_MS = 90_000L
+        private const val EARLY_PREWARM_AFTER_MS = 15_000L
+        private const val EARLY_PREWARM_NETWORK_RECHECK_MS = 5_000L
         private const val PREWARM_FAILURE_BACKOFF_MS = 20_000L
+        private const val PREWARM_RETRY_LEAD_MS = 13_000L
+        private const val PREWARM_MIN_BACKOFF_MS = 3_000L
         private const val AUTO_MIX_FEATURE_LOOKAHEAD = 4
+        private const val AUTO_MIX_UNMETERED_LOOKAHEAD = 30
         private const val AUTO_MIX_FEATURE_TIMEOUT_MS = 25_000L
         private const val AUTO_MIX_FEATURE_FAILURE_BACKOFF_MS = 5 * 60_000L
         private const val QUEUE_EXTEND_BACKOFF_BASE_MS = 30_000L
@@ -3947,6 +4669,7 @@ class PlayerViewModel(
         private const val QUEUE_EXTEND_SKIP_LOG_THROTTLE_MS = 15_000L
         private const val QUEUE_EXTEND_FETCH_CANDIDATE_COUNT = 24
         private const val QUEUE_EXTEND_APPEND_TARGET = 8
+        private const val DJ_EXTEND_THRESHOLD = 6
         private const val QUEUE_RECOMMENDATION_AVOID_MAX = 512
         private const val PLAYLIST_APPEND_RESOLVE_CHUNK_SIZE = 40
         private const val INITIAL_APPEND_RESOLVE_CHUNK_SIZE = 8

@@ -1,5 +1,5 @@
 name: pipo
-description: Pipo for iPhone, iPad and macOS.
+description: Pipo for iPhone, iPad, Android, macOS and Windows.
 publish_to: none
 version: 0.4.34+63
 environment:
@@ -19,8 +19,12 @@ dependencies:
   qr_flutter: ^4.1.0
   just_audio: ^0.10.5
   just_audio_platform_interface: ^4.6.0
+  just_audio_windows: 0.2.4
   audio_service: ^0.18.18
+  audio_service_win: 0.1.1
   audio_session: ^0.2.2
+  pipo_playback_focus:
+    path: packages/pipo_playback_focus
   speech_to_text: ^7.3.0
   record: ^6.2.0
   flutter_secure_storage: ^9.2.4
@@ -30,6 +34,11 @@ dependencies:
   path: ^1.9.1
   share_plus: ^12.0.1
   webview_flutter: ^4.13.0
+  # The native Windows login host shares this plugin's pinned WebView2 SDK.
+  flutter_inappwebview_windows: 0.6.0
+  file_selector_windows: ^0.9.3+5
+  file_selector_platform_interface: ^2.6.2
+  image: 4.8.0
   onnxruntime: 1.4.1
 dev_dependencies:
   flutter_lints: ^6.0.0

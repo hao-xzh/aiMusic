@@ -10,6 +10,7 @@ import coil.ImageLoaderFactory
 import app.pipo.nativeapp.data.JsonRustPipoBridge
 import app.pipo.nativeapp.data.PipoGraph
 import app.pipo.nativeapp.data.RustBridgeRepository
+import app.pipo.nativeapp.data.TransitionAnalysisWorker
 import app.pipo.nativeapp.runtime.AppForeground
 
 class PipoApplication : Application(), ImageLoaderFactory {
@@ -19,10 +20,14 @@ class PipoApplication : Application(), ImageLoaderFactory {
         CrashLogStore.install(this)
         StabilityDiagnostics.install(this)
         PipoGraph.installContext(this)
+        app.pipo.nativeapp.data.dj.station.DjStationScheduler.cancelLegacyAutomaticWork(this)
         registerForegroundTracker()
         installRustBridgeWhenPackaged()
+        app.pipo.nativeapp.mcp.LocalMcp.install(this)
         // Repository installation must finish before a recovered task can reach the model/tools.
         PipoGraph.agentTasks.scheduleRecovery()
+        app.pipo.nativeapp.data.agent.lifecycle.AgentStorageLifecycle.install(this)
+        TransitionAnalysisWorker.schedule(this)
     }
 
     @Suppress("DEPRECATION")
@@ -74,6 +79,8 @@ class PipoApplication : Application(), ImageLoaderFactory {
             private var changingConfiguration = false
             override fun onActivityResumed(activity: Activity) {
                 AppForeground.onActivityResumed(activity.applicationContext)
+                app.pipo.nativeapp.mcp.LocalMcp.onAppResumed()
+                app.pipo.nativeapp.data.agent.task.AgentExecutionService.ensureStarted(activity.applicationContext)
             }
 
             override fun onActivityPaused(activity: Activity) {

@@ -4,20 +4,22 @@ Future<void> _trackActions(
   BuildContext context,
   Pipo app,
   Track track, {
-  _PlaylistGroup? group,
+  _GroupCatalog? catalog,
   VoidCallback? onChanged,
   VoidCallback? onNotInterested,
   DiscMenuLayer? rim,
   _SongMenuAnchor? menuAnchor,
   VoidCallback? removeFromQueue,
 }) async {
+  // Small screens keep the existing touch sheet with full-width actions.
+  final layer = phoneLayout(context) ? null : rim;
   final content = _TrackActions(
     app,
     track,
-    group: group,
+    catalog: catalog,
     onChanged: onChanged,
     onNotInterested: onNotInterested,
-    rim: rim,
+    rim: layer,
     desktopMenu: menuAnchor != null,
     removeFromQueue: removeFromQueue,
   );
@@ -25,11 +27,11 @@ Future<void> _trackActions(
     await _showSongMenu(context, menuAnchor, content);
     return;
   }
-  if (rim == null) {
+  if (layer == null) {
     await _browseModal<void>(context, (_) => content);
     return;
   }
-  if (rim.presenting) return;
+  if (layer.presenting) return;
   final route = RawDialogRoute<void>(
     barrierDismissible: true,
     barrierColor: const Color(0xbc080e20),
@@ -40,19 +42,25 @@ Future<void> _trackActions(
     transitionBuilder: (_, animation, secondary, child) => child,
     pageBuilder: (_, animation, secondary) => content,
   );
-  rim.value = track.key;
+  layer.value = track.key;
   try {
     final popped = Navigator.of(context, rootNavigator: true).push(route);
     // Keep the projection on top until the return animation has finished.
     route.animation?.addStatusListener((status) {
-      if (status == AnimationStatus.dismissed) rim.lower();
+      if (status == AnimationStatus.dismissed) layer.lower();
     });
     await popped;
     await route.completed;
   } finally {
-    rim.lower();
+    layer.lower();
   }
 }
+
+Future<void> showPlayingTrackActions(
+  BuildContext context,
+  Pipo app,
+  Track track,
+) => _trackActions(context, app, track);
 
 Future<void> showQueueDiscActions(
   BuildContext context,
@@ -66,7 +74,7 @@ class _TrackActions extends StatefulWidget {
   const _TrackActions(
     this.app,
     this.track, {
-    this.group,
+    this.catalog,
     this.onChanged,
     this.onNotInterested,
     this.rim,
@@ -75,7 +83,7 @@ class _TrackActions extends StatefulWidget {
   });
   final Pipo app;
   final Track track;
-  final _PlaylistGroup? group;
+  final _GroupCatalog? catalog;
   final VoidCallback? onChanged, onNotInterested;
   final DiscMenuLayer? rim;
   final bool desktopMenu;
@@ -122,7 +130,13 @@ class _TrackActionsState extends State<_TrackActions> {
   }
 
   Future<void> _modify(_PlaylistGroup group, {bool remove = false}) {
-    final catalog = _GroupCatalog(app, group);
+    final detail = widget.catalog;
+    // Share pending results, but use the selected group's write permissions.
+    final catalog = _GroupCatalog(
+      app,
+      group,
+      detail: detail?.group.key == group.key ? detail : null,
+    );
     Future<void> commit() async {
       final result = await catalog.change(track, remove: remove);
       if (!mounted) return;
@@ -146,9 +160,10 @@ class _TrackActionsState extends State<_TrackActions> {
     final apple = track.provider == 'apple';
     final liked = app.liked(track);
     final source = _sourceName(track.provider);
-    final group = widget.group;
+    final group = widget.catalog?.group;
     final canRemove =
-        group?.writable.any((p) => p.provider == track.provider) ?? false;
+        widget.catalog?.writable.any((p) => p.provider == track.provider) ??
+        false;
     final rim = widget.rim;
     final orbit = rim != null;
     final actions = <Widget>[
@@ -177,17 +192,30 @@ class _TrackActionsState extends State<_TrackActions> {
           liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
           liked ? '取消喜欢（$source）' : '喜欢',
           () => _perform(() async {
+            final wasLiked = app.liked(track);
+            final owner = _libraryOwner(app);
             await app.like(track);
-            if (mounted) _close();
+            if (!mounted) return;
+            if (group != null &&
+                group.playlists.any(
+                  (p) => p.owned && p.favorite && p.provider == track.provider,
+                ) &&
+                owner == _libraryOwner(app) &&
+                app.liked(track) != wasLiked) {
+              widget.onChanged?.call();
+            }
+            _close();
           }),
-          tint: liked ? const Color(0xffff4d67) : ink,
+          tint: liked
+              ? (_recordMenus ? DesktopPalette.orange : const Color(0xffff4d67))
+              : ink,
         ),
         if (liked && !orbit && !widget.desktopMenu)
           Padding(
             padding: const EdgeInsets.only(left: 42, bottom: 6),
             child: Text(
               '仅在$source中取消，不影响其他平台',
-              style: const TextStyle(color: muted, fontSize: 12),
+              style: TextStyle(color: _sheetMuted, fontSize: 12),
             ),
           ),
       ],
@@ -197,20 +225,26 @@ class _TrackActionsState extends State<_TrackActions> {
           _close();
         }),
       if (canRemove && group != null) ...[
-        if (!orbit) const Divider(color: Color(0x26939da8)),
+        if (!orbit)
+          Divider(color: _recordMenus ? discRule : const Color(0x26939da8)),
         _action(
           Icons.remove_circle_outline_rounded,
           '从歌单移除',
           () => _modify(group, remove: true),
-          tint: const Color(0xffff7668),
+          tint: _recordMenus ? DesktopPalette.orange : const Color(0xffff7668),
         ),
       ],
 
       if (widget.removeFromQueue case final remove?)
-        _action(Icons.remove_circle_outline_rounded, '从队列移除', () {
-          remove();
-          _close();
-        }, tint: const Color(0xffff9583)),
+        _action(
+          Icons.remove_circle_outline_rounded,
+          '从队列移除',
+          () {
+            remove();
+            _close();
+          },
+          tint: _recordMenus ? DesktopPalette.orange : const Color(0xffff9583),
+        ),
     ];
     if (orbit && !_choosing) {
       return PopScope(
@@ -253,19 +287,31 @@ class _TrackActionsState extends State<_TrackActions> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(track.title, style: _heading(24)),
+                  Text(
+                    track.title,
+                    style: _sheetHeading(24),
+                    maxLines: _recordMenus ? 2 : null,
+                    overflow: _recordMenus ? TextOverflow.ellipsis : null,
+                  ),
                   Text(
                     [
                       track.artist,
                       track.album,
                     ].where((s) => s.isNotEmpty).join(' · '),
-                    style: const TextStyle(fontSize: 13, color: muted),
+                    style: TextStyle(fontSize: 13, color: _sheetMuted),
+                    maxLines: _recordMenus ? 2 : null,
+                    overflow: _recordMenus ? TextOverflow.ellipsis : null,
                   ),
                 ],
               ),
             ),
           ),
-          _toolbarButton(Icons.close_rounded, '关闭', _busy ? null : _close),
+          _toolbarButton(
+            Icons.close_rounded,
+            '关闭',
+            _busy ? null : _close,
+            color: _recordMenus ? discInk : ink,
+          ),
         ],
       ),
       if (_message case final message?)
@@ -284,13 +330,13 @@ class _TrackActionsState extends State<_TrackActions> {
             label: const Text('返回'),
           ),
         ),
-        Text('添加到歌单', style: _heading(22)),
+        Text('添加到歌单', style: _sheetHeading(22)),
         if (groups.isEmpty) const _Notice('暂无可编辑的歌单，可在资料库中新建'),
         for (final group in groups)
           ListTile(
             leading: _artwork(group.cover, size: 34),
             title: Text(group.lead.name),
-            trailing: _sourceIcons(group.providers, muted, 14),
+            trailing: _sourceIcons(group.providers, _sheetMuted, 14),
             contentPadding: EdgeInsets.zero,
             onTap: _busy ? null : () => _modify(group),
           ),
@@ -309,7 +355,7 @@ class _TrackActionsState extends State<_TrackActions> {
       canPop: !_busy,
       child: orbit
           ? Dialog(
-              backgroundColor: discPanel,
+              backgroundColor: _recordMenus ? null : discPanel,
               surfaceTintColor: Colors.transparent,
               constraints: const BoxConstraints(maxWidth: 500),
               child: sheet,
@@ -343,8 +389,18 @@ class _TrackActionsState extends State<_TrackActions> {
       : ListTile(
           contentPadding: EdgeInsets.zero,
           minTileHeight: 56,
-          leading: Icon(icon, color: tint, size: 24),
-          title: Text(label, style: TextStyle(color: tint, fontSize: 18)),
+          leading: Icon(
+            icon,
+            color: _recordMenus && tint == ink ? discInk : tint,
+            size: 24,
+          ),
+          title: Text(
+            label,
+            style: TextStyle(
+              color: _recordMenus && tint == ink ? discInk : tint,
+              fontSize: _recordMenus ? 16 : 18,
+            ),
+          ),
           onTap: _busy ? null : action,
         );
 }
@@ -392,7 +448,7 @@ class _CreatePlaylistSheetState extends State<_CreatePlaylistSheet> {
   Widget build(BuildContext context) => PopScope(
     canPop: !_busy,
     child: _sheetContents(context, [
-      Text('新建歌单', style: _heading(24)),
+      Text('新建歌单', style: _sheetHeading(24)),
       const SizedBox(height: 12),
       TextField(
         autofocus: true,
@@ -409,7 +465,9 @@ class _CreatePlaylistSheetState extends State<_CreatePlaylistSheet> {
         ListTile(
           leading: _SourceIcon(
             provider,
-            color: _provider == provider ? mint : muted,
+            color: _provider == provider
+                ? (_recordMenus ? DesktopPalette.gold : mint)
+                : _sheetMuted,
           ),
           title: Text(_sourceName(provider)),
           selected: _provider == provider,

@@ -1,5 +1,7 @@
 part of '../player.dart';
 
+typedef _LyricClockRow = ({int start, int end, String text, int opposite});
+
 /// One source clock and lyric document for the full view, dock and previews.
 class DesktopLyricClock extends ChangeNotifier {
   DesktopLyricClock._(this._app);
@@ -16,20 +18,20 @@ class DesktopLyricClock extends ChangeNotifier {
   bool _compared = false;
   List<_Lyric>? _document;
   List<_Lyric> _lines = const [];
-  List<(int, int, String)> _rows = const [];
+  List<_LyricClockRow> _rows = const [];
   int _revision = -1;
   bool _advancing = false;
 
   // Synchronise only from already-loaded player and dock documents. Loading
   // lyrics, network requests and the media cache retain their existing owners.
-  void sync() => _sync(const []);
+  void sync() => _sync(null);
 
   void load(Json payload, int duration) {
     _sync(_readLyrics(payload, duration));
     notifyListeners();
   }
 
-  void _sync(List<_Lyric> document) {
+  void _sync(List<_Lyric>? document) {
     final media = _app.clock;
     final track = _app.current;
     final identity = (media, track?.key, _app.lyricVersion);
@@ -37,14 +39,21 @@ class DesktopLyricClock extends ChangeNotifier {
     final source = !changed && _app.lyricSeekPending
         ? _recording
         : _app.lyricRecording;
-    final replaced = document.isNotEmpty && !identical(document, _document);
+    // Null only syncs playback. An explicitly loaded empty document clears
+    // the previous rows, including the dock and progress-bar preview.
+    final nextDocument = document == null
+        ? (changed ? null : _document)
+        : document.isEmpty || track == null
+        ? null
+        : document;
+    final replaced = !identical(nextDocument, _document);
     final recordingChanged = _recording != source;
     if (changed || replaced || recordingChanged) {
       _cancelComparison();
       _recording = source;
       if (changed || replaced) {
         _identity = identity;
-        _document = null;
+        _document = nextDocument;
         _lines = const [];
         _rows = const [];
       }
@@ -59,9 +68,6 @@ class DesktopLyricClock extends ChangeNotifier {
         _revision != _app.lyricClockRevision) {
       _advancing = running;
       _mark();
-    }
-    if (_document == null && document.isNotEmpty && track != null) {
-      _document = document;
     }
     final primary = _document;
     if (primary == null || track == null) return;
@@ -117,15 +123,29 @@ class DesktopLyricClock extends ChangeNotifier {
 
   void _setLines(List<_Lyric> lines) {
     _lines = lines;
-    _rows = [
+    final ordered = [
       for (final line in lines)
         if (!line.interlude)
           (
             _LyricTimeline.voiceStart(line),
             _LyricTimeline.voiceEnd(line),
-            line.macText ?? line.text,
+            line,
           ),
     ]..sort((a, b) => a.$1.compareTo(b.$1));
+    // The newest line supersedes its own side only. Keep the other side
+    // available when a shorter overlapping vocal ends first.
+    final latest = [-1, -1];
+    _rows = [];
+    for (final (start, end, line) in ordered) {
+      final side = line.trailing ? 1 : 0;
+      latest[side] = _rows.length;
+      _rows.add((
+        start: start,
+        end: end,
+        text: line.macText ?? line.text,
+        opposite: latest[1 - side],
+      ));
+    }
   }
 
   void _mark() {
@@ -151,7 +171,7 @@ class DesktopLyricClock extends ChangeNotifier {
     var low = 0, high = _rows.length;
     while (low < high) {
       final mid = (low + high) >> 1;
-      if (_rows[mid].$1 <= t) {
+      if (_rows[mid].start <= t) {
         low = mid + 1;
       } else {
         high = mid;
@@ -160,11 +180,18 @@ class DesktopLyricClock extends ChangeNotifier {
     return low;
   }
 
+  _LyricClockRow? _current(int next, int t) {
+    if (next == 0) return null;
+    final row = _rows[next - 1];
+    if (t < row.end) return row;
+    if (row.opposite < 0) return null;
+    final other = _rows[row.opposite];
+    return t < other.end ? other : null;
+  }
+
   String lyricAt(int audio) {
     final t = math.max(0, audio);
-    final next = _next(t);
-    if (next == 0 || t >= _rows[next - 1].$2) return '';
-    return _rows[next - 1].$3;
+    return _current(_next(t), t)?.text ?? '';
   }
 
   // A one-shot wake-up at the next vocal boundary frees the dock from
@@ -179,11 +206,9 @@ class DesktopLyricClock extends ChangeNotifier {
     }
     final t = math.max(0, audio);
     final next = _next(t);
-    int? at = next < _rows.length ? _rows[next].$1 : null;
-    if (next > 0) {
-      final end = _rows[next - 1].$2;
-      if (end > t && (at == null || end < at)) at = end;
-    }
+    int? at = next < _rows.length ? _rows[next].start : null;
+    final end = _current(next, t)?.end;
+    if (end != null && (at == null || end < at)) at = end;
     if (at == null) return null;
     final remaining = at - t;
     return math.max(12, remaining);

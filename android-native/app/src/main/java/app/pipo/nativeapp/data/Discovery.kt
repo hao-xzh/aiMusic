@@ -79,6 +79,16 @@ class Discovery(
     }
 }
 
+data class QueueContinuationExclusions(
+    val neteaseIds: Set<Long>,
+    val mediaIds: Set<String> = emptySet(),
+    val songKeys: Set<String> = emptySet(),
+) {
+    fun excludes(track: NativeTrack): Boolean =
+        track.id in mediaIds || track.neteaseId?.let(neteaseIds::contains) == true ||
+            (songKeys.isNotEmpty() && TrackDedupe.songKey(track) in songKeys)
+}
+
 /**
  * 续杯回调 —— 队列在 PlayerViewModel 里检测到 current 后剩 < 阈值时调一次。
  *
@@ -86,6 +96,9 @@ class Discovery(
  */
 fun interface ContinuousQueueSource {
     suspend fun fetchMore(excludeIds: Set<Long>): List<NativeTrack>
+
+    suspend fun fetchMore(exclusions: QueueContinuationExclusions): List<NativeTrack> =
+        fetchMore(exclusions.neteaseIds)
 
     /** 可持久的 AI 续播约束；普通发现流不携带该状态。 */
     fun snapshot(): AiQueueContinuationSnapshot? = null
@@ -109,12 +122,16 @@ fun interface ContinuousQueueSource {
 class GuardedContinuousQueueSource(
     private val allowDefaultFallback: Boolean,
     private val acceptsTrack: (NativeTrack) -> Boolean,
-    private val fetcher: suspend (Set<Long>) -> List<NativeTrack>,
+    private val fetcher: suspend (QueueContinuationExclusions) -> List<NativeTrack>,
     private val startAutomatically: Boolean = true,
     private val repeatCurrentTrack: Boolean = false,
     private val continuationSnapshot: AiQueueContinuationSnapshot? = null,
 ) : ContinuousQueueSource {
-    override suspend fun fetchMore(excludeIds: Set<Long>): List<NativeTrack> = fetcher(excludeIds)
+    override suspend fun fetchMore(excludeIds: Set<Long>): List<NativeTrack> =
+        fetchMore(QueueContinuationExclusions(excludeIds))
+
+    override suspend fun fetchMore(exclusions: QueueContinuationExclusions): List<NativeTrack> =
+        fetcher(exclusions)
 
     override fun snapshot(): AiQueueContinuationSnapshot? = continuationSnapshot
 

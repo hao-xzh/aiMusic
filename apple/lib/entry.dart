@@ -17,6 +17,7 @@ import 'assistant.dart';
 import 'bridge.dart';
 import 'core.dart';
 import 'desktop_artwork.dart';
+import 'entry/qr_panel.dart';
 import 'entry/user_facts.dart';
 import 'qq.dart';
 

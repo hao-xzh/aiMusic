@@ -144,7 +144,7 @@ extension _DesktopLyricPainting on _LyricsPainter {
     );
     final focus = browsing || independent || picked
         ? selectedFocus
-        : timeline.focus(index, top);
+        : timeline.focus(index, top - focusY);
     final blur =
         slot.blurFade.value(
           !active && !browsing && !picked && index > 0,
@@ -156,11 +156,17 @@ extension _DesktopLyricPainting on _LyricsPainter {
     final zoom = 1 + .05 * focus;
     final pivot = Offset(slot.width / 2, top + slot.height / 2);
     final shift = pivot * (1 - zoom);
+    final blurred = blur > .05;
+    // The Android gainmap uses sharp atlas masks. Let Flutter alone draw the
+    // row until its offscreen blur has cleared.
+    final rowGlyphs = blurred && defaultTargetPlatform == TargetPlatform.android
+        ? null
+        : glyphs;
     final firstGlyph = glyphs?.length ?? 0;
     canvas.save();
     canvas.translate(shift.dx, shift.dy);
     canvas.scale(zoom);
-    if (blur > .05) {
+    if (blurred) {
       canvas.saveLayer(
         Rect.fromLTWH(0, top, slot.width, slot.height).inflate(8),
         Paint()
@@ -221,7 +227,7 @@ extension _DesktopLyricPainting on _LyricsPainter {
           palette,
           rest,
           strength,
-          block.reveal < 1 ? null : glyphs,
+          block.reveal < 1 ? null : rowGlyphs,
           scale,
           animate: animateFocus,
         );
@@ -252,7 +258,7 @@ extension _DesktopLyricPainting on _LyricsPainter {
         canvas.restore();
       }
     }
-    if (blur > .05) canvas.restore();
+    if (blurred) canvas.restore();
     canvas.restore();
     if (glyphs != null && zoom != 1) {
       for (var i = firstGlyph; i < glyphs.length; i++) {

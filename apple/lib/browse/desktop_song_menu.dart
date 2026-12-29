@@ -88,8 +88,8 @@ extension _DesktopSongActions on _TrackActionsState {
   }) => TextButton(
     onPressed: _busy ? null : action,
     style: TextButton.styleFrom(
-      foregroundColor: ink,
-      overlayColor: Colors.white,
+      foregroundColor: _recordMenus ? discInk : ink,
+      overlayColor: _recordMenus ? DesktopPalette.gold : Colors.white,
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
       minimumSize: const Size(0, 39),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -124,11 +124,13 @@ extension _DesktopSongActions on _TrackActionsState {
     ].where((s) => s.isNotEmpty).join(' · ');
     final canCreate =
         app.accounts['netease'] != null || app.accounts['qq'] != null;
-    const line = Divider(
+    final themed = _recordMenus;
+    final secondary = themed ? DesktopPalette.muted : Colors.white70;
+    final line = Divider(
       height: 9,
       indent: 9,
       endIndent: 9,
-      color: Color(0x26ffffff),
+      color: themed ? discRule : const Color(0x26ffffff),
     );
     final header = Padding(
       padding: const EdgeInsets.fromLTRB(7, 5, 1, 5),
@@ -163,11 +165,13 @@ extension _DesktopSongActions on _TrackActionsState {
                   _choosing ? '添加到歌单' : track.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: themed
+                      ? DesktopPalette.heading(15)
+                      : const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
                 ),
                 if (_choosing || subtitle.isNotEmpty) ...[
                   const SizedBox(height: 3),
@@ -175,7 +179,7 @@ extension _DesktopSongActions on _TrackActionsState {
                     _choosing ? track.title : subtitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                    style: TextStyle(color: secondary, fontSize: 12),
                   ),
                 ],
               ],
@@ -184,73 +188,88 @@ extension _DesktopSongActions on _TrackActionsState {
           IconButton(
             onPressed: _busy ? null : _close,
             tooltip: '关闭',
-            icon: const Icon(
+            icon: Icon(
               Icons.close_rounded,
               size: 17,
               semanticLabel: '关闭',
-              color: Colors.white70,
+              color: secondary,
             ),
           ),
         ],
       ),
     );
+    final notices = <Widget>[
+      if (_busy)
+        LinearProgressIndicator(
+          minHeight: 2,
+          color: themed ? DesktopPalette.gold : null,
+        ),
+      if (_message case final message?)
+        _Notice(
+          message,
+          action: _retry == null ? null : '重试',
+          onAction: _busy || _retry == null ? null : () => _perform(_retry!),
+        ),
+      if (_choosing) ...[
+        if (canCreate) _action(Icons.add_rounded, '新建歌单', _create),
+        if (groups.isEmpty) const _Notice('暂无可编辑的歌单，可在资料库中新建'),
+      ],
+    ];
+    final items = <Widget>[
+      if (themed) ...notices,
+      if (!_choosing) ...[
+        ...actions,
+        if (liked)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(11, 2, 11, 6),
+            child: Text(
+              '仅在$source中取消，不影响其他平台',
+              style: TextStyle(color: secondary, fontSize: 12),
+            ),
+          ),
+      ],
+    ];
     final contents = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         header,
         line,
-        if (_busy) const LinearProgressIndicator(minHeight: 2),
-        if (_message case final message?)
-          _Notice(
-            message,
-            action: _retry == null ? null : '重试',
-            onAction: _busy || _retry == null ? null : () => _perform(_retry!),
-          ),
-        if (_choosing) ...[
-          if (canCreate) _action(Icons.add_rounded, '新建歌单', _create),
-          if (groups.isEmpty) const _Notice('暂无可编辑的歌单，可在资料库中新建'),
+        if (!themed) ...notices,
+        if (themed || _choosing)
           Flexible(
             child: ListView.builder(
+              key: themed ? ValueKey(_choosing) : null,
               primary: false,
               shrinkWrap: true,
               padding: EdgeInsets.zero,
-              itemCount: groups.length,
+              itemCount: items.length + groups.length,
               itemBuilder: (context, index) {
-                final group = groups[index];
+                if (index < items.length) return items[index];
+                final group = groups[index - items.length];
                 return _menuItem(
                   _artwork(group.cover, size: 23, radius: 5),
                   group.lead.name,
                   () => _modify(group),
-                  trailing: _sourceIcons(group.providers, Colors.white60, 13),
+                  trailing: _sourceIcons(
+                    group.providers,
+                    themed ? DesktopPalette.muted : Colors.white60,
+                    13,
+                  ),
                 );
               },
             ),
-          ),
-        ] else
+          )
+        else
           Flexible(
             child: SingleChildScrollView(
               primary: false,
-              child: Column(
-                children: [
-                  ...actions,
-                  if (liked)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(11, 2, 11, 6),
-                      child: Text(
-                        '仅在$source中取消，不影响其他平台',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+              child: Column(children: items),
             ),
           ),
       ],
     );
+    final body = Padding(padding: const EdgeInsets.all(8), child: contents);
     final radius = BorderRadius.circular(20);
     return PopScope(
       canPop: !_busy,
@@ -295,10 +314,12 @@ extension _DesktopSongActions on _TrackActionsState {
                 ),
                 child: Material(
                   type: MaterialType.transparency,
-                  child: Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: contents,
-                  ),
+                  child: themed
+                      ? Theme(
+                          data: DesktopPalette.popupTheme(Theme.of(context)),
+                          child: body,
+                        )
+                      : body,
                 ),
               ),
             ),

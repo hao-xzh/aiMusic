@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Pipo 一起听">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0a0d14">
+  <title>Pipo 一起听</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="glyph-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <!-- Pipo Glyphs.kt and the Rounded Material glyphs used in PlayerScreen and LandscapePlayerLyricsScreen. -->
+    <symbol id="glyph-lyrics" viewBox="0 0 24 24"><path d="M5.5 5h13A2.5 2.5 0 0 1 21 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9A2.5 2.5 0 0 1 5.5 5zM7 10.5h6.5M7 14.5h9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-queue" viewBox="0 0 24 24"><path d="M3.5 6h11m-11 6h11m-11 6h7m9-14v9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="17.7" cy="14" rx="2.2" ry="1.6" fill="currentColor"/></symbol>
+    <symbol id="glyph-queue-landscape" viewBox="0 0 24 24"><path fill="currentColor" d="M14 6H4a1 1 0 0 0 0 2h10a1 1 0 0 0 0-2zm0 4H4a1 1 0 0 0 0 2h10a1 1 0 0 0 0-2zM4 16h6a1 1 0 0 0 0-2H4a1 1 0 0 0 0 2zm15-10c-1.1 0-2 .9-2 2v6.18c-.31-.11-.65-.18-1-.18-1.84 0-3.28 1.64-2.95 3.54.21 1.21 1.2 2.2 2.41 2.41 1.9.33 3.54-1.11 3.54-2.95V8h2a1 1 0 0 0 0-2z"/></symbol>
+    <symbol id="glyph-profile" viewBox="0 0 24 24"><path d="M16 8a4 4 0 1 1-8 0a4 4 0 1 1 8 0zM4 21a8 8 0 0 1 16 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-search" viewBox="0 0 24 24"><path d="M18 11a7 7 0 1 1-14 0 7 7 0 1 1 14 0zM16.2 16.2l4.3 4.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <!-- Lucide Users Round
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+    -->
+    <symbol id="glyph-group" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 21a8 8 0 0 0-16 0M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3"/><circle cx="10" cy="8" r="5"/></g></symbol>
+    <symbol id="glyph-translate" viewBox="0 0 24 24"><path fill="currentColor" d="M12.65 15.67c.14-.36.05-.77-.23-1.05l-2.09-2.06.03-.03c1.74-1.94 2.98-4.17 3.71-6.53h1.94c.54 0 .99-.45.99-.99v-.02c0-.54-.45-.99-.99-.99H10V3c0-.55-.45-1-1-1s-1 .45-1 1v1H1.99C1.45 4 1 4.45 1 4.99c0 .55.45.99.99.99h10.18C11.5 7.92 10.44 9.75 9 11.35c-.81-.89-1.49-1.86-2.06-2.88-.16-.29-.45-.47-.78-.47-.69 0-1.13.75-.79 1.35.63 1.13 1.4 2.21 2.3 3.21L3.3 16.87c-.4.39-.4 1.03 0 1.42.39.39 1.02.39 1.42 0L9 14l2.02 2.02c.51.51 1.38.32 1.63-.35zM17.5 10c-.6 0-1.14.37-1.35.94l-3.67 9.8c-.24.61.22 1.26.87 1.26.39 0 .74-.24.88-.61l.89-2.39h4.75l.9 2.39c.14.36.49.61.88.61.65 0 1.11-.65.88-1.26l-3.67-9.8c-.22-.57-.76-.94-1.36-.94zM15.88 17l1.62-4.33L19.12 17z"/></symbol>
+  </svg>
+  <div class="canvas">
+    <header class="masthead">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>PIPO</strong><span class="brand-room">一起听</span></div>
+    </header>
+    <main>
+      <section id="entry" class="entry" aria-labelledby="entry-title">
+        <div class="entry-art" aria-hidden="true"><span class="sleeve-vinyl"></span><span class="illustrated-sleeve"></span></div>
+        <div class="entry-copy">
+          <h1 id="entry-title">一起听</h1>
+          <p id="entry-message" role="status">用 iPhone 扫描房主分享的二维码，即可加入。</p>
+          <button id="join" class="primary-button" type="button" hidden>加入房间</button>
+          <form id="standalone-invite" hidden>
+            <input type="url" id="invite-link" aria-label="房主的邀请链接" placeholder="粘贴房主的邀请链接" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+            <button class="primary-button" type="submit">加入房间</button>
+          </form>
+        </div>
+      </section>
+
+      <div id="room" class="room" hidden>
+        <div id="room-wash" class="room-wash" aria-hidden="true"></div>
+        <section class="player" aria-label="房间播放器">
+          <button id="cover" class="cover cover-main" type="button" aria-label="打开沉浸歌词" disabled></button>
+          <div class="player-controls">
+            <div class="now-playing">
+              <h1 id="track-title">等待房主选歌</h1>
+              <p id="track-artist" hidden></p>
+            </div>
+            <input id="progress" class="progress" type="range" min="0" max="1" value="0" aria-label="跳转播放进度" disabled>
+            <div class="times" aria-hidden="true"><span id="elapsed">0:00</span><span id="duration">-0:00</span></div>
+            <div class="transport">
+              <button id="previous" class="icon-button" type="button" aria-label="上一首" disabled><span class="skip skip-back" aria-hidden="true"></span></button>
+              <button id="toggle" class="icon-button play-toggle" type="button" aria-label="播放" data-action="play" disabled><span class="play-icon" aria-hidden="true"></span></button>
+              <button id="next" class="icon-button" type="button" aria-label="下一首" disabled><span class="skip" aria-hidden="true"></span></button>
+            </div>
+            <nav class="player-tools" aria-label="房间操作">
+              <button id="open-lyrics" class="icon-button" type="button" aria-label="歌词" disabled><svg aria-hidden="true"><use href="#glyph-lyrics"/></svg></button>
+              <button id="portrait-player-shelf" class="icon-button" type="button" aria-label="播放队列"><svg aria-hidden="true"><use href="#glyph-queue"/></svg></button>
+              <button class="icon-button" type="button" data-room-details="guest" aria-label="访客资料"><svg aria-hidden="true"><use href="#glyph-profile"/></svg></button>
+              <button class="icon-button" type="button" data-room-details aria-label="一起听"><svg class="group-glyph" aria-hidden="true"><use href="#glyph-group"/></svg></button>
+            </nav>
+          </div>
+        </section>
+        <div class="landscape-tools" aria-label="房间操作">
+          <button id="landscape-player-shelf" class="icon-button" type="button" aria-label="播放队列"><svg aria-hidden="true"><use href="#glyph-queue-landscape"/></svg></button>
+          <button class="icon-button" type="button" data-room-details aria-label="一起听"><svg class="group-glyph" aria-hidden="true"><use href="#glyph-group"/></svg></button>
+          <button class="icon-button" type="button" data-lyric-translation aria-label="显示翻译" aria-pressed="false" hidden><svg aria-hidden="true"><use href="#glyph-translate"/></svg></button>
+        </div>
+
+        <section id="lyrics" class="lyric-surface" aria-label="歌词" inert>
+          <div id="lyric-heading" class="lyric-heading">
+            <div class="now-playing">
+              <h2 id="lyric-track-title">等待房主选歌</h2>
+              <p id="lyric-track-artist" hidden></p>
+            </div>
+            <div class="lyric-controls">
+              <button class="icon-button" type="button" data-lyric-translation aria-label="显示翻译" aria-pressed="false" hidden><svg aria-hidden="true"><use href="#glyph-translate"/></svg></button>
+              <button id="lyric-toggle" class="icon-button play-toggle" type="button" aria-label="播放" data-action="play" disabled><span class="play-icon" aria-hidden="true"></span></button>
+              <button id="lyric-next" class="icon-button" type="button" aria-label="下一首" disabled><span class="skip" aria-hidden="true"></span></button>
+            </div>
+          </div>
+          <p id="lyric-empty" class="empty">等待房主选歌。</p>
+          <div id="lyric-lines" class="lyric-lines" hidden></div>
+        </section>
+        <div class="room-feedback">
+          <div id="room-notice" class="notice" hidden>
+            <p id="notice-text" role="status"></p>
+            <button id="retry-audio" type="button" class="text-button" hidden>播放声音</button>
+            <button id="retry-connect" type="button" class="text-button" hidden>重连</button>
+          </div>
+          <p id="command-status" class="command-status" role="status" hidden></p>
+        </div>
+      </div>
+    </main>
+  </div>
+  <dialog id="room-details" class="room-details" aria-labelledby="room-details-title">
+    <form method="dialog"><button type="submit" class="icon-button" aria-label="关闭"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></form>
+    <h2 id="room-details-title">一起听</h2>
+    <p id="guest-role" hidden>你是这个房间的来宾，音乐口味由房主在 App 内管理。</p>
+    <span id="connection" class="connection" role="status" data-tone="idle" hidden><i aria-hidden="true"></i><span id="connection-text"></span></span>
+    <button id="room-find-song" type="button"><svg aria-hidden="true"><use href="#glyph-search"/></svg>搜索歌曲</button>
+    <button id="room-fullscreen" class="text-button" type="button" aria-controls="fullscreen-help" hidden>全屏显示</button>
+    <p id="fullscreen-help" role="status" hidden></p>
+  </dialog>
+  <section id="shelf" class="shelf" role="dialog" aria-modal="true" aria-labelledby="shelf-heading" hidden>
+    <div id="shelf-backdrop" class="shelf-backdrop" aria-hidden="true"></div>
+    <div id="shelf-panel" class="shelf-panel">
+      <div id="shelf-ambient" class="shelf-ambient" aria-hidden="true"></div>
+      <header class="shelf-header">
+        <button id="shelf-handle" class="shelf-handle" type="button" aria-label="收起播放队列"></button>
+        <div class="shelf-toolbar">
+          <button id="shelf-close" class="icon-button" type="button" aria-label="收起播放队列"><span class="shelf-collapse-icon" aria-hidden="true"></span></button>
+          <h2 id="shelf-heading">播放队列</h2>
+          <button id="shelf-list" class="icon-button" type="button" aria-label="切换到列表"><span class="shelf-list-icon" aria-hidden="true"></span></button>
+        </div>
+      </header>
+      <div id="shelf-stage" class="shelf-stage" role="group" aria-label="3D 唱片架" aria-keyshortcuts="ArrowLeft ArrowRight">
+        <p id="shelf-empty" class="shelf-empty" hidden>播放队列为空</p>
+      </div>
+      <div class="shelf-footer">
+        <p id="shelf-command-status" class="shelf-command-status" role="status" hidden></p>
+        <div class="shelf-copy"><h3 id="shelf-title"></h3><p id="shelf-artist" hidden></p></div>
+        <div class="shelf-controls">
+          <button id="shelf-play" class="icon-button shelf-play" type="button" aria-label="播放这首歌" data-action="play" disabled><span class="play-icon" aria-hidden="true"></span></button>
+          <span id="shelf-count" class="shelf-count">0 / 0</span>
+        </div>
+      </div>
+    </div>
+  </section>
+  <dialog id="room-browse-dialog" class="room-browse-dialog" aria-labelledby="queue-heading">
+    <div class="room-browse-panel">
+      <div class="room-sheet-handle" aria-hidden="true"></div>
+      <div class="room-browse-scroll">
+        <section id="queue" class="room-queue" hidden>
+          <header class="room-browse-heading">
+            <h2 id="queue-heading" tabindex="-1">播放队列</h2>
+            <button id="queue-search" class="room-browse-icon" type="button" aria-label="搜索歌曲"><span class="room-list-search-icon" aria-hidden="true"></span></button>
+            <button id="queue-shelf" class="room-browse-icon" type="button" aria-label="切换到唱片架"><span class="room-list-shelf-icon" aria-hidden="true"></span></button>
+            <button id="queue-close" class="room-browse-icon" type="button" aria-label="关闭播放队列"><span class="room-list-close-icon" aria-hidden="true"></span></button>
+          </header>
+          <section class="room-now-queue" aria-label="正在播放">
+            <h3 class="room-browse-caption">正在播放</h3>
+            <div id="queue-current" class="room-current-song" hidden>
+              <span id="queue-current-cover" class="cover" aria-hidden="true"></span>
+              <span class="song-copy"><strong id="queue-current-title"></strong><span id="queue-current-artist"></span></span>
+              <button id="queue-current-toggle" class="room-browse-icon room-queue-toggle" type="button" aria-label="播放" disabled><span class="room-list-play-icon" aria-hidden="true"></span></button>
+            </div>
+            <p id="queue-current-empty" class="empty">暂无正在播放的歌曲</p>
+          </section>
+          <h3 id="queue-order-heading" class="room-browse-caption">接下来</h3>
+          <ul id="queue-list" class="song-list" aria-label="接下来播放"></ul>
+          <p id="queue-empty" class="empty" data-illustrated="false" hidden>队列中没有更多歌曲</p>
+        </section>
+        <section id="search" class="room-search" hidden>
+          <header class="room-browse-heading">
+            <h2 id="search-heading" tabindex="-1">搜索歌曲</h2>
+            <button id="search-close" class="room-browse-cancel" type="button">取消</button>
+          </header>
+          <form id="search-form" class="room-search-form" role="search">
+            <div class="room-search-field">
+              <span class="room-list-search-icon" aria-hidden="true"></span>
+              <input id="query" type="search" aria-label="搜索歌曲、歌手" placeholder="搜索歌曲、歌手" autocomplete="off" enterkeyhint="search" maxlength="120" required>
+              <button id="search-clear" class="room-browse-icon" type="button" aria-label="清空" hidden><span class="room-list-close-icon" aria-hidden="true"></span></button>
+            </div>
+            <button id="search-submit" class="room-browse-cancel" type="submit">搜索</button>
+          </form>
+          <p id="search-status" class="empty" role="status"></p>
+          <h3 id="search-results-heading" class="room-browse-caption" hidden>歌曲</h3>
+          <ul id="search-list" class="song-list" aria-label="搜索结果"></ul>
+        </section>
+      </div>
+      <p id="room-queue-control" class="command-status" role="status" hidden></p>
+      <p id="room-queue-status" class="command-status" role="status" hidden></p>
+    </div>
+  </dialog>
+  <dialog id="room-song-dialog" class="room-browse-dialog room-song-dialog" aria-labelledby="room-song-title">
+    <div class="room-browse-panel">
+      <div class="room-sheet-handle" aria-hidden="true"></div>
+      <header class="room-song-heading">
+        <span id="room-song-cover" class="cover" aria-hidden="true"></span>
+        <span class="song-copy"><strong id="room-song-title"></strong><span id="room-song-artist"></span></span>
+        <button id="room-song-close" class="room-browse-icon" type="button" aria-label="关闭歌曲操作"><span class="room-list-close-icon" aria-hidden="true"></span></button>
+      </header>
+      <div class="room-song-actions">
+        <button type="button" data-song-action="next"><span class="room-list-next-icon" aria-hidden="true"></span>下一首播放</button>
+        <button type="button" data-song-action="enqueue"><span class="room-list-add-icon" aria-hidden="true"></span>加入队列</button>
+        <button type="button" data-song-action="select"><span class="room-list-play-icon" aria-hidden="true"></span>立即播放</button>
+        <button type="button" data-song-action="moveUp" hidden>上移一位</button>
+        <button type="button" data-song-action="moveDown" hidden>下移一位</button>
+        <button type="button" data-song-action="remove" hidden>移出队列</button>
+      </div>
+      <p id="room-song-status" class="command-status" role="status" hidden></p>
+      <button id="room-song-cancel" class="room-song-cancel" type="button">取消</button>
+    </div>
+  </dialog>
+  <audio id="audio" preload="none" playsinline></audio>
+</body>
+</html>

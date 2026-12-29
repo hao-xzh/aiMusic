@@ -11,11 +11,15 @@ import app.pipo.nativeapp.data.MusicPlaylistMembership
 import app.pipo.nativeapp.data.MusicProvider
 import app.pipo.nativeapp.data.MusicProviderError
 import app.pipo.nativeapp.data.MusicProviderException
+import app.pipo.nativeapp.data.MusicProviders
 import app.pipo.nativeapp.data.MusicSourceRef
 import app.pipo.nativeapp.data.NativeTrack
 import app.pipo.nativeapp.data.NativeTrackJson
 import app.pipo.nativeapp.data.RecordingMatcher
 import app.pipo.nativeapp.data.SearchVersionPolicy
+import app.pipo.nativeapp.data.UserFacingException
+import app.pipo.nativeapp.data.joinCjk
+import app.pipo.nativeapp.data.userCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
@@ -48,7 +52,12 @@ data class UnifiedPlaylist(
     val name: String,
     val bindings: List<MusicPlaylist>,
     val tracks: List<NativeTrack>,
+    val editableProviderIds: Set<String> = emptySet(),
+    val pendingWriteCount: Int = 0,
+    val hasUnavailableBinding: Boolean = false,
 )
+
+enum class PlaylistWriteStatus { CONFIRMED, PENDING_WRITE, NEEDS_MATCH, NO_MATCH, FAILED }
 
 /** A cross-catalog candidate needs an explicit choice when metadata cannot prove one recording. */
 data class PendingLibraryMatch(
@@ -87,11 +96,15 @@ class UnifiedMusicLibrary(
     context: Context,
     providers: List<MusicProvider>,
     scope: CoroutineScope,
+    private val onUserRemovalConfirmed: ((NativeTrack, Map<String, String>) -> Unit)? = null,
+    private val onUserFavoriteConfirmed: ((NativeTrack, Map<String, String>, Long) -> Unit)? = null,
 ) {
     private val sourceById = providers.associateBy { it.id }
     private val file = AtomicFile(File(context.applicationContext.filesDir, FILE_NAME))
     private val mutex = Mutex()
     private val refreshMutex = Mutex()
+    private val playlistRequestMutex = Mutex()
+    private val playlistRequests = mutableMapOf<PlaylistRequestKey, PlaylistRequest>()
     private val libraryScope = scope
     private var favoriteFanoutMigrationPending = false
     private val disk = readDisk()
@@ -105,6 +118,7 @@ class UnifiedMusicLibrary(
     @Volatile private var favoriteReadiness: Map<String, Boolean> = emptyMap()
     @Volatile private var favoriteMemberships: Map<String, Boolean> = emptyMap()
     @Volatile private var refreshRequest: RefreshRequest? = null
+    @Volatile private var lastCatalogRefresh: Pair<String, Long>? = null
     private val automaticLock = Any()
     @Volatile private var automaticJob: Job? = null
     private var foregroundOperations = 0
@@ -147,8 +161,30 @@ class UnifiedMusicLibrary(
         }
     }
 
-    suspend fun refresh() = foreground {
+    /**
+     * Re-reads every provider's playlist directory. Tab switches and foregrounding call this often,
+     * so a complete read for the same accounts is reused for [CATALOG_REFRESH_INTERVAL_MS] unless
+     * [force] (an explicit user refresh) or [markCatalogStale] says the directory changed.
+     * Returns whether a read actually ran.
+     */
+    suspend fun refresh(force: Boolean = false): Boolean {
         val accountKey = accountSnapshot().key
+        if (!force && catalogFresh(accountKey)) return false
+        return foreground { refreshNow(accountKey) }
+    }
+
+    /** The next [refresh] reads the directories again, e.g. after this app created a playlist. */
+    fun markCatalogStale() {
+        lastCatalogRefresh = null
+    }
+
+    private fun catalogFresh(accountKey: String): Boolean {
+        val last = lastCatalogRefresh ?: return false
+        return last.first == accountKey && _state.value.playlists.isNotEmpty() &&
+            android.os.SystemClock.elapsedRealtime() - last.second < CATALOG_REFRESH_INTERVAL_MS
+    }
+
+    private suspend fun refreshNow(accountKey: String): Boolean {
         val request = refreshMutex.withLock {
             refreshRequest?.takeIf { it.accountKey == accountKey && it.deferred.isActive } ?: run {
                 val deferred = libraryScope.async(start = CoroutineStart.LAZY) { refreshInternal() }
@@ -165,10 +201,13 @@ class UnifiedMusicLibrary(
                 }
             }
         }
-        request.deferred.await()
+        if (request.deferred.await()) lastCatalogRefresh = accountKey to android.os.SystemClock.elapsedRealtime()
+        return true
     }
 
-    private suspend fun refreshInternal() {
+    /** Returns whether every provider directory was read completely. */
+    private suspend fun refreshInternal(): Boolean {
+        var catalogComplete = false
         val shouldContinue = onIo {
         sourceById.values.forEach { provider ->
             try {
@@ -185,7 +224,7 @@ class UnifiedMusicLibrary(
         var completed = false
         withSyncing(workspace, snapshot) {
             try {
-                refreshCatalog(workspace, snapshot)
+                catalogComplete = refreshCatalog(workspace, snapshot)
                 markAutomaticPending(workspace)
                 persist(workspace)
                 completed = true
@@ -200,44 +239,137 @@ class UnifiedMusicLibrary(
         hasAutomaticWork(workspace)
         }
         if (shouldContinue) scheduleAutomatic()
+        return catalogComplete
     }
 
-    suspend fun sync(playlistId: String) = foreground { onIo {
-        val snapshot = activate(accountSnapshot())
+    /** Shared reads survive a detail screen leaving composition; explicit refresh bypasses freshness. */
+    suspend fun sync(playlistId: String, force: Boolean = false) {
+        val account = accountSnapshot()
+        val key = PlaylistRequestKey(account.key, account.epoch, playlistId)
+        val request = playlistRequestMutex.withLock {
+            val existing = playlistRequests[key]
+            if (existing != null && existing.deferred.isActive && !(force && (existing.reusedCache || existing.checkingCache))) {
+                if (force) existing.force = true
+                existing
+            } else {
+                lateinit var next: PlaylistRequest
+                val deferred = libraryScope.async(start = CoroutineStart.LAZY) {
+                    if (!force && cachedPlaylistFresh(key)) {
+                        playlistRequestMutex.withLock {
+                            next.reusedCache = true
+                            next.checkingCache = false
+                        }
+                    } else {
+                        val replacement = playlistRequestMutex.withLock {
+                            next.checkingCache = false
+                            next.replacement
+                        }
+                        if (replacement != null) replacement.deferred.await()
+                        else foreground { syncPlaylist(key, next) }
+                    }
+                }
+                next = PlaylistRequest(deferred, force)
+                if (existing?.deferred?.isActive == true && existing.checkingCache) existing.replacement = next
+                playlistRequests[key] = next
+                deferred.invokeOnCompletion {
+                    libraryScope.launch {
+                        playlistRequestMutex.withLock {
+                            if (playlistRequests[key] === next) playlistRequests.remove(key)
+                        }
+                    }
+                }
+                deferred.start()
+                next
+            }
+        }
+        request.deferred.await()
+    }
+
+    /** A cache hit must not pause or restart unrelated automatic synchronization. */
+    private suspend fun cachedPlaylistFresh(key: PlaylistRequestKey): Boolean = onIo {
+        val snapshot = accountSnapshot()
+        if (snapshot.key != key.accountKey || snapshot.epoch != key.epoch) throw AccountChanged()
+        if (!isCurrent(snapshot)) return@onIo false
+        val workspace = disk.workspaces[snapshot.key] ?: return@onIo false
+        val favorite = workspace.favorite
+        val binding = favorite?.bindings?.firstOrNull { favoriteViewId(it) == key.playlistId }
+        val record = if (binding != null) requireNotNull(favorite) else {
+            workspace.records.firstOrNull { it.id == key.playlistId } ?: return@onIo false
+        }
+        playlistFresh(workspace, snapshot, record, binding?.let(::listOf) ?: record.bindings)
+    }
+
+    private suspend fun syncPlaylist(key: PlaylistRequestKey, request: PlaylistRequest) = onIo {
+        val account = accountSnapshot()
+        if (account.key != key.accountKey || account.epoch != key.epoch) throw AccountChanged()
+        val snapshot = activate(account)
+        requireCurrent(snapshot)
         val workspace = workspace(snapshot)
+        val favorite = workspace.favorite
+        val favoriteBinding = favorite?.bindings?.firstOrNull { favoriteViewId(it) == key.playlistId }
+        val record = if (favoriteBinding != null) requireNotNull(favorite) else {
+            workspace.records.firstOrNull { it.id == key.playlistId }
+                ?: throw UserFacingException("歌单已不存在，请刷新资料库")
+        }
+        val bindings = favoriteBinding?.let(::listOf) ?: record.bindings
+        val reusedCache = playlistRequestMutex.withLock {
+            (!request.force && playlistFresh(workspace, snapshot, record, bindings)).also { request.reusedCache = it }
+        }
+        if (reusedCache) return@onIo
         withSyncing(workspace, snapshot) {
-            val favorite = workspace.favorite
-            val favoriteBinding = favorite?.bindings?.firstOrNull { favoriteViewId(it) == playlistId }
             if (favoriteBinding != null) {
                 refreshBinding(workspace, snapshot, favoriteBinding)
-                favorite.autoReadCursor = favorite.bindings.indexOfFirst { !it.confirmed || workspace.errors.containsKey(it.playlist.key) }
-                    .let { if (it < 0) favorite.bindings.size else it }
-                resetAutomaticRetry(favorite)
-                val retried = retryFavoriteIntents(workspace, snapshot, favorite, favoriteBinding.playlist.key)
+                record.autoReadCursor = record.bindings.indexOfFirst { !it.confirmed || workspace.errors.containsKey(it.playlist.key) }
+                    .let { if (it < 0) record.bindings.size else it }
+                resetAutomaticRetry(record)
+                val retried = retryFavoriteIntents(workspace, snapshot, record, favoriteBinding.playlist.key)
                 if (retried.isNotEmpty()) {
-                    executeOutbox(workspace, snapshot, favorite.id, MANUAL_ACTION_LIMIT, retried)
+                    executeOutbox(workspace, snapshot, record.id, MANUAL_ACTION_LIMIT, retried)
                 }
             } else {
-                val record = workspace.records.firstOrNull { it.id == playlistId }
-                    ?: throw IllegalArgumentException("未找到已绑定歌单")
                 refreshRecord(workspace, snapshot, record)
                 resetAutomaticRetry(record)
             }
             persist(workspace)
         }
-    } }
+    }
+
+    private fun playlistFresh(
+        workspace: Workspace,
+        snapshot: AccountSnapshot,
+        record: LibraryRecord,
+        allBindings: List<Binding>,
+    ): Boolean {
+        val bindings = allBindings.filterNot { it.missingFromCatalog }
+        if (bindings.isEmpty()) return true
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (bindings.any {
+            !it.confirmed || it.lastReadEpoch != snapshot.epoch ||
+                now - it.lastReadAtMillis >= PLAYLIST_REFRESH_INTERVAL_MS
+        }) return false
+        val keys = bindings.mapTo(HashSet()) { it.playlist.key }
+        val providers = bindings.mapTo(HashSet()) { it.playlist.providerId }
+        if (workspace.errors.keys.any { it in keys || it in providers || it == AUTO_ERROR_KEY ||
+                providers.any { provider -> it == "search:${record.id}:$provider" } }) return false
+        if (workspace.actions.any { it.playlistKey in keys } ||
+            workspace.matches.any { it.targetPlaylistKey in keys } ||
+            workspace.favoriteIntents.any { it.targetPlaylistKey in keys ||
+                (it.targetPlaylistKey.isBlank() && it.providerId in providers) }) return false
+        return record === workspace.favorite || record.singleRemote ||
+            (!record.autoBlocked && !hasAutomaticWork(workspace, record))
+    }
 
     suspend fun create(name: String, providerIds: Set<String>) = foreground { onIo {
-        require(name.isNotBlank()) { "歌单名称不能为空" }
-        require(providerIds.isNotEmpty()) { "请至少选择一个音源" }
+        userCheck(name.isNotBlank()) { "请输入歌单名称" }
+        userCheck(providerIds.isNotEmpty()) { "请至少选择一个平台" }
         val snapshot = activate(accountSnapshot())
         val workspace = workspace(snapshot)
         val selected = providerIds.sorted().map { id ->
-            sourceById[id] ?: throw IllegalArgumentException("未接入音源：$id")
+            sourceById[id] ?: throw UserFacingException(joinCjk("暂不支持", MusicProviders.fullLabel(id)))
         }
         selected.forEach { provider ->
-            require(snapshot.owners[provider.id] != null) { "${provider.id} 尚未登录" }
-            require(provider.capabilities.playlistCreate) { "${provider.id} 不支持新建歌单" }
+            userCheck(snapshot.owners[provider.id] != null) { joinCjk("请先登录", MusicProviders.fullLabel(provider.id)) }
+            userCheck(provider.capabilities.playlistCreate) { "${MusicProviders.fullLabel(provider.id)}暂不支持新建歌单" }
         }
         val request = CreateIntent(UUID.randomUUID().toString(), name.trim(), selected.map { it.id }.toMutableList())
         workspace.creates += request
@@ -252,16 +384,16 @@ class UnifiedMusicLibrary(
         val workspace = workspace(snapshot)
         val first = resolveCatalogBinding(workspace, firstId)
         val second = resolveCatalogBinding(workspace, secondId)
-        require(first.key != second.key) { "请选择两个不同的远端歌单" }
-        require(first.providerId != second.providerId) { "统一绑定需要来自不同音源" }
-        require(snapshot.owners.containsKey(first.providerId) && snapshot.owners.containsKey(second.providerId)) {
-            "账号已切换，请先刷新资料库"
+        userCheck(first.key != second.key) { "请选择两个不同的歌单" }
+        userCheck(first.providerId != second.providerId) { "请在两个平台各选一个歌单" }
+        userCheck(snapshot.owners.containsKey(first.providerId) && snapshot.owners.containsKey(second.providerId)) {
+            "账号已变化，请先刷新资料库"
         }
         val firstRecord = workspace.records.singleOrNull { record -> record.bindings.any { it.playlist.key == first.key } }
-            ?: throw IllegalStateException("远端歌单尚未准备完成，请刷新后重试")
+            ?: throw UserFacingException("歌单信息尚未加载完成，请刷新后重试")
         val secondRecord = workspace.records.singleOrNull { record -> record.bindings.any { it.playlist.key == second.key } }
-            ?: throw IllegalStateException("远端歌单尚未准备完成，请刷新后重试")
-        require(firstRecord !== secondRecord && firstRecord.singleRemote && secondRecord.singleRemote) { "请选择两张尚未绑定的单端歌单" }
+            ?: throw UserFacingException("歌单信息尚未加载完成，请刷新后重试")
+        userCheck(firstRecord !== secondRecord && firstRecord.singleRemote && secondRecord.singleRemote) { "所选歌单中有已绑定的歌单，请重新选择" }
         val mergedBindings = (firstRecord.bindings + secondRecord.bindings).distinctBy { it.playlist.key }.toMutableList()
         workspace.records.remove(firstRecord)
         workspace.records.remove(secondRecord)
@@ -274,14 +406,18 @@ class UnifiedMusicLibrary(
         publish(workspace, snapshot)
     } }
 
-    suspend fun like(track: NativeTrack, liked: Boolean): FavoriteWriteResult = timedFavorite(track, liked) { foreground { onIo {
+    /**
+     * [resolveNow] matches other providers' favorites within this request (the agent reports a result
+     * right away); otherwise cross-provider matching stays durable background work.
+     */
+    suspend fun like(track: NativeTrack, liked: Boolean, resolveNow: Boolean = false): FavoriteWriteResult = timedFavorite(track, liked) { requestedAtMs -> foreground { onIo {
         val snapshot = activate(accountSnapshot())
         val workspace = workspace(snapshot)
         val favorites = workspace.favorite
         if (favorites == null) {
             if (liked) {
                 snapshot.owners.keys.forEach { providerId ->
-                    stageFavoriteIntent(workspace, snapshot, null, track, providerId)
+                    stageFavoriteIntent(workspace, snapshot, null, track, providerId, requestedAtMs = requestedAtMs)
                 }
             } else {
                 cancelFavoriteFanout(workspace, track)
@@ -293,11 +429,16 @@ class UnifiedMusicLibrary(
         }
         withSyncing(workspace, snapshot) {
             resetAutomaticRetry(favorites)
-            val actionIds = changeMembership(workspace, snapshot, favorites, track, liked, favorites = true)
+            val actionIds = changeMembership(
+                workspace, snapshot, favorites, track, liked, favorites = true, resolveNow = resolveNow,
+                favoriteRequestedAtMs = requestedAtMs,
+            )
             if (liked) {
                 snapshot.owners.keys.filter { providerId ->
                     favorites.bindings.none { it.playlist.providerId == providerId }
-                }.forEach { providerId -> stageFavoriteIntent(workspace, snapshot, null, track, providerId) }
+                }.forEach { providerId ->
+                    stageFavoriteIntent(workspace, snapshot, null, track, providerId, requestedAtMs = requestedAtMs)
+                }
             }
             executeOutbox(workspace, snapshot, favorites.id, MANUAL_ACTION_LIMIT, actionIds)
             persist(workspace)
@@ -305,11 +446,12 @@ class UnifiedMusicLibrary(
         favoriteWriteResult(workspace, snapshot, favorites, track, liked)
     } } }
 
-    private suspend fun timedFavorite(track: NativeTrack, liked: Boolean, block: suspend () -> FavoriteWriteResult): FavoriteWriteResult {
+    private suspend fun timedFavorite(track: NativeTrack, liked: Boolean, block: suspend (Long?) -> FavoriteWriteResult): FavoriteWriteResult {
         val started = android.os.SystemClock.elapsedRealtime()
+        val requestedAtMs = if (liked) System.currentTimeMillis() else null
         var result: FavoriteWriteResult? = null
         try {
-            return block().also { result = it }
+            return block(requestedAtMs).also { result = it }
         } finally {
             DiagnosticsLogStore.record("unified_library", "favorite_request", mapOf(
                 "source" to track.musicSource?.providerId, "liked" to liked,
@@ -321,48 +463,85 @@ class UnifiedMusicLibrary(
         }
     }
 
-    suspend fun add(playlistId: String, track: NativeTrack) = foreground { onIo {
+    /**
+     * [explicit]: the user asked for this exact song (e.g. through the agent), so a single
+     * version-safe match on another platform is accepted like an explicit favorite.
+     */
+    suspend fun add(playlistId: String, track: NativeTrack, explicit: Boolean = false) =
+        writePlaylistMembership(playlistId, track, desired = true, explicit = explicit)
+
+    suspend fun remove(playlistId: String, track: NativeTrack) =
+        writePlaylistMembership(playlistId, track, desired = false)
+
+    private suspend fun writePlaylistMembership(
+        playlistId: String,
+        track: NativeTrack,
+        desired: Boolean,
+        explicit: Boolean = false,
+    ): Map<String, PlaylistWriteStatus> = foreground { onIo {
         val snapshot = activate(accountSnapshot())
         val workspace = workspace(snapshot)
-        val record = workspace.records.firstOrNull { it.id == playlistId } ?: throw IllegalArgumentException("未找到已绑定歌单")
-        withSyncing(workspace, snapshot) {
-            val actionIds = changeMembership(workspace, snapshot, record, track, desired = true, favorites = false)
+        val record = workspace.records.firstOrNull { it.id == playlistId } ?: throw UserFacingException("歌单已不存在，请刷新资料库")
+        val targets = record.bindings.filter {
+            canWritePlaylist(snapshot, it) && (desired || it.playlist.providerId == track.musicSource?.providerId)
+        }
+        userCheck(targets.isNotEmpty()) {
+            if (desired) "这张歌单当前无法编辑" else "无法从这首歌所在的平台移除"
+        }
+        val stagedWrites = withSyncing(workspace, snapshot) {
+            val actionIds = changeMembership(workspace, snapshot, record, track, desired, favorites = false, explicit = explicit)
+            val staged = workspace.actions.filter { it.id in actionIds }.associate { it.playlistKey to it.id }
             executeOutbox(workspace, snapshot, record.id, MANUAL_ACTION_LIMIT, actionIds)
             persist(workspace)
+            staged
+        }
+        requireCurrent(snapshot)
+        targets.associate { target ->
+            val playlist = target.playlist
+            val stagedWrite = stagedWrites[playlist.key]
+            val match = workspace.matches.firstOrNull {
+                it.targetPlaylistKey == playlist.key && sameRecording(workspace, it.track, track)
+            }
+            val status = when {
+                stagedWrite != null && workspace.actions.any { it.id == stagedWrite } -> PlaylistWriteStatus.PENDING_WRITE
+                stagedWrite != null || (desired && target.tracks.any { sameRecording(workspace, it, track) }) -> PlaylistWriteStatus.CONFIRMED
+                match == null -> PlaylistWriteStatus.FAILED
+                match.candidates.isEmpty() -> PlaylistWriteStatus.NO_MATCH
+                else -> PlaylistWriteStatus.NEEDS_MATCH
+            }
+            playlist.providerId to status
         }
     } }
 
-    suspend fun remove(playlistId: String, track: NativeTrack) = foreground { onIo {
-        val snapshot = activate(accountSnapshot())
-        val workspace = workspace(snapshot)
-        val record = workspace.records.firstOrNull { it.id == playlistId } ?: throw IllegalArgumentException("未找到已绑定歌单")
-        withSyncing(workspace, snapshot) {
-            val actionIds = changeMembership(workspace, snapshot, record, track, desired = false, favorites = false)
-            executeOutbox(workspace, snapshot, record.id, MANUAL_ACTION_LIMIT, actionIds)
-            persist(workspace)
-        }
-    } }
+    private fun canWritePlaylist(snapshot: AccountSnapshot, binding: Binding): Boolean {
+        val playlist = binding.playlist
+        return !binding.missingFromCatalog && !playlist.isFavorites && playlist.canEdit &&
+            playlist.ownerId != null && snapshot.owners[playlist.providerId] == playlist.ownerId &&
+            sourceById[playlist.providerId]?.capabilities?.playlistWrite == true
+    }
 
     suspend fun confirmMatch(matchId: String, candidate: NativeTrack) = foreground { onIo {
         val snapshot = activate(accountSnapshot())
         val workspace = workspace(snapshot)
-        val pending = workspace.matches.firstOrNull { it.id == matchId } ?: throw IllegalArgumentException("待确认匹配不存在")
+        val pending = workspace.matches.firstOrNull { it.id == matchId } ?: throw UserFacingException("这首歌已处理，请刷新同步详情")
         require(candidate.musicSource?.providerId == pending.targetProviderId) { "候选不属于目标音源" }
         require(pending.candidates.any { sourceIdentity(it) == sourceIdentity(candidate) }) { "候选不是该待确认项的一部分" }
-        val target = findBinding(workspace, pending.targetPlaylistKey) ?: throw IllegalStateException("目标歌单已不存在")
+        val target = findBinding(workspace, pending.targetPlaylistKey) ?: throw UserFacingException("目标歌单已不存在")
+        userCheck(pending.favorites || canWritePlaylist(snapshot, target)) { "目标歌单当前无法编辑" }
         if (workspace.suppressions.contains(suppressionKey(target.playlist, recordingKey(workspace, pending.track)))) {
             // A persisted pre-cancel match must never turn a later confirmation into a re-add.
             workspace.matches.remove(pending)
             persist(workspace)
             if (isCurrent(snapshot)) publish(workspace, snapshot)
-            throw IllegalStateException("曲目已取消，请先显式重新添加")
+            throw UserFacingException("这首歌已被移出歌单，如需同步请重新添加")
         }
         val source = requireNotNull(candidate.musicSource) { "候选缺少音源 ID" }
         linkRecordings(workspace, pending.track, candidate)
-            ?: throw IllegalArgumentException("候选与已有录音映射冲突")
+            ?: throw UserFacingException("这首歌已关联其他版本，无法再次关联")
         workspace.matches.remove(pending)
         val action = stageAction(workspace, snapshot, target.playlist, source, desired = true, favorites = pending.favorites, track = candidate)
-        executeOutbox(workspace, snapshot, pending.playlistId, MANUAL_ACTION_LIMIT, setOf(action.id))
+        val recordId = recordForPlaylistKey(workspace, target.playlist.key)?.id ?: pending.playlistId
+        executeOutbox(workspace, snapshot, recordId, MANUAL_ACTION_LIMIT, setOf(action.id))
         persist(workspace)
         if (isCurrent(snapshot)) publish(workspace, snapshot)
     } }
@@ -561,7 +740,7 @@ class UnifiedMusicLibrary(
         if (record.autoReadCursor < record.bindings.size) {
             val binding = record.bindings[record.autoReadCursor]
             refreshBinding(workspace, snapshot, binding)
-            if (binding.confirmed && !workspace.errors.containsKey(binding.playlist.key)) {
+            if (binding.missingFromCatalog || (binding.confirmed && !workspace.errors.containsKey(binding.playlist.key))) {
                 record.autoReadCursor += 1
                 resetAutomaticRetry(record)
             } else {
@@ -638,7 +817,7 @@ class UnifiedMusicLibrary(
     private suspend fun refreshRecord(workspace: Workspace, snapshot: AccountSnapshot, record: LibraryRecord) {
         record.bindings.forEach { binding -> refreshBinding(workspace, snapshot, binding) }
         record.autoReadCursor = record.bindings.indexOfFirst { binding ->
-            !binding.confirmed || workspace.errors.containsKey(binding.playlist.key)
+            !binding.missingFromCatalog && (!binding.confirmed || workspace.errors.containsKey(binding.playlist.key))
         }.let { if (it < 0) record.bindings.size else it }
         record.autoCursor = 0
     }
@@ -660,10 +839,10 @@ class UnifiedMusicLibrary(
         record.autoBlocked = false
     }
 
-    private suspend fun withSyncing(workspace: Workspace, snapshot: AccountSnapshot, block: suspend () -> Unit) {
+    private suspend fun <T> withSyncing(workspace: Workspace, snapshot: AccountSnapshot, block: suspend () -> T): T {
         publish(workspace, snapshot, syncing = true)
         try {
-            block()
+            return block()
         } finally {
             if (isCurrent(snapshot)) publish(workspace, snapshot, syncing = false)
         }
@@ -675,8 +854,9 @@ class UnifiedMusicLibrary(
             annotationIndex = emptyMap()
             favoriteReadiness = emptyMap()
             favoriteMemberships = emptyMap()
-            accountEpoch.incrementAndGet()
+            val epoch = accountEpoch.incrementAndGet()
             _state.value = UnifiedLibraryState()
+            return snapshot.copy(epoch = epoch)
         }
         return snapshot
     }
@@ -693,8 +873,10 @@ class UnifiedMusicLibrary(
 
     private fun workspace(snapshot: AccountSnapshot): Workspace = disk.workspaces.getOrPut(snapshot.key) { Workspace() }
 
-    private suspend fun refreshCatalog(workspace: Workspace, snapshot: AccountSnapshot) {
+    /** Returns whether every signed-in provider returned a complete directory. */
+    private suspend fun refreshCatalog(workspace: Workspace, snapshot: AccountSnapshot): Boolean {
         val active = sourceById.values.filter { snapshot.owners[it.id] != null && it.capabilities.library }
+        var allComplete = true
         kotlinx.coroutines.supervisorScope {
             val results = kotlinx.coroutines.channels.Channel<CatalogOutcome>(active.size)
             active.forEach { provider -> launch {
@@ -718,13 +900,39 @@ class UnifiedMusicLibrary(
             repeat(active.size) {
                 when (val outcome = results.receive()) {
                     is CatalogSuccess -> {
+                        requireCurrent(snapshot)
                         val catalog = outcome.catalog
                         val incoming = catalog.playlists.filter { it.providerId == outcome.providerId }
-                        if (catalog.complete) {
+                        // NetEase can retain its old cache on an empty response, so an empty
+                        // listing from that adapter is insufficient evidence of removal.
+                        val complete = catalog.complete && catalog.warning == null &&
+                            incoming.size == catalog.playlists.size &&
+                            (outcome.providerId != MusicProviders.NETEASE || incoming.isNotEmpty())
+                        if (complete) {
                             workspace.catalog.removeAll { it.providerId == outcome.providerId }
                             workspace.catalog += incoming
                             workspace.errors.remove(outcome.providerId)
+                            // The platform answers again: earlier track-read and song-match failures on
+                            // its playlists are stale, not a reason to keep showing them as needing retry.
+                            // Opening a playlist reads it again and reports any real failure then.
+                            val playlistKeys = incoming.mapTo(HashSet()) { it.key }
+                            workspace.records.forEach { record ->
+                                record.bindings.filter { it.playlist.providerId == outcome.providerId }.forEach { binding ->
+                                    val missing = binding.playlist.key !in playlistKeys
+                                    if (missing && !binding.missingFromCatalog) {
+                                        binding.missingFromCatalog = true
+                                        workspace.errors.remove(binding.playlist.key)
+                                        record.autoReadCursor = 0
+                                        record.autoCursor = 0
+                                        resetAutomaticRetry(record)
+                                    }
+                                }
+                            }
+                            workspace.errors.keys.removeAll { key ->
+                                key in playlistKeys || (key.startsWith("search:") && key.endsWith(":${outcome.providerId}"))
+                            }
                         } else {
+                            allComplete = false
                             val merged = linkedMapOf<String, MusicPlaylist>()
                             workspace.catalog.filter { it.providerId == outcome.providerId }.forEach { merged[it.key] = it }
                             incoming.forEach { merged[it.key] = it }
@@ -737,11 +945,12 @@ class UnifiedMusicLibrary(
                         DiagnosticsLogStore.record(
                             "unified_library",
                             "catalog_source_ready",
-                            mapOf("source" to outcome.providerId, "count" to incoming.size, "complete" to catalog.complete),
+                            mapOf("source" to outcome.providerId, "count" to incoming.size, "complete" to complete),
                         )
                         publish(workspace, snapshot, syncing = true)
                     }
                     is CatalogFailure -> {
+                        allComplete = false
                         workspace.errors[outcome.providerId] = outcome.message
                         if (outcome.message == "读取歌单超时") {
                             DiagnosticsLogStore.record(
@@ -759,6 +968,7 @@ class UnifiedMusicLibrary(
             results.close()
         }
         persist(workspace)
+        return allComplete
     }
 
     private fun updateFavorites(workspace: Workspace) {
@@ -767,7 +977,9 @@ class UnifiedMusicLibrary(
         val bindings = workspace.catalog.filter { it.isFavorites }.mapTo(mutableListOf()) { playlist ->
             val previous = previousByKey[playlist.key]
             Binding(playlist, previous?.tracks.orEmpty().toMutableList(), previous?.confirmed == true,
-                previous?.memberships.orEmpty().toMutableMap())
+                previous?.memberships.orEmpty().toMutableMap(),
+                previous?.lastReadEpoch?.takeIf { previous.playlist.trackCount == playlist.trackCount } ?: -1L,
+                previous?.lastReadAtMillis ?: 0L)
         }
         val unchanged = old?.bindings?.map { it.playlist.key }?.toSet() == bindings.map { it.playlist.key }.toSet()
         workspace.favorite = if (bindings.isEmpty()) null else LibraryRecord(
@@ -792,20 +1004,33 @@ class UnifiedMusicLibrary(
                     singleRemote = true,
                 )
             } else {
-                record.bindings.firstOrNull { it.playlist.key == playlist.key }?.playlist = playlist
+                record.bindings.firstOrNull { it.playlist.key == playlist.key }?.let { binding ->
+                    if (binding.missingFromCatalog) {
+                        binding.missingFromCatalog = false
+                        binding.lastReadEpoch = -1L
+                        record.autoReadCursor = 0
+                        record.autoCursor = 0
+                        resetAutomaticRetry(record)
+                    }
+                    if (binding.playlist.trackCount != playlist.trackCount) binding.lastReadEpoch = -1L
+                    binding.playlist = playlist
+                }
             }
         }
     }
 
     private suspend fun refreshBinding(workspace: Workspace, snapshot: AccountSnapshot, binding: Binding) {
+        if (binding.missingFromCatalog) return
+        binding.lastReadEpoch = -1L
         val provider = sourceById[binding.playlist.providerId] ?: return
         if (snapshot.owners[provider.id] == null) return
         try {
             val tracks = completePlaylist(provider, binding.playlist, snapshot)
+            val present = tracks.mapTo(HashSet()) { sourceIdentity(it) }
             val previous = binding.tracks.toList()
             if (binding.confirmed) {
                 previous.forEach { old ->
-                    if (tracks.none { sourceIdentity(it) == sourceIdentity(old) }) {
+                    if (sourceIdentity(old) !in present) {
                         workspace.suppressions += suppressionKey(binding.playlist, recordingKey(workspace, old))
                     }
                 }
@@ -814,14 +1039,18 @@ class UnifiedMusicLibrary(
             binding.tracks += tracks.map { annotate(workspace, it) }
             binding.memberships.clear()
             binding.confirmed = true
+            binding.lastReadEpoch = snapshot.epoch
+            binding.lastReadAtMillis = android.os.SystemClock.elapsedRealtime()
             workspace.errors.remove(binding.playlist.key)
             // A complete fresh read can confirm old intents without replaying any write.
-            val present = tracks.map(::sourceIdentity).toSet()
             val confirmed = workspace.actions.filter { action ->
                 action.playlistKey == binding.playlist.key && (sourceIdentity(action.source) in present) == action.desired
             }
             workspace.actions.removeAll(confirmed.toSet())
-            confirmed.forEach { workspace.errors.remove(it.id) }
+            confirmed.forEach {
+                workspace.errors.remove(it.id)
+                reportConfirmedMembership(snapshot, it)
+            }
         } catch (timeout: TimeoutCancellationException) {
             // A timeout is not an empty remote snapshot: preserve the last confirmed tracks.
             workspace.errors[binding.playlist.key] = "读取曲目超时"
@@ -842,8 +1071,9 @@ class UnifiedMusicLibrary(
     }
 
     private fun automaticPairs(record: LibraryRecord): List<AutomaticPair> {
-        val desired = record.bindings.flatMap { it.tracks }.distinctBy(::sourceIdentity)
-        return record.bindings.flatMap { target -> desired.map { track -> AutomaticPair(target, track) } }
+        val active = record.bindings.filterNot { it.missingFromCatalog }
+        val desired = active.flatMap { it.tracks }.distinctBy(::sourceIdentity)
+        return active.flatMap { target -> desired.map { track -> AutomaticPair(target, track) } }
     }
 
     /** Stages at most a few unresolved source lookups; cursor advancement is persisted by caller. */
@@ -855,8 +1085,7 @@ class UnifiedMusicLibrary(
             val pair = pairs[cursor]
             val target = pair.target
             val track = pair.track
-            val provider = sourceById[target.playlist.providerId]
-            if (provider == null || !target.playlist.canEdit || snapshot.owners[provider.id] == null ||
+            if (!canWritePlaylist(snapshot, target) ||
                 workspace.suppressions.contains(suppressionKey(target.playlist, recordingKey(workspace, track))) ||
                 target.tracks.any { sameRecording(workspace, it, track) } || hasStagedAction(workspace, target, track)
             ) {
@@ -899,12 +1128,16 @@ class UnifiedMusicLibrary(
         track: NativeTrack,
         desired: Boolean,
         favorites: Boolean,
+        resolveNow: Boolean = false,
+        explicit: Boolean = false,
+        favoriteRequestedAtMs: Long? = null,
     ): Set<String> {
         val staged = linkedSetOf<String>()
         val primarySource = track.musicSource
         if (!desired && favorites) cancelFavoriteFanout(workspace, track)
         record.bindings.forEach { target ->
             val provider = sourceById[target.playlist.providerId] ?: return@forEach
+            if (!favorites && !canWritePlaylist(snapshot, target)) return@forEach
             val trackKey = recordingKey(workspace, track)
             if (desired) workspace.suppressions.remove(suppressionKey(target.playlist, trackKey))
             else {
@@ -917,7 +1150,7 @@ class UnifiedMusicLibrary(
                                 workspace.recordings[sourceIdentity(action.source)] == trackKey)
                     }
                     workspace.matches.removeAll { pending ->
-                        pending.playlistId == record.id &&
+                        pending.targetPlaylistKey == target.playlist.key &&
                             (sourceIdentity(pending.track) == sourceIdentity(track) || recordingKey(workspace, pending.track) == trackKey)
                     }
                 }
@@ -933,17 +1166,20 @@ class UnifiedMusicLibrary(
                 }
             } else if (desired && existing == null) {
                 // Confirm the selected source first; cross-provider matching remains durable work.
-                if (favorites && provider.id != primarySource?.providerId) {
+                if (favorites && provider.id != primarySource?.providerId && !resolveNow) {
                     stageFavoriteIntent(workspace, snapshot, target, track)
                     return@forEach
                 }
                 val source = try {
-                    resolveTargetSource(workspace, snapshot, record, target, track, favorites)
+                    resolveTargetSource(workspace, snapshot, record, target, track, favorites, bridgeUniqueVersion = favorites || explicit)
                 } catch (_: LookupUnavailable) {
                     if (favorites) stageFavoriteIntent(workspace, snapshot, target, track)
                     return@forEach
                 } ?: return@forEach
-                staged += stageAction(workspace, snapshot, target.playlist, source, desired = true, favorites = favorites, track = track).id
+                staged += stageAction(
+                    workspace, snapshot, target.playlist, source, desired = true, favorites = favorites, track = track,
+                    favoriteRequestedAtMs = favoriteRequestedAtMs.takeIf { provider.id == primarySource?.providerId },
+                ).id
             }
         }
         persist(workspace)
@@ -972,6 +1208,7 @@ class UnifiedMusicLibrary(
         target: Binding?,
         track: NativeTrack,
         requestedProviderId: String = target?.playlist?.providerId.orEmpty(),
+        requestedAtMs: Long? = null,
     ) {
         val providerId = requestedProviderId
         val accountId = snapshot.owners[providerId] ?: return
@@ -986,6 +1223,7 @@ class UnifiedMusicLibrary(
                 providerId = providerId,
                 accountId = accountId,
                 track = annotate(workspace, track),
+                requestedAtMs = requestedAtMs.takeIf { providerId == track.musicSource?.providerId },
             )
         }
     }
@@ -1022,7 +1260,10 @@ class UnifiedMusicLibrary(
                 if (workspace.matches.any { it.lookupKey == lookupKey }) workspace.favoriteIntents.remove(request)
                 return@forEach
             }
-            staged += stageAction(workspace, snapshot, target.playlist, source, desired = true, favorites = true, track = request.track).id
+            staged += stageAction(
+                workspace, snapshot, target.playlist, source, desired = true, favorites = true, track = request.track,
+                favoriteRequestedAtMs = request.requestedAtMs,
+            ).id
             workspace.favoriteIntents.remove(request)
             workspace.errors.remove(request.id)
         }
@@ -1079,6 +1320,8 @@ class UnifiedMusicLibrary(
         target: Binding,
         track: NativeTrack,
         favorites: Boolean,
+        /** An explicit request may take the single version-safe candidate; others need a full match. */
+        bridgeUniqueVersion: Boolean = favorites,
     ): MusicSourceRef? {
         val targetProvider = sourceById[target.playlist.providerId] ?: return null
         val searchErrorKey = "search:${record.id}:${targetProvider.id}"
@@ -1086,19 +1329,29 @@ class UnifiedMusicLibrary(
         track.alternateSources.firstOrNull { it.providerId == targetProvider.id }?.let { return it }
         val lookupKey = "${target.playlist.key}|${sourceIdentity(track)}"
         // Pending means the automatic decision is closed until an explicit confirmation arrives.
-        if (workspace.matches.any { it.lookupKey == lookupKey }) return null
+        workspace.matches.firstOrNull { it.lookupKey == lookupKey }?.let { pending ->
+            if (!bridgeUniqueVersion) return null
+            // The user asked for this song again: decide now rather than wait for a manual pick.
+            workspace.matches.remove(pending)
+            workspace.errors.remove(pending.id)
+            bestOriginalCandidate(track, pending.candidates)?.let { candidate ->
+                linkRecordings(workspace, track, candidate)?.let { return candidate.musicSource }
+            }
+        }
         val localCandidates = target.tracks.filter { strictSameRecording(track, it) }
         if (localCandidates.size == 1) {
             val candidate = localCandidates.single()
             return linkRecordings(workspace, track, candidate)?.let { candidate.musicSource }
         }
-        if (favorites) {
+        if (bridgeUniqueVersion) {
+            // Only an unambiguous local match: the playlist may hold exactly the wrong version the
+            // user is replacing, so a best guess must come from a fresh catalog search instead.
             uniqueFavoriteCandidate(track, target.tracks)?.let { candidate ->
                 linkRecordings(workspace, track, candidate)?.let { return candidate.musicSource }
             }
         }
         if (!targetProvider.capabilities.search || track.title.isBlank() || track.artist.isBlank() || track.durationMs <= 0L ||
-            (!favorites && track.album.isBlank())
+            (!bridgeUniqueVersion && track.album.isBlank())
         ) {
             queueMatch(workspace, lookupKey, record.id, target, track, emptyList(), favorites)
             return null
@@ -1120,8 +1373,8 @@ class UnifiedMusicLibrary(
         workspace.errors.remove(searchErrorKey)
         val proven = candidates.filter { strictSameRecording(track, it) }
         if (proven.size != 1) {
-            if (favorites) {
-                uniqueFavoriteCandidate(track, candidates)?.let { candidate ->
+            if (bridgeUniqueVersion) {
+                (uniqueFavoriteCandidate(track, candidates) ?: bestOriginalCandidate(track, candidates))?.let { candidate ->
                     linkRecordings(workspace, track, candidate)?.let { return candidate.musicSource }
                 }
             }
@@ -1174,7 +1427,40 @@ class UnifiedMusicLibrary(
         .filter { it.isNotBlank() }
         .toSet()
 
-    /** Only explicit favorites may bridge album metadata when one fully version-safe result exists. */
+    /**
+     * For an explicit request with several same-title results, pick the original recording instead
+     * of asking the user: same title, the same artists (a cover or feature-only credit loses), the
+     * same version (no live/remix/accompaniment unless the source is one), then the same album,
+     * the closest duration and finally the catalog's own relevance order.
+     */
+    private fun bestOriginalCandidate(track: NativeTrack, candidates: List<NativeTrack>): NativeTrack? {
+        val title = RecordingMatcher.normalize(track.title)
+        val artists = artistTokens(track.artist)
+        if (title.isBlank() || artists.isEmpty()) return null
+        val album = albumKey(track.album)
+        fun durationGap(candidate: NativeTrack): Long =
+            if (track.durationMs > 0L && candidate.durationMs > 0L) abs(track.durationMs - candidate.durationMs) else Long.MAX_VALUE / 2
+        return candidates.withIndex().filter { (_, candidate) ->
+            RecordingMatcher.normalize(candidate.title) == title &&
+                artistTokens(candidate.artist).intersect(artists).isNotEmpty() &&
+                SearchVersionPolicy.accepts(track, candidate.title) && SearchVersionPolicy.accepts(candidate, track.title) &&
+                (durationGap(candidate) <= EXPLICIT_DURATION_DELTA_MS || durationGap(candidate) == Long.MAX_VALUE / 2)
+        }.minWithOrNull(
+            compareBy<IndexedValue<NativeTrack>>(
+                { if (artistTokens(it.value.artist) == artists) 0 else 1 },
+                { if (album.isNotBlank() && albumKey(it.value.album) == album) 0 else 1 },
+                // The original studio album beats a best-of/compilation/live release of the same take.
+                { if (COMPILATION_ALBUM.containsMatchIn(it.value.album)) 1 else 0 },
+                { durationGap(it.value) },
+                { it.index },
+            ),
+        )?.value
+    }
+
+    /** "执迷不悔 (Remastered 2019)" and "执迷不悔" name the same album across platforms. */
+    private fun albumKey(album: String): String = RecordingMatcher.normalize(album.replace(ALBUM_EDITION_SUFFIX, ""))
+
+    /** Only explicit requests (favorites, agent adds) may bridge album metadata when one fully version-safe result exists. */
     private fun uniqueFavoriteCandidate(track: NativeTrack, candidates: List<NativeTrack>): NativeTrack? {
         val title = RecordingMatcher.normalize(track.title)
         val artists = artistTokens(track.artist)
@@ -1198,6 +1484,7 @@ class UnifiedMusicLibrary(
         desired: Boolean,
         favorites: Boolean,
         track: NativeTrack? = null,
+        favoriteRequestedAtMs: Long? = null,
     ): WriteIntent {
         val id = actionId(snapshot, playlist.providerId, playlist.remoteId, source, desired)
         workspace.actions.firstOrNull { it.id == id }?.let { return it }
@@ -1210,6 +1497,7 @@ class UnifiedMusicLibrary(
             source = source,
             desired = desired,
             favorites = favorites,
+            favoriteRequestedAtMs = favoriteRequestedAtMs,
             track = track?.let {
                 // IDs come only from the already proven source match; never reuse another source's URL.
                 annotate(workspace, it.copy(
@@ -1247,6 +1535,7 @@ class UnifiedMusicLibrary(
             if (action.providerId in blocked || snapshot.owners[action.providerId] != action.accountId) return@forEach
             val provider = sourceById[action.providerId] ?: return@forEach
             val binding = findBinding(workspace, action.playlistKey) ?: return@forEach
+            if (!action.favorites && !canWritePlaylist(snapshot, binding)) return@forEach
             handled += 1
             try {
                 requireCurrent(snapshot)
@@ -1255,8 +1544,10 @@ class UnifiedMusicLibrary(
                 if (action.attempted) {
                     if (confirmMembership(workspace, snapshot, provider, binding, action)) return@forEach
                     if (action.acknowledged) {
-                        workspace.errors[action.id] = "平台已受理，等待收藏状态更新"
-                        persist(workspace)
+                        // The platform accepted this write, and a later read still cannot show it
+                        // (QQ may list the song under another file id). Trust the acknowledgement,
+                        // as NetEase writes are, instead of re-checking it forever.
+                        settleAcknowledged(workspace, snapshot, binding, action)
                         return@forEach
                     }
                 }
@@ -1276,7 +1567,7 @@ class UnifiedMusicLibrary(
                     ))
                 }
                 if (!confirmMembership(workspace, snapshot, provider, binding, action)) {
-                    workspace.errors[action.id] = "平台已受理，等待收藏状态更新"
+                    workspace.errors[action.id] = if (action.favorites) "平台已受理，等待收藏状态更新" else "平台已受理，等待歌单更新"
                     persist(workspace)
                 }
             } catch (timeout: TimeoutCancellationException) {
@@ -1298,6 +1589,36 @@ class UnifiedMusicLibrary(
                 workspace.errors[action.id] = failure.message ?: "同步写入失败"
                 if (failure.isLoginFailure()) blocked += action.providerId
                 persist(workspace)
+            }
+        }
+    }
+
+    private fun settleAcknowledged(workspace: Workspace, snapshot: AccountSnapshot, binding: Binding, action: WriteIntent) {
+        binding.tracks.removeAll { sourceIdentity(it) == sourceIdentity(action.source) }
+        if (action.desired) action.track?.let { binding.tracks.add(0, annotate(workspace, it)) }
+        binding.memberships[sourceIdentity(action.source)] = action.desired
+        workspace.actions.remove(action)
+        workspace.errors.remove(action.id)
+        DiagnosticsLogStore.record("unified_library", "membership_acknowledged", mapOf(
+            "source" to action.providerId, "favorites" to action.favorites, "desired" to action.desired,
+        ))
+        persist(workspace)
+        publish(workspace, snapshot)
+        reportConfirmedMembership(snapshot, action)
+    }
+
+    private fun reportConfirmedMembership(snapshot: AccountSnapshot, action: WriteIntent) {
+        val track = action.track ?: return
+        val requestedAtMs = action.favoriteRequestedAtMs
+        // Explicit removals stage negative writes. Only the selected source of a user favorite
+        // carries its request time, including when the outbox confirms the write later.
+        if (action.desired && (!action.favorites || requestedAtMs == null)) return
+        if (!action.attempted || snapshot.owners[action.providerId] != action.accountId || !isCurrent(snapshot)) return
+        runCatching {
+            when {
+                !action.desired -> onUserRemovalConfirmed?.invoke(track, snapshot.owners)
+                requestedAtMs != null -> onUserFavoriteConfirmed?.invoke(track, snapshot.owners, requestedAtMs)
+                else -> Unit
             }
         }
     }
@@ -1331,7 +1652,14 @@ class UnifiedMusicLibrary(
             if (track == null) {
                 return settleReadBack(workspace, binding, action, completePlaylist(provider, binding.playlist, snapshot))
             }
-            binding.tracks.removeAll { sourceIdentity(it) == sourceIdentity(action.source) }
+            // QQ may list the written song under another file mid (same numeric song ID). Link that mid to
+            // the written recording, otherwise the playlist entry matches neither the cross-platform source nor
+            // its heart state, and callers report the add as unconfirmed (2026-10-28: a NetEase song added to QQ).
+            val listed = membership.track
+            if (listed != null && sourceIdentity(listed) != sourceIdentity(action.source)) {
+                action.track?.let { linkRecordings(workspace, it, listed) }
+            }
+            binding.tracks.removeAll { sourceIdentity(it) == sourceIdentity(action.source) || sourceIdentity(it) == sourceIdentity(track) }
             binding.tracks.add(0, annotate(workspace, track))
         } else {
             binding.tracks.removeAll { sourceIdentity(it) == sourceIdentity(action.source) }
@@ -1342,6 +1670,7 @@ class UnifiedMusicLibrary(
         persist(workspace)
         // Publish each provider independently; other pending sources must not hold its heart state.
         publish(workspace, snapshot)
+        reportConfirmedMembership(snapshot, action)
         return true
     }
 
@@ -1476,7 +1805,13 @@ class UnifiedMusicLibrary(
         }
 
     private fun nextActionForRecord(workspace: Workspace, recordId: String): WriteIntent? =
-        workspace.actions.firstOrNull { action -> recordForPlaylistKey(workspace, action.playlistKey)?.id == recordId }
+        workspace.actions.firstOrNull { action ->
+            val record = recordForPlaylistKey(workspace, action.playlistKey) ?: return@firstOrNull false
+            record.id == recordId && record.bindings.any { binding ->
+                binding.playlist.key == action.playlistKey &&
+                    (action.favorites || (!binding.missingFromCatalog && binding.playlist.canEdit))
+            }
+        }
 
     private fun favoriteViewId(binding: Binding): String = "$FAVORITE_VIEW_PREFIX${binding.playlist.key}"
 
@@ -1575,22 +1910,39 @@ class UnifiedMusicLibrary(
                 tracks = binding.tracks.map { annotate(workspace, it).copy(alternateSources = emptyList()) }.distinctBy(::sourceIdentity),
             )
         }
+        val pendingWrites = workspace.actions.groupingBy { it.playlistKey }.eachCount()
+        val pendingTargets = workspace.matches.mapTo(HashSet()) { it.targetPlaylistKey }
+        workspace.creates.flatMapTo(pendingTargets) { create -> create.created.map { it.key } }
+        val ordinaryViews = workspace.records.mapNotNull { record ->
+            val single = record.bindings.singleOrNull()
+            // Keep every record durable. A remote-only card with no unsynced work
+            // can be hidden until the platform lists that playlist again.
+            if (single != null && single.missingFromCatalog && record.id == "remote:${single.playlist.key}" &&
+                single.playlist.key !in pendingWrites && single.playlist.key !in pendingTargets
+            ) return@mapNotNull null
+            UnifiedPlaylist(
+                id = record.id,
+                name = record.name,
+                bindings = record.bindings.map { it.playlist },
+                tracks = displayTracks(workspace, record.bindings.flatMap { it.tracks }),
+                editableProviderIds = record.bindings.filter { canWritePlaylist(snapshot, it) }
+                    .mapTo(linkedSetOf()) { it.playlist.providerId },
+                pendingWriteCount = record.bindings.sumOf { pendingWrites[it.playlist.key] ?: 0 },
+                hasUnavailableBinding = record.bindings.any { it.missingFromCatalog },
+            )
+        }
+        val playlists = favoriteViews + ordinaryViews
+        val visibleIds = playlists.mapTo(HashSet()) { it.id }
         val next = UnifiedLibraryState(
-            playlists = favoriteViews + workspace.records.map { record ->
-                UnifiedPlaylist(
-                    id = record.id,
-                    name = record.name,
-                    bindings = record.bindings.map { it.playlist },
-                    tracks = displayTracks(workspace, record.bindings.flatMap { it.tracks }),
-                )
-            },
+            playlists = playlists,
             pendingMatches = workspace.matches.map { match ->
                 PendingLibraryMatch(
                     match.id,
                     annotate(workspace, match.track),
                     visibleMatchCandidates(match.track, match.candidates).map { candidate -> annotate(workspace, candidate) },
                     match.targetProviderId,
-                    if (match.favorites) favoriteViewIdForPlaylistKey(match.targetPlaylistKey) else match.playlistId,
+                    if (match.favorites) favoriteViewIdForPlaylistKey(match.targetPlaylistKey)
+                    else recordForPlaylistKey(workspace, match.targetPlaylistKey)?.id ?: match.playlistId,
                     match.targetPlaylistKey,
                 )
             },
@@ -1598,7 +1950,7 @@ class UnifiedMusicLibrary(
             syncing = syncing,
             backgroundSyncing = backgroundSyncing,
             errors = visibleErrors(workspace),
-            playlistErrors = visiblePlaylistErrors(workspace),
+            playlistErrors = visiblePlaylistErrors(workspace).filterKeys { it in visibleIds },
             accountKey = snapshot.key,
         )
         if (next.errors != _state.value.errors || next.playlistErrors != _state.value.playlistErrors) {
@@ -1627,17 +1979,21 @@ class UnifiedMusicLibrary(
     private fun visiblePlaylistErrors(workspace: Workspace): Map<String, List<String>> {
         val actions = workspace.actions.associateBy { it.id }
         val messages = linkedMapOf<String, MutableSet<String>>()
+        workspace.records.forEach { record ->
+            record.bindings.filter { it.missingFromCatalog }.forEach { binding ->
+                val label = MusicProviders.label(binding.playlist.providerId)
+                messages.getOrPut(record.id) { linkedSetOf() }.add("$label：已从平台歌单列表移除")
+            }
+        }
         workspace.errors.forEach { (key, raw) ->
             workspace.records.forEach recordLoop@{ record ->
                 val binding = record.bindings.firstOrNull { it.playlist.key == key || it.playlist.key == actions[key]?.playlistKey }
                 val searchProvider = record.bindings.firstOrNull {
                     key == "search:${record.id}:${it.playlist.providerId}"
                 }?.playlist?.providerId
-                val provider = binding?.playlist?.providerId ?: searchProvider?.takeIf { source ->
-                    !record.singleRemote && record.bindings.any { it.playlist.providerId == source }
-                }
+                val provider = binding?.playlist?.providerId ?: searchProvider
                 val operation = when {
-                    actions[key] != null && binding != null -> "收藏同步"
+                    actions[key] != null && binding != null -> "歌单同步"
                     binding != null -> "曲目读取"
                     provider != null -> "歌曲匹配"
                     else -> return@recordLoop
@@ -1682,6 +2038,8 @@ class UnifiedMusicLibrary(
             "source" to providerId,
             "errorType" to failure.javaClass.simpleName,
             "category" to visibleErrorMessage(failure.message.orEmpty()),
+            // The class name is obfuscated in release builds; keep the provider's own message.
+            "detail" to failure.message.orEmpty().take(160),
         ))
     }
 
@@ -1786,6 +2144,7 @@ class UnifiedMusicLibrary(
 
     private fun encodeBinding(binding: Binding): JSONObject = JSONObject().apply {
         put("playlist", encodePlaylist(binding.playlist)); put("confirmed", binding.confirmed)
+        if (binding.missingFromCatalog) put("missingFromCatalog", true)
         put("memberships", JSONObject(binding.memberships as Map<*, *>))
         put("tracks", JSONArray().also { array -> binding.tracks.forEach { array.put(NativeTrackJson.encode(it)) } })
     }
@@ -1800,7 +2159,8 @@ class UnifiedMusicLibrary(
             item.optJSONObject("memberships")?.let { values ->
                 values.keys().forEach { key -> if (values.opt(key) is Boolean) memberships[key] = values.getBoolean(key) }
             }
-            add(Binding(playlist, tracks, item.optBoolean("confirmed"), memberships))
+            add(Binding(playlist, tracks, item.optBoolean("confirmed"), memberships,
+                missingFromCatalog = item.optBoolean("missingFromCatalog")))
         }
     }
 
@@ -1854,6 +2214,7 @@ class UnifiedMusicLibrary(
         put("source", encodeSource(action.source))
         put("attempted", action.attempted); put("acknowledged", action.acknowledged)
         action.track?.let { put("track", NativeTrackJson.encode(it)) }
+        action.favoriteRequestedAtMs?.let { put("favoriteRequestedAtMs", it) }
     }
 
     private fun decodeActions(array: JSONArray?): List<WriteIntent> = buildList {
@@ -1868,7 +2229,8 @@ class UnifiedMusicLibrary(
             val source = item.optJSONObject("source")?.let(::decodeSource) ?: continue
             add(WriteIntent(id, provider, account, remote, key, source, item.optBoolean("desired"), item.optBoolean("favorites"),
                 item.optJSONObject("track")?.let(NativeTrackJson::decode),
-                item.optBoolean("attempted", true), item.optBoolean("acknowledged")))
+                item.optBoolean("attempted", true), item.optBoolean("acknowledged"),
+                item.optLong("favoriteRequestedAtMs").takeIf { it > 0L }))
         }
     }
 
@@ -1876,6 +2238,7 @@ class UnifiedMusicLibrary(
         put("id", intent.id); put("targetPlaylistKey", intent.targetPlaylistKey)
         put("providerId", intent.providerId); put("accountId", intent.accountId)
         put("track", NativeTrackJson.encode(intent.track))
+        intent.requestedAtMs?.let { put("requestedAtMs", it) }
     }
 
     private fun decodeFavoriteIntents(array: JSONArray?): List<FavoriteIntent> = buildList {
@@ -1887,7 +2250,7 @@ class UnifiedMusicLibrary(
             val provider = item.optString("providerId").takeIf { it.isNotBlank() } ?: continue
             val account = item.optString("accountId").takeIf { it.isNotBlank() } ?: continue
             val track = item.optJSONObject("track")?.let(NativeTrackJson::decode) ?: continue
-            add(FavoriteIntent(id, key, provider, account, track))
+            add(FavoriteIntent(id, key, provider, account, track, item.optLong("requestedAtMs").takeIf { it > 0L }))
         }
     }
 
@@ -1958,7 +2321,13 @@ class UnifiedMusicLibrary(
     private class CatalogFailure(val providerId: String, val message: String) : CatalogOutcome()
     private class CatalogCancelled(val cause: CancellationException) : CatalogOutcome()
     private object CatalogChanged : CatalogOutcome()
-    private class RefreshRequest(val accountKey: String, val deferred: Deferred<Unit>)
+    private class RefreshRequest(val accountKey: String, val deferred: Deferred<Boolean>)
+    private data class PlaylistRequestKey(val accountKey: String, val epoch: Long, val playlistId: String)
+    private class PlaylistRequest(
+        val deferred: Deferred<Unit>, var force: Boolean,
+        var reusedCache: Boolean = false, var checkingCache: Boolean = !force,
+        var replacement: PlaylistRequest? = null,
+    )
     private class AutomaticPair(val target: Binding, val track: NativeTrack)
     private class AutomaticSlice(val more: Boolean, val waitMs: Long = 0L)
     private class Disk(val workspaces: MutableMap<String, Workspace> = linkedMapOf())
@@ -1990,6 +2359,8 @@ class UnifiedMusicLibrary(
     private class Binding(
         var playlist: MusicPlaylist, val tracks: MutableList<NativeTrack> = mutableListOf(), var confirmed: Boolean = false,
         val memberships: MutableMap<String, Boolean> = mutableMapOf(),
+        var lastReadEpoch: Long = -1L, var lastReadAtMillis: Long = 0L,
+        var missingFromCatalog: Boolean = false,
     )
     private class MatchIntent(
         val id: String, val lookupKey: String, val playlistId: String, val targetPlaylistKey: String,
@@ -1999,6 +2370,7 @@ class UnifiedMusicLibrary(
         val id: String, val providerId: String, val accountId: String, val remotePlaylistId: String,
         val playlistKey: String, val source: MusicSourceRef, val desired: Boolean, val favorites: Boolean,
         val track: NativeTrack? = null, var attempted: Boolean = false, var acknowledged: Boolean = false,
+        val favoriteRequestedAtMs: Long? = null,
     )
     private class FavoriteIntent(
         val id: String,
@@ -2006,6 +2378,7 @@ class UnifiedMusicLibrary(
         val providerId: String,
         val accountId: String,
         val track: NativeTrack,
+        val requestedAtMs: Long? = null,
     )
     private class CreateIntent(
         val id: String, val name: String, val providerIds: MutableList<String>, val started: MutableSet<String> = mutableSetOf(),
@@ -2031,9 +2404,14 @@ class UnifiedMusicLibrary(
         const val AUTO_RETRY_MAX_MS = 60_000L
         const val MAX_AUTO_RETRY_EXPONENT = 4
         const val AUTO_ACCOUNT_RESUME_DELAY_MS = 50L
+        const val CATALOG_REFRESH_INTERVAL_MS = 10L * 60_000L
+        const val PLAYLIST_REFRESH_INTERVAL_MS = 10L * 60_000L
         const val AUTO_ERROR_KEY = "automatic"
         const val MAX_PAGES = 1_000
         const val MAX_DURATION_DELTA_MS = 2_000L
+        const val EXPLICIT_DURATION_DELTA_MS = 10_000L
+        val ALBUM_EDITION_SUFFIX = Regex("\\s*[（(\\[【][^）)\\]】]*[）)\\]】]\\s*$")
+        val COMPILATION_ALBUM = Regex("精选|合辑|合集|经典|金曲|全纪录|音乐盒|演唱会|best|greatest|hits|collection|anthology|\\d\\s*cd|live", RegexOption.IGNORE_CASE)
         const val MAX_MATCH_CANDIDATES = 12
         const val FAVORITE_RETRY_LOOKUP_LIMIT = 1
     }

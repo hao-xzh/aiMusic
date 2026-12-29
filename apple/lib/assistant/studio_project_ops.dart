@@ -97,6 +97,10 @@ String _studioCanonical(Object? value) => jsonEncode(_studioSorted(value));
 Json _studioCopy(Json value) => jsonDecode(jsonEncode(value)) as Json;
 String _studioNow() => DateTime.now().toUtc().toIso8601String();
 
+// Convert native paths only. Project references must already be relative POSIX paths.
+String _studioPosixPath(String path) =>
+    Platform.isWindows ? path.replaceAll('\\', '/') : path;
+
 String _studioRelative(Object? input) {
   final value = _studioText(input, 'path');
   if (value.contains('\\') ||

@@ -41,21 +41,23 @@ internal class NetEaseCloudLibrary(private val repository: PipoRepository) {
 
     suspend fun playbackCandidates(track: NativeTrack): List<NativeTrack> = tracks().filter { candidate ->
         // Metadata matching is used only for this playback fallback, never saved as a recording link.
-        val source = track.copy(title = cleanTitle(track.title))
-        val target = candidate.copy(title = cleanTitle(candidate.title))
-        source.artist.isNotBlank() && source.artist != "Unknown artist" &&
-            target.artist.isNotBlank() && target.artist != "Unknown artist" &&
-            RecordingMatcher.compare(source, target) in setOf(
-                RecordingMatcher.Match.SAME_SOURCE, RecordingMatcher.Match.CONFIRMED, RecordingMatcher.Match.POSSIBLE,
-            ) && SearchVersionPolicy.accepts(target, "${source.title} (${source.album})")
+        RecordingMatcher.isPlaybackFallback(
+            track.forCloudComparison(),
+            candidate.forCloudComparison(),
+        )
     }
 
-    private fun cleanTitle(value: String): String = value.replace(AUDIO_EXTENSION, "")
     private fun searchKey(value: String): String = RecordingMatcher.normalize(value)
         .replace(SEARCH_SEPARATORS, "")
 
     private companion object {
-        val AUDIO_EXTENSION = Regex("\\.(?:mp3|flac|wav|m4a|aac|ogg|ape|aiff|alac)$", RegexOption.IGNORE_CASE)
         val SEARCH_SEPARATORS = Regex("[\\p{P}\\p{S}\\s]+")
     }
+}
+
+private val AUDIO_EXTENSION = Regex("\\.(?:mp3|flac|wav|m4a|aac|ogg|ape|aiff|alac)$", RegexOption.IGNORE_CASE)
+
+internal fun NativeTrack.forCloudComparison(): NativeTrack {
+    val clean = title.replace(AUDIO_EXTENSION, "")
+    return if (clean == title) this else copy(title = clean)
 }

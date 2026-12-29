@@ -34,6 +34,7 @@ class _Settings extends StatefulWidget {
 
 class _SettingsState extends State<_Settings> {
   Json? _cache;
+  int _cacheRequest = 0;
   String _aiStatus = '未配置';
   String? _reply;
   bool _busy = false;
@@ -52,7 +53,10 @@ class _SettingsState extends State<_Settings> {
   void _visibility() {
     final wasVisible = _foreground;
     _foreground = app.page == PageId.settings;
-    if (!wasVisible && _foreground) unawaited(_loadAiStatus());
+    if (!wasVisible && _foreground) {
+      unawaited(_loadAiStatus());
+      unawaited(_loadCache());
+    }
   }
 
   @override
@@ -102,15 +106,15 @@ class _SettingsState extends State<_Settings> {
   }
 
   Future<void> _loadCache({bool report = true}) async {
+    final request = ++_cacheRequest;
     try {
       final stats = await app.cacheStats();
-      if (mounted) setState(() => _cache = stats);
+      if (!mounted || request != _cacheRequest) return;
+      setState(() => _cache = stats);
     } catch (_) {
-      if (report) {
-        if (mounted) setState(() => _reply = '缓存占用读取失败');
-      } else {
-        rethrow;
-      }
+      if (!mounted || request != _cacheRequest) return;
+      if (!report) rethrow;
+      setState(() => _reply = '缓存占用读取失败');
     }
   }
 
@@ -248,7 +252,9 @@ class _SettingsState extends State<_Settings> {
       '允许与其他应用同时播放',
       'allowConcurrentPlayback',
       false,
-      subtitle: '开启后，其他应用发声时 Pipo 不会暂停或降低音量；来电、闹钟或断开耳机时仍会暂停',
+      subtitle: defaultTargetPlatform == TargetPlatform.android
+          ? '开启后，其他应用发声时 Pipo 不会主动暂停或降低音量。录音、来电、闹钟或断开耳机时仍会暂停'
+          : '开启后，其他应用发声时 Pipo 不会暂停或降低音量。来电、闹钟或断开耳机时仍会暂停',
     ),
     _preferenceToggle(
       '空间音频（杜比全景声）',
@@ -398,7 +404,7 @@ class _SettingsState extends State<_Settings> {
     Padding(
       padding: EdgeInsets.only(top: _desktopEntry ? 12 : 0, bottom: 8),
       child: Text(
-        _desktopEntry ? '音乐偏好会同步到口味库，用于首页推荐、AI 选歌和自动续歌' : 'Pipo 选歌和聊天时会参考这些信息',
+        isDesktop ? '音乐偏好会同步到口味库，用于首页推荐、AI 选歌和自动续歌' : 'Pipo 选歌和聊天时会参考这些信息',
         style: TextStyle(color: _entryMuted, fontSize: 13),
       ),
     ),
@@ -492,7 +498,7 @@ class _SettingsState extends State<_Settings> {
   @override
   Widget build(BuildContext context) => _EntrySurface(
     title: '设置',
-    hasNavigation: defaultTargetPlatform == TargetPlatform.macOS,
+    hasNavigation: _desktopEntry,
     coverSource: app.playlists.firstOrNull?.cover,
     onBack: app.back,
     body: LayoutBuilder(
@@ -607,9 +613,8 @@ class _UserFactsState extends State<_UserFacts> with WidgetsBindingObserver {
     final app = widget.app;
     _saving = true;
     try {
-      while (_timer == null &&
-          _pending != null &&
-          entryFactsPreferenceKey(app) == _key) {
+      // A pending edit belongs to the account pair that opened this field.
+      while (_timer == null && _pending != null) {
         final text = _pending!;
         _pending = null;
         try {
@@ -649,13 +654,12 @@ class _UserFactsState extends State<_UserFacts> with WidgetsBindingObserver {
       ),
       Padding(
         padding: const EdgeInsets.only(top: 8),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        child: Wrap(
+          alignment: WrapAlignment.end,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
           children: [
-            if (_failed) ...[
-              _entryAction('保存失败，重试', _flush),
-              const SizedBox(width: 8),
-            ],
+            if (_failed) _entryAction('保存失败，重试', _flush),
             _entryHint('${_controller.text.characters.length} / $_maxLength'),
           ],
         ),

@@ -10,9 +10,11 @@ import app.pipo.nativeapp.data.MusicProviderException
 import app.pipo.nativeapp.data.PipoHttp
 import app.pipo.nativeapp.data.QrLoginStart
 import app.pipo.nativeapp.data.QrLoginStatus
+import app.pipo.nativeapp.data.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -57,10 +59,14 @@ class QqNativeTransport(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceLock = Mutex()
     private val credentialLock = Mutex()
+    private val accountRefreshLock = Mutex()
     private val sessionGeneration = AtomicLong(0)
     private val inFlightCalls = ConcurrentHashMap<Call, Long>()
     private val sessions = ConcurrentHashMap<String, QrSession>()
     private val _connection = MutableStateFlow(MusicProviderConnection(configured = true))
+    private var accountRevision = 0L
+    private var latestQrKey: String? = null
+    private var membershipJob: Job? = null
 
     val connection: StateFlow<MusicProviderConnection> = _connection.asStateFlow()
     val loginMethods: List<String> = listOf(CHANNEL_QQ, CHANNEL_WECHAT)
@@ -70,77 +76,118 @@ class QqNativeTransport(context: Context) {
     val encryptUin: String? get() = credential()?.encryptUin
     val loginType: Int? get() = credential()?.loginType
 
-    suspend fun refreshAccount() {
-        val capturedGeneration = sessionGeneration.get()
-        var credential = credential() ?: run {
+    suspend fun refreshAccount() = accountRefreshLock.withLock {
+        withContext(Dispatchers.IO) { restoreAccount() }
+    }
+
+    private suspend fun restoreAccount() {
+        val (capturedGeneration, capturedRevision, saved) = credentialLock.withLock {
+            Triple(sessionGeneration.get(), accountRevision, credential())
+        }
+        if (saved == null) {
             credentialLock.withLock {
-                if (capturedGeneration == sessionGeneration.get()) {
-                    _connection.value = MusicProviderConnection(configured = true)
+                if (capturedGeneration == sessionGeneration.get() && capturedRevision == accountRevision) {
+                    clearAccount()
                 }
             }
             return
         }
-        var profile: JSONObject
+        var verifiedCredential: QqCredential = saved
         try {
-            profile = loginProfile(credential, capturedGeneration)
-            val account = accountFrom(profile, credential).copy(
-                hasMusicSubscription = musicSubscription(credential, capturedGeneration),
-            )
-            credentialLock.withLock {
-                if (capturedGeneration != sessionGeneration.get()) return
-                _connection.value = MusicProviderConnection(configured = true, account = account)
+            val profile = try {
+                loginProfile(saved, capturedGeneration)
+            } catch (failure: MusicProviderException) {
+                if (failure.code != MusicProviderError.STALE_SESSION ||
+                    saved.loginType !in setOf(WECHAT_LOGIN_TYPE, QQ_WEB_LOGIN_TYPE)
+                ) throw failure
+
+                verifiedCredential = refreshCredential(saved, capturedGeneration)
+                if (verifiedCredential.accountId != saved.accountId) {
+                    throw providerError(MusicProviderError.STALE_SESSION, "QQ Music 已恢复的凭据与原账号不匹配")
+                }
+                loginProfile(verifiedCredential, capturedGeneration)
+            }
+            val account = accountFrom(profile, verifiedCredential)
+            credentialLock.withLock publish@ {
+                if (capturedGeneration != sessionGeneration.get() || capturedRevision != accountRevision) return@publish
+                if (verifiedCredential !== saved) store.saveCredential(verifiedCredential.values)
+                publishVerifiedAccount(account, verifiedCredential, capturedGeneration, retainMembership = true)
             }
         } catch (failure: MusicProviderException) {
-            if (failure.code == MusicProviderError.STALE_SESSION && credential.loginType in setOf(WECHAT_LOGIN_TYPE, QQ_WEB_LOGIN_TYPE)) {
-                credential = refreshCredential(credential, capturedGeneration)
-                profile = loginProfile(credential, capturedGeneration)
-                val account = accountFrom(profile, credential).copy(
-                    hasMusicSubscription = musicSubscription(credential, capturedGeneration),
-                )
-                credentialLock.withLock {
-                    if (capturedGeneration != sessionGeneration.get()) return
-                    store.saveCredential(credential.values)
-                    _connection.value = MusicProviderConnection(
-                        configured = true,
-                        account = account,
-                    )
+            val current = credentialLock.withLock {
+                if (capturedGeneration != sessionGeneration.get() || capturedRevision != accountRevision) false
+                else {
+                    clearAccount(failure.userMessage("QQ 音乐登录状态获取失败"))
+                    true
                 }
-                return
             }
+            if (current) throw failure
+        }
+    }
+
+    // All connection publication and membership invalidation is serialized by credentialLock.
+    private fun clearAccount(error: String? = null) {
+        accountRevision++
+        membershipJob?.cancel()
+        membershipJob = null
+        _connection.value = MusicProviderConnection(configured = true, error = error)
+    }
+
+    private fun publishVerifiedAccount(
+        account: MusicProviderAccount,
+        credential: QqCredential,
+        generation: Long,
+        retainMembership: Boolean = false,
+    ) {
+        val revision = ++accountRevision
+        val knownMembership = _connection.value.account
+            ?.takeIf { retainMembership && it.id == account.id }?.hasMusicSubscription
+        _connection.value = MusicProviderConnection(configured = true, account = account.copy(hasMusicSubscription = knownMembership))
+        membershipJob?.cancel()
+        membershipJob = scope.launch {
+            val membership = musicSubscription(credential, generation)
             credentialLock.withLock {
-                if (capturedGeneration == sessionGeneration.get()) {
-                    _connection.value = MusicProviderConnection(configured = true, error = failure.message)
-                }
+                if (generation != sessionGeneration.get() || revision != accountRevision) return@withLock
+                val current = _connection.value
+                val currentAccount = current.account?.takeIf { it.id == account.id } ?: return@withLock
+                _connection.value = current.copy(account = currentAccount.copy(hasMusicSubscription = membership))
             }
-            throw failure
         }
     }
 
     suspend fun startQr(channel: String): QrLoginStart {
         val normalized = channel.lowercase(Locale.US)
         require(normalized in loginMethods) { "Unsupported QQ login channel: $channel" }
-        removeExpiredSessions()
-        val generation = sessionGeneration.get()
+        val key = UUID.randomUUID().toString()
+        val generation = credentialLock.withLock {
+            removeExpiredSessions()
+            latestQrKey = key
+            sessionGeneration.get()
+        }
         // QIMEI 与 Android session 必须和后续 exchange/call 使用同一个持久 device context。
         ensureDeviceSession(forceSessionRefresh = true, expectedGeneration = generation)
-        val key = UUID.randomUUID().toString()
         val session = when (normalized) {
             CHANNEL_WECHAT -> startWechat(key, generation)
             CHANNEL_QQ -> startQq(key, generation)
             else -> error("unreachable")
         }
-        assertGeneration(generation)
-        sessions[key] = session
+        credentialLock.withLock {
+            if (generation != sessionGeneration.get() || key != latestQrKey) {
+                session.close()
+                throw providerError(MusicProviderError.STALE_SESSION, "二维码已失效，请刷新")
+            }
+            sessions[key] = session
+        }
         DiagnosticsLogStore.record("qq_login", "qr_ready", mapOf("channel" to normalized))
         return QrLoginStart(key = key, qrContent = session.content)
     }
 
     suspend fun checkQr(key: String): QrLoginStatus {
-        val session = sessions[key] ?: return QrLoginStatus(code = QR_EXPIRED, message = "二维码不存在或已过期")
+        val session = sessions[key] ?: return QrLoginStatus(code = QR_EXPIRED, message = "二维码已过期，请刷新")
         if (session.isExpired()) {
             DiagnosticsLogStore.record("qq_login", "qr_expired", mapOf("channel" to session.channel, "state" to session.state.name))
             cancelQr(key)
-            return QrLoginStatus(code = QR_EXPIRED, message = "二维码已过期")
+            return QrLoginStatus(code = QR_EXPIRED, message = "二维码已过期，请刷新")
         }
         if (session.channel == CHANNEL_WECHAT) advanceWechat(session) else advanceQq(session)
         return when (session.state) {
@@ -155,7 +202,7 @@ class QqNativeTransport(context: Context) {
     }
 
     suspend fun cancelQr(key: String) {
-        sessions.remove(key)?.close()
+        credentialLock.withLock { sessions.remove(key)?.close() }
     }
 
     suspend fun logout() {
@@ -166,9 +213,10 @@ class QqNativeTransport(context: Context) {
             }
             sessions.values.forEach { it.close() }
             sessions.clear()
+            latestQrKey = null
             val saved = credential()
             store.clearCredential()
-            _connection.value = MusicProviderConnection(configured = true)
+            clearAccount()
             generation to saved
         }
         if (current == null) return
@@ -277,7 +325,7 @@ class QqNativeTransport(context: Context) {
             if (failure.code != MusicProviderError.NETWORK) throw failure
             // A short-lived poll can resume after returning from QQ without losing the QR session.
             if (session.message == null) DiagnosticsLogStore.record("qq_login", "http_poll_interrupted")
-            session.message = "等待网络恢复，返回 PIPO 后会继续确认登录…"
+            session.message = "网络已断开，恢复后将继续登录…"
             return
         }
         if (session.message != null) DiagnosticsLogStore.record("qq_login", "http_poll_resumed")
@@ -291,8 +339,8 @@ class QqNativeTransport(context: Context) {
         }
         if (next != session.state) DiagnosticsLogStore.record("qq_login", "http_qr_state", mapOf("code" to status, "state" to next.name))
         session.state = next
-        if (status == 68) session.message = "已取消 QQ 登录，请刷新二维码后重试。"
-        if (status == 65) session.message = "QQ 二维码已过期，请刷新二维码。"
+        if (status == 68) session.message = "已取消登录，请刷新二维码后重试"
+        if (status == 65) session.message = "二维码已过期，请刷新"
     }
 
     private suspend fun exchangeQq(session: QrSession): QqCredential {
@@ -332,7 +380,7 @@ class QqNativeTransport(context: Context) {
                 session.state = QrState.AUTHORIZED
             }
             402, 403 -> {
-                session.message = "微信二维码已过期或被取消"
+                session.message = "二维码已过期或已取消，请刷新"
                 session.state = QrState.EXPIRED
             }
             else -> throw providerError(MusicProviderError.REMOTE, "微信返回未知二维码状态 ${match.groupValues[1]}")
@@ -361,15 +409,15 @@ class QqNativeTransport(context: Context) {
             DiagnosticsLogStore.record("qq_login", "exchange_ready", mapOf("channel" to session.channel))
             val profile = loginProfile(credential, session.generation)
             DiagnosticsLogStore.record("qq_login", "profile_ready", mapOf("channel" to session.channel))
-            val account = accountFrom(profile, credential).copy(
-                hasMusicSubscription = musicSubscription(credential, session.generation),
-            )
+            val account = accountFrom(profile, credential)
             credentialLock.withLock {
-                if (session.generation != sessionGeneration.get() || sessions[session.key] !== session) {
+                if (session.generation != sessionGeneration.get() || latestQrKey != session.key ||
+                    sessions[session.key] !== session || session.isExpired()
+                ) {
                     throw providerError(MusicProviderError.STALE_SESSION, "登录结果已失效")
                 }
                 store.saveCredential(credential.values)
-                _connection.value = MusicProviderConnection(configured = true, account = account)
+                publishVerifiedAccount(account, credential, session.generation)
                 session.nickname = account.nickname
                 session.state = QrState.CONFIRMED
             }
@@ -377,7 +425,7 @@ class QqNativeTransport(context: Context) {
             QrLoginStatus(QR_CONFIRMED, "登录成功", account.nickname)
         } catch (e: TimeoutCancellationException) {
             DiagnosticsLogStore.record("qq_login", "exchange_failed", mapOf("error_type" to "timeout"))
-            session.message = "连接 QQ 音乐超时，请刷新二维码后重试。"
+            session.message = "连接 QQ 音乐超时，请刷新二维码后重试"
             session.state = QrState.FAILED
             QrLoginStatus(QR_EXPIRED, session.message)
         } catch (e: CancellationException) {
@@ -389,7 +437,7 @@ class QqNativeTransport(context: Context) {
             QrLoginStatus(QR_EXPIRED, e.message)
         } catch (e: Exception) {
             DiagnosticsLogStore.record("qq_login", "exchange_failed", mapOf("error_type" to e.javaClass.simpleName))
-            session.message = "登录交换失败"
+            session.message = "登录失败，请刷新二维码后重试"
             session.state = QrState.FAILED
             QrLoginStatus(QR_EXPIRED, session.message)
         } finally {

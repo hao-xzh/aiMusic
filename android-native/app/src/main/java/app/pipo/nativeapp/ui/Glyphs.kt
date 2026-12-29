@@ -309,6 +309,28 @@ private val ProfileIconVector: ImageVector by lazy {
     }
 }
 
+// Lucide Users Round (0.293.0), styled with Pipo's 2.2-unit navigation stroke.
+private val ListenTogetherIconVector: ImageVector by lazy {
+    iconVector {
+        path(
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 2.2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(18f, 21f)
+            arcToRelative(8f, 8f, 0f, false, false, -16f, 0f)
+            moveTo(15f, 8f)
+            arcToRelative(5f, 5f, 0f, true, true, -10f, 0f)
+            arcToRelative(5f, 5f, 0f, true, true, 10f, 0f)
+            close()
+            moveTo(22f, 20f)
+            curveToRelative(0f, -3.37f, -2f, -6.5f, -4f, -8f)
+            arcToRelative(5f, 5f, 0f, false, false, -0.45f, -8.3f)
+        }
+    }
+}
+
 private val GearIconVector: ImageVector by lazy {
     iconVector {
         // 中心圆 <circle cx="12" cy="12" r="3" />
@@ -610,6 +632,15 @@ fun ProfileIcon(
     modifier: Modifier = Modifier.size(20.dp),
 ) {
     Icon(imageVector = ProfileIconVector, contentDescription = null, tint = color, modifier = modifier)
+}
+
+@Composable
+internal fun ListenTogetherGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(24.dp),
+    contentDescription: String? = null,
+) {
+    Icon(imageVector = ListenTogetherIconVector, contentDescription = contentDescription, tint = color, modifier = modifier)
 }
 
 @Composable

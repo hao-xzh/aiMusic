@@ -22,6 +22,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   final _cover = ValueNotifier<String>('');
   String? _printKey;
   bool _motion = false;
+  bool _visibleRoute = true;
+  Size? _viewport;
 
   @override
   void initState() {
@@ -32,9 +34,18 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _visibleRoute = _macPlayer || (ModalRoute.isCurrentOf(context) ?? true);
     _motion =
+        _visibleRoute &&
         !MediaQuery.disableAnimationsOf(context) &&
         TickerMode.valuesOf(context).enabled;
+    if (!_macPlayer) {
+      final size = MediaQuery.sizeOf(context);
+      if ((_viewport != null && _viewport != size) || !_motion) {
+        _progress.stop();
+      }
+      _viewport = size;
+    }
     _updateSpin();
   }
 
@@ -49,7 +60,16 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
 
   void _updateSpin() {
     final app = widget.app;
+    if (_awaitingJump && app.page != PageId.queue) {
+      _awaitingJump = false;
+      _operation++;
+      _waitingCover = null;
+    }
     final key = app.current?.key;
+    if (previewing.value != null && previewing.value != key) {
+      previewStart = null;
+      previewing.value = null;
+    }
     _cover.value = app.current?.cover ?? '';
     if (key != _printKey) {
       _printKey = key;
@@ -74,6 +94,35 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     }
   }
 
+  GlobalKey? liftedQueue;
+  final previewing = ValueNotifier<String?>(null);
+  Rect? previewStart;
+  double previewArc = _visibleDisc;
+
+  void beginPreview() {
+    final view = target.currentContext;
+    final artwork = view?.widget;
+    if (artwork is! _PlayingDisc) return;
+    previewStart = _queueOrigin(view);
+    if (previewStart == null) return;
+    previewArc = artwork.visible;
+    previewing.value = artwork.track.key;
+  }
+
+  WeakReference<BuildContext>? _dockView;
+  Rect? phoneDock;
+
+  void captureDock(BuildContext view) {
+    _dockView = WeakReference(view);
+    measureDock();
+  }
+
+  void measureDock() {
+    final view = _dockView?.target;
+    final frame = view != null && view.mounted ? _queueOrigin(view) : null;
+    phoneDock = frame == null ? null : _phoneGlassInset.deflateRect(frame);
+  }
+
   final target = GlobalKey(debugLabel: 'player artwork');
   final _moving = ValueNotifier<String?>(null);
   late final _progress = AnimationController(
@@ -86,6 +135,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   double _visible = _visibleDisc;
   Track? _incoming;
   int _operation = 0;
+  bool _awaitingJump = false;
   Track? _waitingCover;
   Track? _previousCover;
   double _previousAngle = 0;
@@ -102,7 +152,11 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     bool fromDisc = false,
   }) async {
     final next = app.queue.elementAtOrNull(index);
-    if (next == null || app.page != PageId.queue) return;
+    final identity = app.queueItemIdentity(index);
+    if (next == null || identity == null || app.page != PageId.queue) return;
+    bool isCurrentItem() =>
+        app.current?.key == next.key &&
+        app.queueItemIdentity(app.index) == identity;
     final changed = next.key != app.current?.key;
     final animate =
         changed &&
@@ -110,27 +164,37 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
         !origin.isEmpty &&
         !MediaQuery.disableAnimationsOf(context);
     final operation = ++_operation;
+    if (!_macPlayer && _moving.value != null) {
+      _progress.stop();
+      _clearFlight();
+    }
+    final viewport = _viewport;
     final previous = target.currentContext != null ? app.current : null;
     final angle = _spin.value * 2 * math.pi;
     _waitingCover = animate ? app.current : null;
+    _awaitingJump = true;
     try {
       if (index == app.index) {
-        if (!app.playing) await app.toggle();
+        if (!app.playing) await app.setPlaying(true);
       } else {
         await app.jump(index);
       }
     } finally {
-      if (operation == _operation) _waitingCover = null;
+      if (operation == _operation) {
+        _waitingCover = null;
+        _awaitingJump = false;
+      }
     }
     if (!mounted ||
         _operation != operation ||
         app.page != PageId.queue ||
         app.index != index ||
-        app.current?.key != next.key ||
+        !isCurrentItem() ||
         (changed && !app.externalPlayback && !app.playing && !app.loading)) {
       return;
     }
-    if (animate) {
+    final startFlight = animate && _viewport == viewport;
+    if (startFlight) {
       _progress.reset();
       _start = origin;
       _end = null;
@@ -140,10 +204,14 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       _fromDisc = fromDisc;
       _moving.value = next.key;
     }
-    app.go(PageId.player);
-    if (!animate) return;
+    if (_macPlayer) {
+      app.go(PageId.player);
+    } else {
+      _openPhonePlayer(app);
+    }
+    if (!startFlight) return;
     void stopIfStale() {
-      if (app.page != PageId.player || app.current?.key != next.key) {
+      if (app.page != PageId.player || !isCurrentItem()) {
         _progress.stop();
       }
     }
@@ -153,29 +221,50 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       // The player may already be underneath the queue, or may be inserted
       // here when the user entered from the dock. Read its actual layout.
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted || _operation != operation) return;
+      if (!mounted ||
+          _operation != operation ||
+          _viewport != viewport ||
+          (!_macPlayer && !_motion)) {
+        return;
+      }
       final view = target.currentContext;
       if (view == null || !view.mounted) return;
       final art = view.widget;
       if (art is! _PlayingDisc ||
           app.page != PageId.player ||
-          app.current?.key != next.key) {
+          !isCurrentItem()) {
         return;
       }
       _end = _queueOrigin(view);
       if (_end == null) return;
-      _visible = art.visible;
+      _visible = _macPlayer ? art.visible : 1;
       await _progress.forward().orCancel;
     } on TickerCanceled {
       // A newer selection or disposal took over the animation.
     } finally {
       app.removeListener(stopIfStale);
-      if (mounted && _operation == operation) {
-        _moving.value = null;
-        _previousCover = null;
-        _incoming = null;
-      }
+      if (mounted && _operation == operation) _clearFlight();
     }
+  }
+
+  void _clearFlight() {
+    _moving.value = null;
+    _previousCover = null;
+    _incoming = null;
+    _end = null;
+  }
+
+  void _openPhonePlayer(Pipo app, {bool lyrics = false}) {
+    final player = target.currentContext
+        ?.findAncestorStateOfType<_PlayerPageState>();
+    if (player != null && player.mounted) {
+      // The drawer covers the player. Resolve the new landing geometry before
+      // measuring, even if focus was still animating as the queue opened.
+      player._lyricEntrance?.cancel();
+      player._immersive = lyrics;
+      player._content.value = lyrics ? 1 : 0;
+    }
+    app.openQueuePlayer(showLyrics: lyrics);
   }
 
   Widget landing(Widget artwork, Track track) => ValueListenableBuilder(
@@ -217,6 +306,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     _cover.dispose();
     _spin.dispose();
     _progress.dispose();
+    previewing.dispose();
     _moving.dispose();
     super.dispose();
   }
@@ -227,7 +317,12 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     children: [
       ValueListenableBuilder(
         valueListenable: _cover,
-        child: DiscRotation(turns: _spin, child: widget.child),
+        child: DiscRotation(
+          turns: _spin,
+          child: _macPlayer
+              ? widget.child
+              : TickerMode(enabled: _visibleRoute, child: widget.child),
+        ),
         builder: (_, cover, navigator) => _ArtworkTone(
           cover: cover,
           glass: true,
@@ -278,7 +373,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
 }
 
 _DesktopQueueTransitionState? _queueTransition(BuildContext context) =>
-    _macPlayer
+    _macPlayer || phoneLayout(context)
     ? context.findAncestorStateOfType<_DesktopQueueTransitionState>()
     : null;
 

@@ -1,0 +1,266 @@
+{
+  "schema_version": 1,
+  "arguments": {
+    "open_project": {
+      "project_id": "new UUID if creating",
+      "name": "project name",
+      "sample_rate": "default 48000",
+      "channels": "1 or 2"
+    },
+    "apply_project_ops": {
+      "operations": "atomic array; see project_edit_operations and time_units. Requires project_id, expected_revision and operation_id in the tool request."
+    },
+    "apply_job_result": {
+      "job_id": "completed job from the same project and source revision"
+    },
+    "get_job": {
+      "job_id": "job UUID"
+    },
+    "cancel_job": {
+      "job_id": "job UUID"
+    },
+    "retry_job": {
+      "job_id": "job UUID",
+      "expected_attempt": "Recommended: the current retryable job's attempt from get_job; repeat the same value after a lost response to retrieve the next attempt without retrying it."
+    },
+    "import_audio": {
+      "path": "uploaded media/...",
+      "name": "optional original display name",
+      "track_id": "optional existing audio track",
+      "create_track": "boolean",
+      "start_tick": "default 0",
+      "reuse_existing": "default true; reuse exact file version and range. False explicitly recomputes/reimports. Cached results return requires_apply=false."
+    },
+    "get_waveform": {
+      "asset_id": "registered asset",
+      "bins": "1..4096",
+      "start_frame": "optional",
+      "frame_count": "optional"
+    },
+    "search_assets": {
+      "query": "name/tag/timbre substring",
+      "tags": "all required tags",
+      "favorite_only": "boolean",
+      "bpm_min": "optional",
+      "bpm_max": "optional",
+      "key": "optional",
+      "limit": "1..200; default 20",
+      "offset": "default 0; continue with returned next_offset",
+      "include_details": "default false; true for full metadata of the specifically queried assets"
+    },
+    "tag_assets": {
+      "asset_ids": "array",
+      "metadata": "tags/favorite/name/timbre/notes"
+    },
+    "preview_asset": {
+      "asset_id": "registered asset"
+    },
+    "remove_assets": {
+      "asset_ids": "unreferenced assets; preserves files for undo"
+    },
+    "analyze_audio": {
+      "asset_id": "registered asset",
+      "start_frame": "optional absolute source frame",
+      "frame_count": "optional",
+      "reuse_existing": "default true; reuse exact file version and range. False explicitly recomputes/reimports. Cached results return requires_apply=false."
+    },
+    "correct_analysis": {
+      "asset_id": "asset with applied analysis",
+      "corrections": "bpm/key/beats absolute source frames/sections {source_frame,label}"
+    },
+    "stretch_pitch": {
+      "asset_id": "registered audio",
+      "start_frame": "optional",
+      "frame_count": "optional",
+      "speed": "0.25..4; higher means shorter",
+      "pitch_semitones": "-24..24",
+      "preserve_formants": "default true",
+      "warp_markers": "optional [{source_frame,target_frame}] relative selected range, covering both endpoints"
+    },
+    "separate_stems": {
+      "asset_id": "audio",
+      "model_id": "locally registered Audio Separator model",
+      "start_frame": "optional",
+      "frame_count": "optional",
+      "reuse_existing": "default true; reuse exact file version and range. False explicitly recomputes/reimports. Cached results return requires_apply=false.",
+      "result": "aligned four stems; per-stem levels.timeline contains compact aligned arrays rms_dbfs/sample_peak_dbfs with start_frame, bin_frames and end_frame (<=120 bins) in separated-asset coordinates. Not perceptual confidence. Reused groups are already registered."
+    },
+    "edit_stems": {
+      "mode": "string: place|mix|replace; default place",
+      "asset_ids": "string[]: required for place; 1..16 distinct aligned assets from the same stem_group",
+      "start_tick": "integer: optional for place, 0..100000000; default 0",
+      "track_id": "string: required audio track ID for mix/replace",
+      "clip_id": "string: required clip ID within track_id for replace",
+      "asset_id": "string: required replacement asset ID for replace; same frame count as clip source_frame_count and same sample_rate as original asset",
+      "mute": "boolean: optional for mix",
+      "solo": "boolean: optional for mix",
+      "gain_db": "number: optional finite gain in dB for mix",
+      "pan": "number: optional -1..1 for mix; mix requires at least one of mute, solo, gain_db, pan"
+    },
+    "detect_slices": {
+      "asset_id": "audio",
+      "mode": "transient/beat/equal/manual/lyrics",
+      "start_frame": "optional",
+      "frame_count": "optional",
+      "parts": "equal slice count",
+      "markers": "manual/lyrics absolute source frames",
+      "snap_zero": "default true"
+    },
+    "edit_audio_clips": {
+      "track_id": "audio track",
+      "edits": "[{mode:add|update|remove,asset_id?,slice_id?,clip?,clip_id?,changes?,repeat?,gap_ticks?}]"
+    },
+    "repair_audio": {
+      "asset_id": "string: required registered audio asset ID",
+      "start_frame": "integer: optional absolute source frame, 0..asset.frames-1; default 0",
+      "frame_count": "integer: optional 1..asset.frames-start_frame; default remaining frames",
+      "operations": "string[]: nonempty array of remove_dc|dehum|declick|denoise|deess|silence_gate; default [\"remove_dc\"]; not a string or object array",
+      "hum_hz": "number: 40..70; default 50; used by dehum",
+      "noise_reduction": "number: 0..1; default 0.5; used by denoise",
+      "deess_threshold_db": "number: -60..0; default -24; used by deess",
+      "gate_threshold_db": "number: -90..-10; default -55; used by silence_gate"
+    },
+    "set_fx_chain": {
+      "track_id": "track",
+      "fx": "[{id,kind,params,bypass?,mix?,sidechain_track_id?}]; see effects for actual supported kind and parameters. Frequency max/default is capped at project sample_rate * sample_rate_ceiling. No desktop plug-ins. sidechain_track_id is only valid for sidechain_compressor."
+    },
+    "write_automation": {
+      "track_id": "track",
+      "automation": "[{target:gain_db|gain_linear|pan|fx.<id>.<parameter>,points:[{tick OR frame,value,curve:linear|step|smooth|equal_power}]}]; one coordinate unit per lane, strictly increasing. frame is absolute project PCM frame. equal_power only for gain_linear (0..4), uses smooth complementary power interpolation; gain_linear multiplies track gain_db and is mutually exclusive with gain_db automation."
+    },
+    "set_routing": {
+      "track_id": "track",
+      "output": "master or track id",
+      "sends": "[{target_track_id,gain_db}]"
+    },
+    "render_song": {
+      "start_tick": "default 0",
+      "end_tick": "default song end",
+      "tail_seconds": "0..30 default 2",
+      "track_ids": "optional solo subset",
+      "include_stems": "boolean"
+    },
+    "render_preview": {
+      "start_tick": "range start",
+      "end_tick": "range end",
+      "track_ids": "optional solo subset",
+      "tail_seconds": "0..30"
+    },
+    "freeze_track": {
+      "track_id": "target",
+      "unfreeze": "boolean default false",
+      "tail_seconds": "0..30"
+    },
+    "measure_audio": {
+      "asset_id": "registered audio OR path",
+      "path": "renders/...wav",
+      "start_frame": "optional",
+      "frame_count": "optional",
+      "result": "integrated/true peak/silence plus level_timeline aligned arrays end_frames, momentary_lufs, short_term_lufs in absolute source coordinates; select a short range for detailed seam diagnosis."
+    },
+    "normalize_master": {
+      "asset_id": "audio OR path",
+      "path": "renders/...wav",
+      "target_lufs": "required -70..-5",
+      "target_true_peak_dbtp": "required -9..0",
+      "target_lra_lu": "required 1..50",
+      "sample_rate": "8000..192000",
+      "bit_depth": "16/24",
+      "dither": "none/rectangular/triangular/triangular_hp",
+      "prefer_linear": "boolean"
+    },
+    "compare_versions": {
+      "asset_ids": "2..4 same-format versions",
+      "start_frame": "optional",
+      "frame_count": "optional common range"
+    },
+    "restore_project": {
+      "path": "uploaded media/...zip; target project must be empty with matching rate/channels"
+    },
+    "export_deliverables": {
+      "include_stems": "boolean default false; opt in only when separate aligned track files are requested",
+      "include_archive": "boolean default false; opt in only when an editable project ZIP is requested",
+      "mastering": "optional normalize_master targets",
+      "variant_track_ids": "optional {vocals:[ids],instrumental:[ids]}",
+      "start_tick/end_tick/tail_seconds": "render range"
+    },
+    "analyze_render_audio": {
+      "asset_id": "real render",
+      "focus": "optional analysis focus; Android executes local metering only and does not upload audio",
+      "start_frame": "optional; focus on seam with surrounding context",
+      "frame_count": "optional; level_timeline exposes 400ms momentary and 3s short-term LUFS, max 240 sampled positions"
+    },
+    "arrange_stem_handoff": {
+      "handoff_id": "omit for new; use returned UUID to update the same eight tracks without re-separating or duplicating them",
+      "start_tick": "output timeline start; default 0",
+      "duration_ms": "100..300000; entire shared stem excerpt, including context before/after the individual fades",
+      "outgoing/incoming": "{stem_group: applied separate_stems group, source_start_frame: offset within separated files (default 0), gain_db: source level -24..12 (default 0)}; both groups must cover the duration and match project rate/channels",
+      "handoffs": "object with all four keys vocals/drums/bass/other; each value {start_ms,end_ms,curve?:equal_power|smooth|linear,outgoing_trim_db?:-6..6,incoming_trim_db?:-6..6,settle_end_ms?}. All times are relative to the excerpt; end-start >=20ms. AI chooses every window; no fixed order. Use same windows for linked vocals/other when appropriate. Nonzero incoming_trim_db requires settle_end_ms>end_ms, returning to original source balance by that time.",
+      "result": "proposed_operations, handoff_id, per-stem track IDs, actual stage frames and render_range. Apply once, then pass start_tick/end_tick/track_ids from render_range to render_preview. Original playback speed/pitch unchanged; existing unrelated tracks are not modified."
+    },
+    "get_studio_capabilities": {
+      "tool_names": "optional up to 6 exact tools; omit for compact capability index",
+      "effect_names": "optional up to 4 effect kinds when querying set_fx_chain"
+    },
+    "list_projects": {
+      "query": "optional project name substring",
+      "offset": "default 0",
+      "limit": "1..50; default 20 in Agent"
+    },
+    "read_project": {
+      "section": "overview (Agent default), tracks, assets, tempo_map, sections or metadata",
+      "ids": "optional exact track/asset IDs within section",
+      "query": "optional name/label substring",
+      "offset": "default 0",
+      "limit": "1..50; default 20",
+      "include_details": "default false; true for exact full rows of specified IDs needed for an edit"
+    },
+    "list_jobs": {
+      "state": "optional stored job state filter",
+      "offset": "default 0",
+      "limit": "1..50; default 20 in Agent",
+      "details": "summary only; get_job(job_id) returns actual result and artifact availability"
+    }
+  },
+  "project_edit_operations": {
+    "format": "Each array item is {type: operation name, ...listed fields}; ? means optional. A batch is atomic.",
+    "ids": "Nonempty, unique within the containing list. Direct add/register may omit id to generate one; nested entities need id. Updates cannot change id.",
+    "operations": {
+      "add_track": "{track: Track}",
+      "update_track": "{track_id, changes: partial Track}",
+      "remove_track": "{track_id}",
+      "add_clip": "{track_id, clip: Clip}",
+      "update_clip": "{track_id, clip_id, changes: partial Clip}",
+      "remove_clip": "{track_id, clip_id}",
+      "remove_note": "{track_id, note_id}",
+      "register_asset": "{asset: Asset}",
+      "update_asset": "{asset_id, changes: {name?, metadata?}} (at least one)",
+      "remove_asset": "{asset_id} (result cannot contain dangling clip references)",
+      "set_track_routing": "{track_id, output?, sends?} (at least one)",
+      "set_track_fx": "{track_id, fx}",
+      "set_track_automation": "{track_id, automation}",
+      "set_tempo_map": "{tempo_map}",
+      "set_sections": "{sections}",
+      "set_project_metadata": "{metadata}"
+    },
+    "fields": {
+      "Track": "id?, name?, kind? (audio/bus), clips?:Clip[], gain_db?, pan?, mute?/solo?/locked?, output?, sends?, fx?, automation?",
+      "Clip": "id?, asset_id (registered), length_ticks, start_tick? (0), source_start_frame? (0), source_frame_count? (remaining frames; >=1), playback_rate? (>0), pitch_semitones?, gain_db?, fade_in_ms?, fade_out_ms?, reverse? (bool)",
+      "Asset": "id?, path (data-root-relative), sample_rate and channels (positive integers), frames (integer >=0), metadata? (object)",
+      "tempo_map": "Whole array [{tick, bpm (>0), numerator? (positive integer), denominator? (power of two)}]; starts at tick 0, ticks strictly increase; meter defaults to 4/4.",
+      "sections": "Whole array [{start_tick, length_ticks?}]. Additional JSON fields are preserved.",
+      "metadata": "JSON object. set_project_metadata replaces the whole object.",
+      "output/sends": "output: master or a track ID; sends: [{target_track_id, gain_db?}]. Targets must exist and routing cannot cycle.",
+      "track_values": "fx and automation are object arrays; dedicated operations replace the whole field. Legacy MIDI data is read-only except mute/removal."
+    },
+    "locked_tracks": "Edits to locked tracks are rejected except update_track with exactly {locked: false} in changes."
+  },
+  "time_units": {
+    "ticks_per_quarter_note": 960,
+    "ticks": "Project timeline under tempo_map. tick/start_tick are integers >=0; length_ticks is a duration >=1.",
+    "source_frames": "Absolute PCM frames at the asset's own sample_rate. [source_start_frame, source_start_frame + source_frame_count) must stay inside the asset.",
+    "project_frames": "Timeline PCM frames at the project's sample_rate, using tempo_map to convert ticks.",
+    "milliseconds": "fade_in_ms and fade_out_ms are nonnegative durations.",
+    "automation_frames": "Gain/FX automation can use frame instead of tick; absolute PCM frames at project sample_rate, independent of tempo_map."
+  }
+}

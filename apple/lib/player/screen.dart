@@ -35,6 +35,7 @@ class _PlayerPageState extends State<PlayerPage>
   late final AnimationController _content = AnimationController(vsync: this);
   Timer? _lyricEntrance;
   Animation<double>? _routeAnimation;
+  Animation<double>? _coveringRoute;
   bool _listeningVisible = false, _listeningReportScheduled = false;
   bool? _reportedListeningVisible;
   bool _immersive = false, _loadingLyrics = false;
@@ -55,6 +56,7 @@ class _PlayerPageState extends State<PlayerPage>
   bool get _translated => _app.pref('lyricTranslation', false);
   bool get _hdrRouteReady =>
       _app.page == PageId.player &&
+      (_coveringRoute?.isDismissed ?? true) &&
       (_routeAnimation?.status.isCompleted ?? true);
 
   void _refreshSurface(AnimationStatus _) {
@@ -79,11 +81,22 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final animation = ModalRoute.of(context)?.animation;
+    final route = ModalRoute.of(context);
+    final animation = route?.animation;
     if (_routeAnimation != animation) {
       _routeAnimation?.removeStatusListener(_refreshSurface);
       _routeAnimation = animation;
       _routeAnimation?.addStatusListener(_refreshSurface);
+    }
+    // A native HDR surface sits above Flutter's Hero overlay. Keep it off
+    // until the incoming disc has landed on the turntable.
+    final covering = _macPlayer || phoneLayout(context)
+        ? route?.secondaryAnimation
+        : null;
+    if (_coveringRoute != covering) {
+      _coveringRoute?.removeStatusListener(_refreshSurface);
+      _coveringRoute = covering;
+      _coveringRoute?.addStatusListener(_refreshSurface);
     }
     _updateArtwork();
   }
@@ -110,7 +123,9 @@ class _PlayerPageState extends State<PlayerPage>
     _lyricTrackKey = track?.key;
     _lyricVersion = version;
     if (changedTrack) _lyrics = const [];
-    _loadingLyrics = track != null && _lyrics.isEmpty;
+    // The previous revision can stay on screen while the new one loads, but
+    // it must not become the clock's document for the new revision.
+    _loadingLyrics = track != null;
     final request = ++_lyricRequest;
     if (track != null) unawaited(_fetchLyrics(track, _app, request));
   }
@@ -149,12 +164,12 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     final cached = _artworkSamples[source]?.pixels;
-    if (_macPlayer && cached != null) {
+    if ((_macPlayer || phoneLayout(context)) && cached != null) {
       _sample = cached;
       return;
     }
     final image = coverProvider(source);
-    final sampleImage = _macPlayer
+    final sampleImage = _macPlayer || phoneLayout(context)
         ? ResizeImage.resizeIfNeeded(128, null, image)
         : image;
     _stream = sampleImage.resolve(createLocalImageConfiguration(context));
@@ -248,6 +263,7 @@ class _PlayerPageState extends State<PlayerPage>
     _removeImageListener();
     _lyricEntrance?.cancel();
     _routeAnimation?.removeStatusListener(_refreshSurface);
+    _coveringRoute?.removeStatusListener(_refreshSurface);
     _content.dispose();
     final report = widget.onListeningVisible;
     if (report != null) {
@@ -259,16 +275,6 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   Widget build(BuildContext context) {
     final currentRoute = ModalRoute.isCurrentOf(context) ?? true;
-    final mac = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-    final display = View.of(context).display;
-    final shortestDisplaySide =
-        display.size.shortestSide / display.devicePixelRatio;
-    final showReturnPortrait =
-        currentRoute &&
-        !kIsWeb &&
-        defaultTargetPlatform == TargetPlatform.iOS &&
-        MediaQuery.orientationOf(context) == Orientation.landscape &&
-        shortestDisplaySide < 600;
     return Material(
       color: _coverBase,
       child: LayoutBuilder(
@@ -279,7 +285,24 @@ class _PlayerPageState extends State<PlayerPage>
             return const SizedBox.shrink();
           }
           _startPlayerMode();
-          if (mac) {
+          if (phoneLayout(context)) {
+            final showReturnPortrait =
+                currentRoute &&
+                !kIsWeb &&
+                defaultTargetPlatform == TargetPlatform.iOS &&
+                MediaQuery.orientationOf(context) == Orientation.landscape;
+            _reportListeningVisibility(
+              currentRoute && _hdrRouteReady && !_immersive && width <= height,
+            );
+            return PopScope<void>(
+              canPop: !_immersive,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop && _immersive) _setLyrics(false);
+              },
+              child: _phoneStage(width, height, showReturnPortrait),
+            );
+          }
+          if (_macPlayer) {
             _reportListeningVisibility(false);
             return PopScope<void>(
               canPop: !_immersive,
@@ -297,9 +320,6 @@ class _PlayerPageState extends State<PlayerPage>
             currentRoute && _hdrRouteReady && !horizontal && !_immersive,
           );
           final aspect = horizontal ? extent / height : width / extent;
-          final returnInk = showReturnPortrait
-              ? _landscapeBackInk(extent, height)
-              : null;
           return TweenAnimationBuilder<_CoverPalette>(
             tween: _PaletteTween(_colorFor(aspect, horizontal)),
             duration: _coverFade,
@@ -335,7 +355,7 @@ class _PlayerPageState extends State<PlayerPage>
                         )
                       else
                         _portrait(palette, width, height),
-                      _toolbar(horizontal, extent, returnInk),
+                      _toolbar(horizontal, extent),
                       if (!horizontal &&
                           !_immersive &&
                           _app.page == PageId.player)
@@ -427,49 +447,7 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  Color _landscapeBackInk(double width, double height) {
-    final sample = _sample;
-    if (sample == null) return Colors.white;
-    final padding = MediaQuery.paddingOf(context);
-    final rtl = Directionality.of(context) == TextDirection.rtl;
-    final fromStart = ((rtl ? padding.right : padding.left) + 34) / width;
-    final centerX = rtl ? 1 - fromStart : fromStart;
-    final centerY = (padding.top + 24) / height;
-    final cropWidth = math.min(1.0, width / height / sample.aspect);
-    final cropHeight = math.min(1.0, sample.aspect * height / width);
-    var red = 0, green = 0, blue = 0, total = 0;
-    for (var dy = -2; dy <= 2; dy++) {
-      for (var dx = -2; dx <= 2; dx++) {
-        final x =
-            ((.5 + (centerX + dx * 6 / width - .5) * cropWidth) * sample.width)
-                .floor()
-                .clamp(0, sample.width - 1);
-        final y =
-            ((.5 + (centerY + dy * 6 / height - .5) * cropHeight) *
-                    sample.height)
-                .floor()
-                .clamp(0, sample.height - 1);
-        final offset = (y * sample.width + x) * 4;
-        final alpha = sample.bytes.getUint8(offset + 3);
-        if (alpha < 32) continue;
-        final weight = (3 - dx.abs()) * (3 - dy.abs()) * alpha;
-        red += sample.bytes.getUint8(offset) * weight;
-        green += sample.bytes.getUint8(offset + 1) * weight;
-        blue += sample.bytes.getUint8(offset + 2) * weight;
-        total += weight;
-      }
-    }
-    if (total == 0) return Colors.white;
-    final local = Color.fromARGB(
-      255,
-      red ~/ total,
-      green ~/ total,
-      blue ~/ total,
-    );
-    return local.computeLuminance() >= .179 ? Colors.black : Colors.white;
-  }
-
-  Widget _toolbar(bool horizontal, double extent, Color? returnInk) {
+  Widget _toolbar(bool horizontal, double extent) {
     return Positioned(
       top: 0,
       left: 0,
@@ -488,30 +466,18 @@ class _PlayerPageState extends State<PlayerPage>
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  if (returnInk != null)
-                    _PlayerButton(
-                      '返回竖屏',
-                      () {
-                        _setLyrics(false);
-                        unawaited(_app.returnToPortrait());
-                      },
-                      color: returnInk,
-                      icon: Icons.arrow_back_rounded,
-                    )
-                  else ...[
-                    _coverButton(
-                      _immersive ? '返回播放页' : '收起播放器',
-                      _Glyph.down,
-                      _collapse,
-                      28,
-                    ),
-                    _coverButton(
-                      '设置',
-                      _Glyph.gear,
-                      () => _app.go(PageId.settings),
-                      22,
-                    ),
-                  ],
+                  _coverButton(
+                    _immersive ? '返回播放页' : '收起播放器',
+                    _Glyph.down,
+                    _collapse,
+                    28,
+                  ),
+                  _coverButton(
+                    '设置',
+                    _Glyph.gear,
+                    () => _app.go(PageId.settings),
+                    22,
+                  ),
                 ],
               ),
             ),
@@ -851,13 +817,10 @@ class _PlayerPageState extends State<PlayerPage>
     ],
   );
 
-  Widget _translationButton(_CoverPalette palette) => _PlayerButton(
-    _translated ? '隐藏翻译' : '显示翻译',
-    () => unawaited(_app.setPref('lyricTranslation', !_translated)),
-    icon: Icons.translate_rounded,
-    color: _translated ? palette.foreground : palette.dim,
-    glyphSize: 20,
-    selected: _translated,
+  Widget _translationButton(_CoverPalette palette) => _translationToggle(
+    _app,
+    activeColor: palette.foreground,
+    inactiveColor: palette.dim,
   );
 
   Widget _queueButton(Color color, {bool horizontal = false}) => _PlayerButton(
@@ -883,6 +846,9 @@ class _PlayerPageState extends State<PlayerPage>
     bool horizontal, {
     double reveal = 1,
     bool settled = true,
+    double focus = 0,
+    double typeWindow = 1,
+    Rect? foregroundDisc,
   }) => _LyricsView(
     key: ValueKey(_lyricTrackKey),
     app: _app,
@@ -891,8 +857,11 @@ class _PlayerPageState extends State<PlayerPage>
     translation: _translated,
     horizontal: horizontal,
     rowReveal: horizontal ? reveal : 1,
-    centered: _macPlayer,
-    loading: _loadingLyrics,
+    centered: _macPlayer || phoneLayout(context),
+    focus: focus,
+    typeWindow: typeWindow,
+    foregroundDisc: foregroundDisc,
+    loading: _loadingLyrics || _lyricVersion != _app.lyricVersion,
     visible: _app.page == PageId.player,
     hdrActive:
         settled &&
@@ -975,7 +944,7 @@ class _TrackTitle extends StatelessWidget {
         ),
       ],
     );
-    if (title.isEmpty || defaultTargetPlatform != TargetPlatform.macOS) {
+    if (title.isEmpty || !_macPlayer) {
       return metadata;
     }
     return DesktopHint(

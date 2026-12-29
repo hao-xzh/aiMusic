@@ -12,6 +12,10 @@ data class PlaylistScopedRequest(
 
 object CommandTextSignals {
     private const val CLOUD_PLAYLIST_NAME = "我的网盘"
+    private val matchPunctuation = Regex("[\\s'‘’ʼ＇\"`·・\\-－—_,，。.、!?！？()（）\\[\\]【】《》<>&/]+")
+    private val versionSuffix = Regex("\\s*[（(\\[]([^()（）\\[\\]]{1,180})[）)\\]]\\s*$")
+    private val separateVersion = Regex("cover|翻唱|伴奏|karaoke|instrumental|remix|混音", RegexOption.IGNORE_CASE)
+    private val optionalVersion = Regex("live|现场|演唱会|remaster|重制|重混母带", RegexOption.IGNORE_CASE)
 
     fun noInterrupt(text: String): Boolean {
         val key = normalizeCommandText(text)
@@ -530,7 +534,7 @@ object CommandTextSignals {
 
     fun normalizeForMatch(value: String): String =
         value.lowercase()
-            .replace(Regex("[\\s'\"`·・\\-－—_,，。.、!?！？()（）\\[\\]【】《》<>&/]+"), "")
+            .replace(matchPunctuation, "")
             .trim()
 
     /** A bare song name may match its labelled live/remaster, while a named
@@ -538,16 +542,21 @@ object CommandTextSignals {
     fun trackTitleMatches(actual: String, requested: String): Boolean {
         val expected = normalizeForMatch(requested)
         if (expected.isBlank()) return false
-        if (normalizeForMatch(actual) == expected) return true
+        return normalizeForMatch(actual) == expected || versionBaseTitleKey(actual) == expected
+    }
+
+    internal fun versionBaseTitleKey(actual: String): String? {
         var base = actual.trim()
-        repeat(2) {
-            val suffix = Regex("\\s*[（(\\[]([^()（）\\[\\]]{1,180})[）)\\]]\\s*$").find(base) ?: return@repeat
+        var stripped = 0
+        while (stripped < 2 && (base.endsWith(")") || base.endsWith("）") || base.endsWith("]"))) {
+            val suffix = versionSuffix.find(base) ?: break
             val label = suffix.groupValues[1]
-            if (Regex("cover|翻唱|伴奏|karaoke|instrumental|remix|混音", RegexOption.IGNORE_CASE).containsMatchIn(label)) return false
-            if (!Regex("live|现场|演唱会|remaster|重制|重混母带", RegexOption.IGNORE_CASE).containsMatchIn(label)) return@repeat
+            if (separateVersion.containsMatchIn(label)) return null
+            if (!optionalVersion.containsMatchIn(label)) break
             base = base.substring(0, suffix.range.first).trim()
+            stripped++
         }
-        return normalizeForMatch(base) == expected
+        return if (stripped > 0) normalizeForMatch(base) else null
     }
 
     private fun sanitizeTitle(raw: String): String =

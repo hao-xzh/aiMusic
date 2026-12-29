@@ -10,6 +10,7 @@ import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.data.AudioFeaturesStore
 import app.pipo.nativeapp.data.MusicSourceRef
 import app.pipo.nativeapp.data.NativeTrack
+import app.pipo.nativeapp.data.dj.DjMode
 import kotlin.math.min
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -36,6 +37,9 @@ internal class PlayerMediaFactory(
             .setAlbumTitle(track.album)
             .setArtworkUri(artworkUri)
         val extras = Bundle().apply {
+            if (track.id.startsWith("studio-mixtape:") && track.streamUrl.startsWith("file:")) {
+                putString(STUDIO_FILE_URI_EXTRA, track.streamUrl)
+            }
             track.durationMs.takeIf { it > 0L }?.let { durationMs ->
                 putLong(SOURCE_DURATION_MS_EXTRA, durationMs)
             }
@@ -45,6 +49,10 @@ internal class PlayerMediaFactory(
                 source.mediaFileId?.let { putString(SOURCE_MEDIA_FILE_ID_EXTRA, it) }
                 source.numericId?.let { putLong(SOURCE_NUMERIC_ID_EXTRA, it) }
                 putInt(SOURCE_SONG_TYPE_EXTRA, source.songType)
+            }
+            track.studioPlayback?.let { slice ->
+                putString(STUDIO_RESULT_EXTRA, slice.resultId)
+                putLong(STUDIO_START_EXTRA, slice.startMs); putLong(STUDIO_END_EXTRA, slice.endMs)
             }
         }
         if (!extras.isEmpty) {
@@ -60,6 +68,14 @@ internal class PlayerMediaFactory(
             .setUri(track.streamUrl)
             .setMediaMetadata(metadata)
         PlaybackCacheKeys.forTrack(track)?.let { builder.setCustomCacheKey(it) }
+
+        track.studioPlayback?.let { slice ->
+            return builder.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(slice.startMs).setEndPositionMs(slice.endMs).build()).build()
+        }
+
+        // 原曲的前奏、静音和淡出属于录音本身。普通接歌只在实时交接窗口操作。
+        if (!DjMode.isActive()) return builder.build()
 
         val features = featuresStore.get(track.id)
         if (features != null) {
@@ -111,15 +127,30 @@ internal class PlayerMediaFactory(
 
     companion object {
         internal const val SOURCE_DURATION_MS_EXTRA = "app.pipo.nativeapp.source_duration_ms"
+        private const val STUDIO_RESULT_EXTRA = "app.pipo.nativeapp.studio_result"
+        private const val STUDIO_START_EXTRA = "app.pipo.nativeapp.studio_start_ms"
+        private const val STUDIO_END_EXTRA = "app.pipo.nativeapp.studio_end_ms"
+        private const val STUDIO_FILE_URI_EXTRA = "app.pipo.nativeapp.studio_file_uri"
+        // Session transport may omit localConfiguration; keep the owned audio address for restore.
+        internal fun studioFileUriFrom(metadata: MediaMetadata): String? =
+            metadata.extras?.getString(STUDIO_FILE_URI_EXTRA)?.takeIf { it.startsWith("file:") }
+        internal fun studioSliceFrom(metadata: MediaMetadata): app.pipo.nativeapp.data.studio.StudioPlaybackSlice? {
+            val extras = metadata.extras ?: return null
+            val id = extras.getString(STUDIO_RESULT_EXTRA) ?: return null
+            return runCatching { app.pipo.nativeapp.data.studio.StudioPlaybackSlice(id, extras.getLong(STUDIO_START_EXTRA), extras.getLong(STUDIO_END_EXTRA)) }.getOrNull()
+        }
         private const val SOURCE_PROVIDER_EXTRA = "app.pipo.nativeapp.source_provider"
         private const val SOURCE_MEDIA_ID_EXTRA = "app.pipo.nativeapp.source_media_id"
         private const val SOURCE_MEDIA_FILE_ID_EXTRA = "app.pipo.nativeapp.source_media_file_id"
         private const val SOURCE_NUMERIC_ID_EXTRA = "app.pipo.nativeapp.source_numeric_id"
         private const val SOURCE_SONG_TYPE_EXTRA = "app.pipo.nativeapp.source_song_type"
 
+        internal fun providerIdFrom(metadata: MediaMetadata): String? =
+            metadata.extras?.getString(SOURCE_PROVIDER_EXTRA)?.takeIf { it.isNotBlank() }
+
         internal fun sourceRefFrom(metadata: MediaMetadata): MusicSourceRef? {
             val extras = metadata.extras ?: return null
-            val providerId = extras.getString(SOURCE_PROVIDER_EXTRA)?.takeIf { it.isNotBlank() } ?: return null
+            val providerId = providerIdFrom(metadata) ?: return null
             val mediaId = extras.getString(SOURCE_MEDIA_ID_EXTRA)?.takeIf { it.isNotBlank() } ?: return null
             return try {
                 MusicSourceRef(

@@ -15,6 +15,9 @@ import app.pipo.nativeapp.data.agent.domain.TrackPlacement
 import app.pipo.nativeapp.data.agent.domain.TrackRequirement
 import app.pipo.nativeapp.data.agent.normalize.CatalogConstraintMatcher
 import app.pipo.nativeapp.data.agent.normalize.CommandTextSignals
+import app.pipo.nativeapp.data.agent.resolve.ArtistResolver
+import app.pipo.nativeapp.data.agent.resolve.TrackResolver
+import app.pipo.nativeapp.data.dj.DjMode
 import app.pipo.nativeapp.playback.PlaybackSessionClock
 import app.pipo.nativeapp.playback.SeamlessRuntimeFlags
 import kotlin.math.abs
@@ -29,7 +32,7 @@ data class AgentQueueRequest(
     val preserveCurrent: Boolean = false,
     val jumpToInserted: Boolean = true,
     val desiredCount: Int = tracks.size,
-    val mixPolicy: MixPolicy = MixPolicy.fromUserText(sourceUserText),
+    val mixPolicy: MixPolicy = MixPolicy.forUserText(sourceUserText),
     val hardConstraints: QueueHardConstraints = QueueHardConstraints.fromUserText(sourceUserText),
     val softPreferences: QueueSoftPreferences = QueueSoftPreferences.fromUserText(sourceUserText),
 )
@@ -55,6 +58,21 @@ data class MixPolicy(
     val allowOnlineBackfill: Boolean = true,
 ) {
     companion object {
+        /**
+         * DJ 模式开着时由 DJ 状态决定：每个边界都混，关键词推断（“正常播”“按顺序”）不能把它关掉；
+         * DJ 续播源已按可混性排好 set，编排层不再按单一特征重排。
+         */
+        fun forUserText(text: String): MixPolicy {
+            if (!DjMode.isActive()) return fromUserText(text)
+            return MixPolicy(
+                enabled = true,
+                mode = MixMode.Smart,
+                priority = MixPriority.High,
+                transitionFeel = TransitionFeel.DJ,
+                allowReorderSoftSlots = false,
+            )
+        }
+
         fun fromUserText(text: String): MixPolicy {
             val key = CommandTextSignals.normalizeCommandText(text)
             if (listOf("不用接歌", "不要接歌", "直接正常播", "正常播").any { it in key }) {
@@ -332,7 +350,7 @@ data class CommittedQueuePlan(
             operation: QueueOperation,
             sourceUserText: String,
             tracks: List<NativeTrack>,
-            mixPolicy: MixPolicy = MixPolicy.fromUserText(sourceUserText),
+            mixPolicy: MixPolicy = MixPolicy.forUserText(sourceUserText),
             continuous: ContinuousQueueSource? = null,
             preserveCurrent: Boolean = false,
         ): CommittedQueuePlan {
@@ -355,7 +373,7 @@ data class CommittedQueuePlan(
                     toIndex = index + 1,
                     fromTrackId = from.track.id,
                     toTrackId = to.track.id,
-                    mode = if (mixPolicy.enabled) TransitionMode.SafeCut else TransitionMode.NoMix,
+                    mode = if (mixPolicy.enabled) TransitionMode.RealtimeCrossfade else TransitionMode.NoMix,
                     risk = TransitionRisk.Medium,
                 )
             }
@@ -553,11 +571,11 @@ class PlaybackOrchestrator(
         val slots = optimized.slots.toMutableList()
         var changed = false
 
-        request.hardConstraints.firstTrack?.title?.takeIf { it.isNotBlank() }?.let { title ->
+        request.hardConstraints.firstTrack?.takeIf { it.title.isNotBlank() }?.let { requirement ->
             if (validation.messages.any { it.startsWith("第一首没有满足") || it == "第一首被无缝优化移动" }) {
                 changed = moveMatchingSlot(
                     slots = slots,
-                    title = title,
+                    requirement = requirement,
                     targetIndex = 0,
                     slotType = SlotType.FirstRequired,
                     reason = "repair_first_track",
@@ -565,11 +583,11 @@ class PlaybackOrchestrator(
             }
         }
 
-        request.hardConstraints.nextTrack?.title?.takeIf { it.isNotBlank() }?.let { title ->
+        request.hardConstraints.nextTrack?.takeIf { it.title.isNotBlank() }?.let { requirement ->
             if (request.operation == QueueOperation.InsertNext && validation.messages.any { it.startsWith("下一首没有满足") }) {
                 changed = moveMatchingSlot(
                     slots = slots,
-                    title = title,
+                    requirement = requirement,
                     targetIndex = 0,
                     slotType = SlotType.NextRequired,
                     reason = "repair_next_track",
@@ -577,11 +595,11 @@ class PlaybackOrchestrator(
             }
         }
 
-        request.hardConstraints.endingTrack?.title?.takeIf { it.isNotBlank() }?.let { title ->
+        request.hardConstraints.endingTrack?.takeIf { it.title.isNotBlank() }?.let { requirement ->
             if (validation.messages.any { it.startsWith("最后一首不是") }) {
                 changed = moveMatchingSlot(
                     slots = slots,
-                    title = title,
+                    requirement = requirement,
                     targetIndex = slots.lastIndex,
                     slotType = SlotType.EndingRequired,
                     reason = "repair_ending_track",
@@ -601,12 +619,12 @@ class PlaybackOrchestrator(
 
     private fun moveMatchingSlot(
         slots: MutableList<QueueSlot>,
-        title: String,
+        requirement: TrackRequirement,
         targetIndex: Int,
         slotType: SlotType,
         reason: String,
     ): Boolean {
-        val currentIndex = slots.indexOfFirst { titleMatches(it.track.title, title) }
+        val currentIndex = slots.indexOfFirst { TrackResolver.matchesRequirement(it.track, requirement) }
         if (currentIndex < 0) return false
         val currentSlot = slots.removeAt(currentIndex)
         val insertion = targetIndex.coerceIn(0, slots.size)
@@ -620,12 +638,6 @@ class PlaybackOrchestrator(
             ),
         )
         return currentIndex != insertion
-    }
-
-    private fun titleMatches(left: String, right: String): Boolean {
-        val leftKey = CommandTextSignals.normalizeForMatch(left)
-        val rightKey = CommandTextSignals.normalizeForMatch(right)
-        return rightKey.isNotBlank() && (leftKey == rightKey || leftKey.contains(rightKey) || rightKey.contains(leftKey))
     }
 
     private fun buildTransitionPlans(
@@ -652,11 +664,8 @@ class PlaybackOrchestrator(
                 toIndex = index + 1,
                 fromTrackId = from.track.id,
                 toTrackId = to.track.id,
-                mode = when {
-                    risk == TransitionRisk.Low -> TransitionMode.RealtimeCrossfade
-                    risk == TransitionRisk.Medium -> TransitionMode.SafeCut
-                    else -> TransitionMode.NoMix
-                },
+                // 风险只描述这对歌好不好接，执行层据此塑形重叠；混音开启时一律真重叠。
+                mode = TransitionMode.RealtimeCrossfade,
                 risk = risk,
                 analysisPending = analysisPending,
             )
@@ -682,16 +691,14 @@ private class AgentQueueBuilder {
         val preserveOrder = request.mixPolicy.mode == MixMode.PreserveOrder ||
             !request.mixPolicy.allowReorderSoftSlots ||
             request.hardConstraints.preserveUserOrder
-        val includeTitles = request.hardConstraints.mustIncludeTracks.map { it.title }
-        val closerTitle = request.hardConstraints.endingTrack?.title
+        val mustInclude = request.hardConstraints.mustIncludeTracks
+        val closer = request.hardConstraints.endingTrack
         val slots = request.tracks.mapIndexed { index, track ->
             val isFirst = index == 0 &&
                 request.operation in setOf(QueueOperation.PlayNow, QueueOperation.ReplaceQueue, QueueOperation.PlaySimilar)
             val isInsert = request.operation == QueueOperation.InsertNext && index == 0
-            val isCloser = !closerTitle.isNullOrBlank() && track.title.contains(closerTitle, ignoreCase = true)
-            val isMustInclude = includeTitles.any { include ->
-                include.isNotBlank() && track.title.contains(include, ignoreCase = true)
-            }
+            val isCloser = closer != null && TrackResolver.matchesRequirement(track, closer)
+            val isMustInclude = mustInclude.any { TrackResolver.matchesRequirement(track, it) }
             val locked = preserveOrder || isFirst || isInsert || isCloser || isMustInclude
             QueueSlot(
                 track = track,
@@ -844,8 +851,8 @@ private class QueueValidator {
     fun validate(request: AgentQueueRequest, plan: OptimizedQueuePlan): QueueValidationResult {
         val messages = mutableListOf<String>()
         val tracks = plan.slots.map { it.track }
-        val includeTitles = request.hardConstraints.mustIncludeTracks.map { it.title }.filter { it.isNotBlank() }
-        val closerTitle = request.hardConstraints.endingTrack?.title
+        val mustInclude = request.hardConstraints.mustIncludeTracks.filter { it.title.isNotBlank() }
+        val closer = request.hardConstraints.endingTrack?.takeIf { it.title.isNotBlank() }
         val requiredArtists = request.hardConstraints.requiredArtists.filter { it.isNotBlank() }
         val excludedArtists = request.hardConstraints.excludedArtists.filter { it.isNotBlank() }
         val excludedTrackIds = request.hardConstraints.excludedTrackIds.toSet()
@@ -858,44 +865,41 @@ private class QueueValidator {
         ) {
             messages.add("第一首被无缝优化移动")
         }
-        request.hardConstraints.firstTrack?.title?.takeIf { it.isNotBlank() }?.let { firstTitle ->
-            if (!tracks.firstOrNull()?.title.orEmpty().contains(firstTitle, ignoreCase = true) &&
-                request.operation in setOf(QueueOperation.PlayNow, QueueOperation.ReplaceQueue)
+        request.hardConstraints.firstTrack?.takeIf { it.title.isNotBlank() }?.let { first ->
+            if (request.operation in setOf(QueueOperation.PlayNow, QueueOperation.ReplaceQueue) &&
+                tracks.firstOrNull()?.let { TrackResolver.matchesRequirement(it, first) } != true
             ) {
-                messages.add("第一首没有满足用户点名的《$firstTitle》")
+                messages.add("第一首没有满足用户点名的《${first.title}》")
             }
         }
-        request.hardConstraints.nextTrack?.title?.takeIf { it.isNotBlank() }?.let { nextTitle ->
+        request.hardConstraints.nextTrack?.takeIf { it.title.isNotBlank() }?.let { next ->
             if (request.operation == QueueOperation.InsertNext &&
-                !tracks.firstOrNull()?.title.orEmpty().contains(nextTitle, ignoreCase = true)
+                tracks.firstOrNull()?.let { TrackResolver.matchesRequirement(it, next) } != true
             ) {
-                messages.add("下一首没有满足用户点名的《$nextTitle》")
+                messages.add("下一首没有满足用户点名的《${next.title}》")
             }
         }
-        includeTitles.forEach { includeTitle ->
-            if (tracks.none { it.title.contains(includeTitle, ignoreCase = true) }) {
-                messages.add("缺少用户要求包含的《$includeTitle》")
+        mustInclude.forEach { requirement ->
+            if (tracks.none { TrackResolver.matchesRequirement(it, requirement) }) {
+                messages.add("缺少用户要求包含的《${requirement.title}》")
             }
         }
-        if (!closerTitle.isNullOrBlank() && !tracks.lastOrNull()?.title.orEmpty().contains(closerTitle, ignoreCase = true)) {
-            messages.add("最后一首不是用户要求的《$closerTitle》")
+        if (closer != null && tracks.lastOrNull()?.let { TrackResolver.matchesRequirement(it, closer) } != true) {
+            messages.add("最后一首不是用户要求的《${closer.title}》")
         }
         if (request.operation == QueueOperation.ReplaceQueue && requiredArtists.isNotEmpty()) {
-            val exceptionTitles = (
-                request.hardConstraints.mustIncludeTracks +
-                    listOfNotNull(request.hardConstraints.endingTrack)
-            ).map { CommandTextSignals.normalizeForMatch(it.title) }.toSet()
+            val exceptions = mustInclude + listOfNotNull(closer)
             validateArtistScope(
                 request = request,
                 tracks = tracks,
                 requiredArtists = requiredArtists,
                 artistScope = request.hardConstraints.artistScope,
-                exceptionTitles = exceptionTitles,
+                exceptions = exceptions,
                 messages = messages,
             )
         }
         excludedArtists.forEach { artist ->
-            if (tracks.any { artistMatches(it.artist, artist) }) {
+            if (tracks.any { ArtistResolver.matchesCredit(it.artist, artist) }) {
                 messages.add("队列包含了用户排除的艺人「$artist」")
             }
         }
@@ -905,11 +909,7 @@ private class QueueValidator {
         if (catalogConstraint.isActive) {
             val exceptionRequirements = request.hardConstraints.catalogExceptionTracks
             val catalogTracks = tracks.filterNot { track ->
-                exceptionRequirements.any { requirement ->
-                    val title = CommandTextSignals.normalizeForMatch(track.title)
-                    val expected = CommandTextSignals.normalizeForMatch(requirement.title)
-                    expected.isNotBlank() && (title == expected || title.contains(expected) || expected.contains(title))
-                }
+                exceptionRequirements.any { TrackResolver.matchesRequirement(track, it) }
             }
             val mismatched = catalogTracks.filterNot { CatalogConstraintMatcher.matches(it, catalogConstraint) }
             if (catalogTracks.isEmpty() || mismatched.isNotEmpty()) {
@@ -945,21 +945,18 @@ private class QueueValidator {
         tracks: List<NativeTrack>,
         requiredArtists: List<String>,
         artistScope: ArtistScope,
-        exceptionTitles: Set<String>,
+        exceptions: List<TrackRequirement>,
         messages: MutableList<String>,
     ): Boolean {
         val artistKeys = requiredArtists
             .map(CommandTextSignals::normalizeForMatch)
             .filter { it.isNotBlank() }
         if (artistKeys.isEmpty() || tracks.isEmpty()) return true
-        val scopedTracks = tracks.filterNot { track ->
-            val title = CommandTextSignals.normalizeForMatch(track.title)
-            exceptionTitles.any { it.isNotBlank() && (title == it || title.contains(it) || it.contains(title)) }
-        }
+        val scopedTracks = tracks.filterNot { track -> exceptions.any { TrackResolver.matchesRequirement(track, it) } }
         var illegalCount = 0
         val passed = when (artistScope) {
             ArtistScope.Strict -> {
-                val illegal = scopedTracks.filterNot { artistMatchesAny(it.artist, artistKeys) }
+                val illegal = scopedTracks.filterNot { ArtistResolver.matchesAnyCredit(it.artist, artistKeys) }
                 illegalCount = illegal.size
                 if (illegal.isNotEmpty()) {
                     messages.add(
@@ -972,7 +969,7 @@ private class QueueValidator {
                 }
             }
             ArtistScope.Focus -> {
-                val hit = scopedTracks.count { artistMatchesAny(it.artist, artistKeys) }
+                val hit = scopedTracks.count { ArtistResolver.matchesAnyCredit(it.artist, artistKeys) }
                 val ratio = hit.toDouble() / scopedTracks.size.coerceAtLeast(1).toDouble()
                 illegalCount = (scopedTracks.size - hit).coerceAtLeast(0)
                 if (ratio < 0.7) {
@@ -1004,22 +1001,4 @@ private class QueueValidator {
             else -> true
         }
 
-    private fun artistMatches(actualRaw: String, expectedRaw: String): Boolean {
-        val expected = CommandTextSignals.normalizeForMatch(expectedRaw)
-        if (expected.isBlank()) return false
-        return actualRaw.split("/", "&", ",", "、")
-            .map { CommandTextSignals.normalizeForMatch(it) }
-            .filter { it.isNotBlank() }
-            .any { actual -> actual == expected || actual.contains(expected) || expected.contains(actual) }
-    }
-
-    private fun artistMatchesAny(actualRaw: String, artistKeys: List<String>): Boolean =
-        actualRaw.split("/", "&", ",", "、")
-            .map { CommandTextSignals.normalizeForMatch(it) }
-            .filter { it.isNotBlank() }
-            .any { actual ->
-                artistKeys.any { expected ->
-                    actual == expected || actual.contains(expected) || expected.contains(actual)
-                }
-            }
 }

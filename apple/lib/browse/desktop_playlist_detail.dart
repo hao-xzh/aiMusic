@@ -35,20 +35,12 @@ class _DesktopPlaylist extends StatefulWidget {
 
 class _DesktopPlaylistState extends State<_DesktopPlaylist>
     with TickerProviderStateMixin {
-  late final _position = AnimationController.unbounded(vsync: this)
-    ..addListener(_updateFocus);
+  late final _position = AnimationController.unbounded(vsync: this);
   late final _arrival = AnimationController(vsync: this);
   late final _launch = AnimationController(vsync: this, value: 1);
   late final _menu = DiscMenuLayer(context);
-  final _selection = ValueNotifier<int>(0);
-  final _tintSelection = ValueNotifier<int>(0);
-  late final _rushing = DiscScrollMotion()..addListener(_syncFocus);
-  final _focusClock = Stopwatch()..start();
-  Timer? _tintDelay;
-  int _index = 0;
-  int _lastCrossing = 0;
-  int _lastLabel = 0;
-  bool _rapid = false;
+  late final _rushing = DiscCatalogMotion(_position, () => _last);
+  int get _index => _rushing.index;
   int? _target;
   String? _request;
   bool _started = false;
@@ -56,6 +48,8 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   // animateTo(.45) reports completed while a slow request is still pending.
   // Only the end of the full reveal makes the stack interactive.
   bool get _revealed => _arrival.value >= _arrival.upperBound;
+  bool get _interactive =>
+      _revealed && (!phoneLayout(context) || widget.motion.isCompleted);
   int get _last => math.max(0, widget.tracks.length - 1);
 
   @override
@@ -70,10 +64,23 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   }
 
   void _motionStatus(AnimationStatus status) {
-    if (status == AnimationStatus.completed) _reveal();
+    if (status == AnimationStatus.completed) {
+      _reveal();
+      // An interrupted fling leaves the cursor between two records. On a
+      // cancelled return, settle at the nearest slot without replaying it.
+      if (phoneLayout(context) && _revealed && _position.value != _index) {
+        unawaited(_choose(_index));
+      }
+    }
     if (status == AnimationStatus.reverse) {
-      _rushing.stop();
       _arrival.stop();
+      if (phoneLayout(context)) {
+        _target = null;
+        _position.stop();
+        _rushing.reset();
+      } else {
+        _rushing.stop();
+      }
     }
   }
 
@@ -122,64 +129,24 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
       // On first load the collection starts at track one, independently
       // of the playback queue. Preserve a browsed track only on refresh.
       final key = _revealed
-          ? oldWidget.tracks.elementAtOrNull(_index)?.key
+          ? oldWidget.tracks.elementAtOrNull(_position.value.round())?.key
           : null;
       final retained = key == null
           ? -1
           : widget.tracks.indexWhere((track) => track.key == key);
-      _index = key == null
+      final index = key == null
           ? 0
           : retained < 0
-          ? _index.clamp(0, _last)
+          ? _index
           : retained;
-      _rushing.stop();
-      _selection.value = _index;
       _target = null;
-      _tintDelay?.cancel();
-      _lastCrossing = 0;
-      _rapid = false;
-      _tintSelection.value = _index;
-      _position.value = _index.toDouble();
-    }
-  }
-
-  void _syncFocus() {
-    if (!_rushing.value) _selection.value = _index;
-  }
-
-  void _updateFocus() {
-    final now = _focusClock.elapsedMicroseconds;
-    final i = _position.value.round().clamp(0, _last);
-    if (i == _index) return;
-    final elapsed = now - _lastCrossing;
-    final steps = (i - _index).abs();
-    _rapid =
-        _rushing.value ||
-        (_lastCrossing > 0 && elapsed < 110000) ||
-        steps > 1 ||
-        _position.velocity.abs() > 8;
-    _index = i;
-    _lastCrossing = now;
-    // The controller, ruler, keys and actions always use the exact index.
-    // Only the expensive text layouts are sampled during the blur.
-    if (!_rushing.value || now - _lastLabel >= 64000) {
-      _selection.value = i;
-      _lastLabel = now;
-    }
-    _tintDelay?.cancel();
-    if (_rapid) {
-      // Keep the print, title and ruler live. Only sample the final cover
-      // instead of decoding and reading back every passing thumbnail.
-      _tintDelay = Timer(const Duration(milliseconds: 90), () {
-        _tintSelection.value = _index;
-      });
-    } else {
-      _tintSelection.value = i;
+      _position.value = index.toDouble();
+      _rushing.reset();
     }
   }
 
   Future<void> _choose(int to) async {
-    if (_request != null || widget.tracks.isEmpty || !_revealed) {
+    if (_request != null || widget.tracks.isEmpty || !_interactive) {
       return;
     }
     final dest = to.clamp(0, _last);
@@ -197,7 +164,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   }
 
   Future<void> _options(int index) async {
-    if (_request != null || !_revealed) return;
+    if (_request != null || !_interactive) return;
     final track = widget.tracks.elementAtOrNull(index);
     if (track == null) return;
     await _choose(index);
@@ -216,7 +183,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
 
   Future<void> _start(int index) async {
     final track = widget.tracks.elementAtOrNull(index);
-    if (track == null || _request != null || !_revealed) return;
+    if (track == null || _request != null || !_interactive) return;
     final app = widget.app;
     _rushing.stop();
     _choose(index);
@@ -232,6 +199,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
     bool current() =>
         mounted &&
         app.page == PageId.library &&
+        _interactive &&
         widget.motion.status != AnimationStatus.reverse &&
         _request == track.key &&
         app.current?.key == track.key;
@@ -240,7 +208,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
       await _play(app, widget.tracks, start: index, inline: true);
       if (!current() ||
           (!app.externalPlayback &&
-              app.error != null &&
+              app.playbackError != null &&
               !app.playing &&
               !app.loading)) {
         return;
@@ -256,7 +224,12 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
             )
             .orCancel;
       }
-      if (current()) app.go(PageId.player);
+      if (current()) {
+        if (mounted && phoneLayout(context) && !app.externalPlayback) {
+          playlistQueueTitles[app.queue] = widget.group?.lead.name ?? '我的云盘';
+        }
+        app.go(PageId.player);
+      }
     } on TickerCanceled {
       return;
     } finally {
@@ -270,10 +243,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   @override
   void dispose() {
     widget.motion.removeStatusListener(_motionStatus);
-    _tintDelay?.cancel();
     _rushing.dispose();
-    _selection.dispose();
-    _tintSelection.dispose();
     _position.dispose();
     _arrival.dispose();
     _launch.dispose();
@@ -282,7 +252,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   }
 
   Future<void> _openIndex() async {
-    if (!_revealed) return;
+    if (!_interactive) return;
     if (widget.tracks.isEmpty || _request != null) return;
     final box = context.findRenderObject() as RenderBox;
     final anchor = box.localToGlobal(Offset.zero) & box.size;
@@ -298,20 +268,37 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
       pageBuilder: (context, animation, _) => LayoutBuilder(
         builder: (_, constraints) {
           final compact = constraints.maxWidth - desktopRailWidth < 665;
-          final available = math.min(anchor.width, constraints.maxWidth);
+          final phone = phoneLayout(context);
+          final safe = phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+          final available = phone
+              ? constraints.maxWidth - safe.horizontal
+              : math.min(anchor.width, constraints.maxWidth);
           final width = DiscIndexSurface.widthFor(available);
-          final left = (anchor.center.dx - width / 2).clamp(
-            0.0,
-            math.max(0.0, constraints.maxWidth - width),
-          );
-          final searchable = widget.group == null;
+          final left =
+              ((phone ? safe.left + available / 2 : anchor.center.dx) -
+                      width / 2)
+                  .clamp(0.0, math.max(0.0, constraints.maxWidth - width));
+          final searchable = widget.group == null || phone;
+          final keyboard = phone
+              ? MediaQuery.viewInsetsOf(context).bottom
+              : 0.0;
           final height = math.min(
             (tracks.length * discIndexRowHeight + (searchable ? 135 : 70))
                 .clamp(166.0, 478.0),
-            math.max(1.0, math.min(anchor.height, constraints.maxHeight) - 62),
+            math.max(
+              1.0,
+              phone
+                  ? constraints.maxHeight - safe.vertical - keyboard - 16
+                  : math.min(anchor.height, constraints.maxHeight) - 62,
+            ),
           );
-          final top = (compact ? anchor.bottom - height - 55 : anchor.top + 46)
-              .clamp(0.0, math.max(0.0, constraints.maxHeight - height));
+          final top =
+              (phone
+                      ? safe.top + 8
+                      : compact
+                      ? anchor.bottom - height - 55
+                      : anchor.top + 46)
+                  .clamp(0.0, math.max(0.0, constraints.maxHeight - height));
           final reveal = animation.drive(CurveTween(curve: _pageEase));
           return Stack(
             children: [
@@ -333,6 +320,8 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                         selected: _index,
                         compact: compact,
                         searchable: searchable,
+                        cloud: widget.group == null,
+                        hideHeader: phone && height < 155,
                       ),
                     ),
                   ),
@@ -374,8 +363,11 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
             ),
           ]
         : list;
-    void advance(int delta) =>
-        _choose((_position.isAnimating ? _target ?? _index : _index) + delta);
+    void advance(int delta) {
+      final seeking = _position.isAnimating && !_rushing.coasting;
+      _choose((seeking ? _target ?? _index : _index) + delta);
+    }
+
     return Material(
       type: MaterialType.transparency,
       child: CallbackShortcuts(
@@ -413,14 +405,39 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                     box.maxHeight -
                     desktopTitleInset,
               );
+              final phone = phoneLayout(context);
+              final safe = phone
+                  ? MediaQuery.paddingOf(context)
+                  : EdgeInsets.zero;
+              final short = box.maxWidth > box.maxHeight;
+              final footer = phone
+                  ? phoneFooterHeight(context, widget.app, detail: true)
+                  : 0.0;
+              Widget inset(EdgeInsets padding, Widget child) =>
+                  phone ? Padding(padding: padding, child: child) : child;
+              final view = EdgeInsets.fromLTRB(
+                safe.left,
+                safe.top,
+                safe.right,
+                footer,
+              );
+              final stage = phone
+                  ? EdgeInsets.fromLTRB(
+                      safe.left,
+                      safe.top +
+                          (short ? 44 : (box.maxHeight * .21).clamp(124, 180)),
+                      safe.right,
+                      footer + (short ? 40 : 106),
+                    )
+                  : EdgeInsets.zero;
               return Stack(
                 fit: StackFit.expand,
                 clipBehavior: Clip.none,
                 children: [
                   Positioned.fill(
-                    left: -desktopRailWidth,
-                    top: -desktopTitleInset,
-                    bottom: -bottom,
+                    left: phone ? 0 : -desktopRailWidth,
+                    top: phone ? 0 : -desktopTitleInset,
+                    bottom: phone ? 0 : -bottom,
                     child: IgnorePointer(
                       child: FadeTransition(
                         opacity: widget.motion.drive(
@@ -433,7 +450,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                           ),
                         ),
                         child: ValueListenableBuilder<int>(
-                          valueListenable: _tintSelection,
+                          valueListenable: _rushing.artwork,
                           builder: (_, index, _) => DiscCatalogBackground(
                             cover: widget.cover,
                             track: list.elementAtOrNull(index),
@@ -444,24 +461,27 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                     ),
                   ),
                   if (discs.isNotEmpty)
-                    DiscFan(
-                      menu: _menu,
-                      tracks: discs,
-                      position: _position,
-                      semanticIndex: _selection,
-                      rushing: _rushing,
-                      surface:
-                          _ArtworkTintState._cached[track?.cover] ??
-                          widget.surface,
-                      arrival: _arrival,
-                      extraction: widget.motion,
-                      caseRect: widget.origin,
-                      pendingCount: pending ? group?.lead.count ?? 0 : 0,
-                      loading: _launch,
-                      busy: busy,
-                      onTap: _start,
-                      onMore: pending ? null : _options,
-                      onSettle: _choose,
+                    inset(
+                      stage,
+                      DiscFan(
+                        menu: _menu,
+                        tracks: discs,
+                        rushing: _rushing,
+                        surface:
+                            _ArtworkTintState._cached[track?.cover] ??
+                            widget.surface,
+                        arrival: _arrival,
+                        extraction: widget.motion,
+                        caseRect: phone
+                            ? widget.origin?.shift(-stage.topLeft)
+                            : widget.origin,
+                        pendingCount: pending ? group?.lead.count ?? 0 : 0,
+                        loading: _launch,
+                        busy: busy,
+                        onTap: _start,
+                        onMore: pending ? null : _options,
+                        onSettle: _choose,
+                      ),
                     )
                   else
                     FadeTransition(
@@ -474,62 +494,82 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                     _SlidingCase(
                       rect: origin,
                       motion: widget.motion,
+                      arrival: phone ? _arrival : null,
                       cover: group?.cover ?? widget.cover,
                       surface: widget.surface,
                     ),
-                  FadeTransition(
-                    opacity: fade,
-                    child: ValueListenableBuilder<int>(
-                      valueListenable: _selection,
-                      builder: (_, index, _) => DiscCatalogOverlay(
-                        track: list.elementAtOrNull(index),
-                        rapid: _rapid,
-                        name: name,
-                        index: index,
-                        length: list.length,
-                        emptyCount: widget.count,
-                        position: _position,
-                        onChoose: _choose,
-                        providers: group?.providers ?? const ['netease'],
-                        onMore: busy ? null : (_) => _options(index),
-                        notice: widget.notice,
-                        onIndex: track == null || busy ? null : _openIndex,
-                        beforeIndex: [
-                          DesktopHint(
-                            message: '返回',
-                            child: Semantics(
-                              container: true,
-                              label: '返回',
-                              child: IconButton(
-                                onPressed: widget.onClose,
-                                icon: const Icon(
-                                  Icons.arrow_back_rounded,
+                  inset(
+                    view,
+                    FadeTransition(
+                      opacity: fade,
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _rushing.selection,
+                        builder: (_, index, _) => DiscCatalogOverlay(
+                          track: list.elementAtOrNull(index),
+                          motion: _rushing,
+                          reveal: phone
+                              ? _arrival.drive(
+                                  CurveTween(
+                                    curve: const Interval(
+                                      .56,
+                                      1,
+                                      curve: Curves.easeOut,
+                                    ),
+                                  ),
+                                )
+                              : null,
+                          name: name,
+                          index: index,
+                          length: list.length,
+                          emptyCount: widget.count,
+                          onChoose: _choose,
+                          providers: group?.providers ?? const ['netease'],
+                          onMore: busy
+                              ? null
+                              : (_) {
+                                  if (identical(widget.tracks, list)) {
+                                    unawaited(_options(index));
+                                  }
+                                },
+                          notice: widget.notice,
+                          onIndex: track == null || busy ? null : _openIndex,
+                          beforeIndex: [
+                            DesktopHint(
+                              message: '返回',
+                              child: Semantics(
+                                container: true,
+                                label: '返回',
+                                child: IconButton(
+                                  onPressed: widget.onClose,
+                                  icon: const Icon(
+                                    Icons.arrow_back_rounded,
+                                    color: discInk,
+                                    size: 19,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            DesktopHint(
+                              message: '播放全部',
+                              child: Semantics(
+                                container: true,
+                                label: '播放全部',
+                                child: IconButton(
+                                  onPressed: track == null || busy
+                                      ? null
+                                      : () => _start(0),
                                   color: discInk,
-                                  size: 19,
+                                  disabledColor: Colors.white30,
+                                  icon: const Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 23,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          DesktopHint(
-                            message: '播放全部',
-                            child: Semantics(
-                              container: true,
-                              label: '播放全部',
-                              child: IconButton(
-                                onPressed: track == null || busy
-                                    ? null
-                                    : () => _start(0),
-                                color: discInk,
-                                disabledColor: Colors.white30,
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 23,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                        afterIndex: widget.actions,
+                          ],
+                          afterIndex: widget.actions,
+                        ),
                       ),
                     ),
                   ),
@@ -561,6 +601,7 @@ class DiscCatalogBackground extends StatelessWidget {
   Widget build(BuildContext context) => _ArtworkTint(
     track?.cover ?? cover,
     surface,
+    retainWhileLoading: true,
     builder: (sample) => DiscBackdrop(
       tint: sample,
       accent: surface,
@@ -575,28 +616,41 @@ class DiscCatalogBackground extends StatelessWidget {
 /// A single responsive layout for the title, track details, toolbar and
 /// scrubber. Only the actions and the source of the tracks vary by host.
 class DiscCatalogOverlay extends StatelessWidget {
+  static bool _wide(Size usable) => usable.width >= usable.height * 1.35;
+  static bool _inlineInfo(Size usable) =>
+      usable.height < (_wide(usable) ? 230 : 420);
+
+  // The fan and its flight preview both use the space inside the controls.
+  // Hosts already account for the safe area and any transport below the fan.
+  static EdgeInsets phoneFanInsets(Size usable) {
+    if (_wide(usable)) return const EdgeInsets.only(top: 44, bottom: 40);
+    if (_inlineInfo(usable)) return const EdgeInsets.only(top: 96, bottom: 80);
+    return const EdgeInsets.only(top: 124, bottom: 90);
+  }
+
   const DiscCatalogOverlay({
     super.key,
     required this.track,
     required this.name,
     required this.index,
     required this.length,
-    required this.position,
+    required this.motion,
     required this.onChoose,
     required this.providers,
     required this.onIndex,
     required this.beforeIndex,
     required this.afterIndex,
+    this.reveal,
     this.emptyCount = '0 / 0',
-    this.rapid = false,
     this.onMore,
     this.notice,
   });
   final Track? track;
   final String name, emptyCount;
-  final bool rapid;
+  final Animation<double>? reveal;
+  final DiscCatalogMotion motion;
   final int index, length;
-  final AnimationController position;
+  AnimationController get position => motion.position;
   final ValueChanged<int> onChoose;
   final Iterable<String> providers;
   final VoidCallback? onIndex;
@@ -608,63 +662,145 @@ class DiscCatalogOverlay extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, box) {
       final track = this.track;
-      final small = box.maxWidth < 665;
+      final phone = phoneLayout(context);
+      final widePhone = phone && _wide(box.biggest);
+      final inlineInfo = phone && _inlineInfo(box.biggest);
+      final small = !phone && box.maxWidth < 665;
       final short = box.maxHeight < 520;
       final left = (box.maxWidth * .013).clamp(10.0, 22.0);
-      final infoWidth = small
+      final infoWidth = widePhone
+          ? math.max(box.maxWidth * .31, math.min(168.0, box.maxWidth * .44))
+          : phone
+          ? (inlineInfo ? box.maxWidth - 2 * left : box.maxWidth * .68)
+          : small
           ? math.min(box.maxWidth * .44, 290.0)
           : (box.maxWidth * .219).clamp(170.0, 385.0);
 
+      // During extraction the title stays with the case. The track and
+      // scrubber appear only as the stack fans out. Back stays available.
+      Widget details(Widget child) {
+        final animation = reveal;
+        if (animation == null) return child;
+        return IgnorePointer(
+          ignoring: animation.value < 1,
+          child: FadeTransition(opacity: animation, child: child),
+        );
+      }
+
       final toolbar = Row(
-        mainAxisSize: MainAxisSize.min,
+        mainAxisSize: phone ? MainAxisSize.max : MainAxisSize.min,
         children: [
-          ...beforeIndex,
-          DiscIndexButton(onPressed: onIndex, above: small),
-          ?afterIndex,
+          if (phone) ...[
+            beforeIndex.first,
+            const Spacer(),
+            for (final button in beforeIndex.skip(1)) details(button),
+          ] else
+            ...beforeIndex,
+          details(DiscIndexButton(onPressed: onIndex, above: small)),
+          if (afterIndex != null) details(afterIndex!),
         ],
+      );
+      late final count = details(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            _sourceIcons(providers, discInk, 13),
+            const SizedBox(width: 7),
+            Text(
+              track == null ? emptyCount : '${index + 1}  /  $length',
+              style: const TextStyle(
+                color: discInk,
+                fontWeight: FontWeight.w500,
+                letterSpacing: 1,
+                fontSize: 12,
+                fontFeatures: [ui.FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      );
+      late final title = Text(
+        name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: discSerif.copyWith(fontSize: short ? 17 : 21),
+      );
+      Widget phoneRuler() => details(
+        SizedBox(
+          height: 40,
+          child: DiscRuler(
+            count: length,
+            index: index,
+            readPosition: () => position.value,
+            motion: position,
+            label: '歌曲位置',
+            inkColor: discInk,
+            onSelect: onChoose,
+            onScrub: onIndex == null
+                ? null
+                : (value) => motion.scrub(
+                    value,
+                    reduced: MediaQuery.disableAnimationsOf(context),
+                  ),
+            onRelease: onIndex == null
+                ? null
+                : () {
+                    motion.reset();
+                    onChoose(position.value.round());
+                  },
+          ),
+        ),
       );
       return Stack(
         fit: StackFit.expand,
         children: [
           if (track != null)
             Positioned(
-              top: short ? 6 : 12,
+              top: phone
+                  ? 49
+                  : short
+                  ? 6
+                  : 12,
               left: left,
               width: infoWidth,
-              child: AnimatedSwitcher(
-                duration:
-                    rapid ||
-                        MediaQuery.disableAnimationsOf(context) ||
-                        position.velocity.abs() > 8
-                    ? Duration.zero
-                    : const Duration(milliseconds: 170),
-                child: DiscInfo(
-                  track,
-                  key: ValueKey(track.key),
-                  compact: short,
-                  end: onMore == null
-                      ? null
-                      : DesktopHint(
-                          message: '${track.title}的歌曲操作',
-                          child: Semantics(
-                            container: true,
-                            label: '${track.title}的歌曲操作',
-                            child: IconButton(
-                              onPressed: () => onMore!(track),
-                              visualDensity: VisualDensity.compact,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints.tightFor(
-                                width: 30,
-                                height: 28,
-                              ),
-                              icon: const Icon(
-                                Icons.more_horiz_rounded,
-                                color: discInk,
-                                size: 18,
+              child: details(
+                AnimatedSwitcher(
+                  duration:
+                      motion.rapid ||
+                          MediaQuery.disableAnimationsOf(context) ||
+                          position.velocity.abs() > 8
+                      ? Duration.zero
+                      : const Duration(milliseconds: 170),
+                  child: DiscInfo(
+                    track,
+                    key: ValueKey(track.key),
+                    compact: short || (phone && box.maxHeight < 595),
+                    inlineMetadata: inlineInfo,
+                    end: onMore == null
+                        ? null
+                        : DesktopHint(
+                            message: '${track.title}的歌曲操作',
+                            child: Semantics(
+                              container: true,
+                              label: '${track.title}的歌曲操作',
+                              child: IconButton(
+                                onPressed: () => onMore!(track),
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints.tightFor(
+                                  width: 30,
+                                  height: 28,
+                                ),
+                                icon: const Icon(
+                                  Icons.more_horiz_rounded,
+                                  color: discInk,
+                                  size: 18,
+                                ),
                               ),
                             ),
                           ),
-                        ),
+                  ),
                 ),
               ),
             ),
@@ -687,39 +823,53 @@ class DiscCatalogOverlay extends StatelessWidget {
             bottom: small ? 10 : null,
             child: Center(child: toolbar),
           ),
-          if (!small)
+          if (widePhone)
             Positioned(
-              left: box.maxWidth * .31,
-              right: box.maxWidth * .31,
+              left: left,
+              right: left,
+              bottom: 0,
+              height: 40,
+              child: Row(
+                spacing: 10,
+                children: [
+                  Expanded(flex: 3, child: title),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth * .42),
+                    child: FittedBox(fit: BoxFit.scaleDown, child: count),
+                  ),
+                  if (length > 1) Expanded(flex: 5, child: phoneRuler()),
+                ],
+              ),
+            )
+          else if (!small)
+            Positioned(
+              left: box.maxWidth * (phone ? .10 : .31),
+              right: box.maxWidth * (phone ? .10 : .31),
               bottom: short ? 5 : 13,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _sourceIcons(providers, discInk, 13),
-                      const SizedBox(width: 7),
-                      Text(
-                        track == null ? emptyCount : '${index + 1}  /  $length',
-                        style: const TextStyle(
-                          color: discInk,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 1,
-                          fontSize: 12,
-                          fontFeatures: [ui.FontFeature.tabularFigures()],
+                  if (inlineInfo)
+                    Row(
+                      spacing: 8,
+                      children: [
+                        Expanded(child: title),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: box.maxWidth * .46,
+                          ),
+                          child: FittedBox(fit: BoxFit.scaleDown, child: count),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: discSerif.copyWith(fontSize: short ? 17 : 21),
-                  ),
-                  if (length > 1 && box.maxHeight >= 414)
+                      ],
+                    )
+                  else ...[
+                    count,
+                    const SizedBox(height: 3),
+                    title,
+                  ],
+                  if (length > 1 && phone)
+                    SizedBox(width: box.maxWidth * .62, child: phoneRuler())
+                  else if (length > 1 && !phone && box.maxHeight >= 414)
                     SizedBox(
                       width: 186,
                       height: 25,
@@ -728,7 +878,7 @@ class DiscCatalogOverlay extends StatelessWidget {
                         child: SizedBox(
                           width: 284,
                           height: 40,
-                          child: _ShelfRuler(
+                          child: DiscRuler(
                             count: length,
                             index: index,
                             readPosition: () => position.value,
@@ -776,25 +926,40 @@ class _SlidingCase extends StatelessWidget {
   const _SlidingCase({
     required this.rect,
     required this.motion,
+    this.arrival,
     required this.cover,
     required this.surface,
   });
   final Rect rect;
   final Animation<double> motion;
+  final Animation<double>? arrival;
   final String cover;
   final Color surface;
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    animation: motion,
+    animation: arrival == null ? motion : Listenable.merge([motion, arrival]),
     child: RepaintBoundary(
       child: _JewelCase(cover: cover, surface: surface, width: rect.width),
     ),
     builder: (context, child) {
-      if (motion.isCompleted) return const SizedBox.shrink();
       final t = motion.value;
-      final x = Curves.easeInOutCubic.transform(t) * rect.width * 1.23;
-      final fade = const Interval(.55, .94, curve: Curves.easeIn).transform(t);
+      final reveal = arrival == null
+          ? 1.0
+          : const Interval(
+                  .56,
+                  .89,
+                  curve: Curves.easeInOut,
+                ).transform(arrival!.value) *
+                const Interval(.58, 1, curve: Curves.easeInOut).transform(t);
+      if (motion.isCompleted && reveal == 1) return const SizedBox.shrink();
+      final x = arrival == null
+          ? Curves.easeInOutCubic.transform(t) * rect.width * 1.23
+          : Curves.easeInOutCubic.transform(t) *
+                (rect.left + rect.width * (.72 + .32 * reveal));
+      final fade = arrival != null
+          ? reveal
+          : const Interval(.55, .94, curve: Curves.easeIn).transform(t);
       return Positioned.fromRect(
         rect: rect.shift(Offset(-x, 0)),
         child: IgnorePointer(
@@ -811,10 +976,12 @@ class _SongIndex extends StatefulWidget {
     required this.selected,
     required this.compact,
     required this.searchable,
+    required this.cloud,
+    required this.hideHeader,
   });
   final List<Track> tracks;
   final int selected;
-  final bool compact, searchable;
+  final bool compact, searchable, cloud, hideHeader;
   @override
   State<_SongIndex> createState() => _SongIndexState();
 }
@@ -874,13 +1041,13 @@ class _SongIndexState extends State<_SongIndex> {
     return DiscIndexSurface(
       child: Column(
         children: [
-          bar,
+          if (!widget.hideHeader) bar,
           if (widget.searchable)
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 5, 12, 7),
               child: _SearchField(
                 controller: _query,
-                hint: '在云盘中搜索',
+                hint: widget.cloud ? '在云盘中搜索' : '在歌单中搜索',
                 desktop: true,
                 onChanged: _filter,
               ),
@@ -888,7 +1055,10 @@ class _SongIndexState extends State<_SongIndex> {
           Expanded(
             child: count == 0
                 ? const Center(
-                    child: Text('没有匹配的歌曲', style: TextStyle(color: muted)),
+                    child: Text(
+                      '没有匹配的歌曲',
+                      style: TextStyle(color: DesktopPalette.muted),
+                    ),
                   )
                 : DiscIndexScroll(
                     controller: _controller,

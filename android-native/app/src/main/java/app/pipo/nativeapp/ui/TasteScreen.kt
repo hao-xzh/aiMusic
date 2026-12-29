@@ -29,7 +29,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,7 +67,7 @@ import coil.compose.AsyncImage
 import java.time.Instant
 import java.time.ZoneId
 
-private const val TasteArtwork = "file:///android_asset/artwork/login-music-classics.png"
+private const val TasteArtwork = "file:///android_asset/artwork/login-music-classics-handdrawn.webp"
 private val GenreColors = listOf(PipoColors.Mint, PipoColors.TasteGold, PipoColors.TasteBlue)
 
 @Composable
@@ -91,7 +90,7 @@ fun TasteScreen() {
                 Spacer(Modifier.height(28.dp))
             }
             if (artists.isNotEmpty()) {
-                SectionTitle("常听艺人")
+                SectionTitle("常听歌手")
                 ArtistGrid(artists)
                 Spacer(Modifier.height(28.dp))
             }
@@ -119,7 +118,7 @@ private fun TasteHero(profile: TasteProfile?, onBack: (() -> Unit)?) {
         )))
         Column(Modifier.fillMaxWidth().statusBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                IconButton(onClick = { onBack?.invoke() }, modifier = Modifier.align(Alignment.CenterStart)) {
+                PipoIconButton(onClick = { onBack?.invoke() }, modifier = Modifier.align(Alignment.CenterStart)) {
                     Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "返回", tint = PipoColors.Ink, modifier = Modifier.size(28.dp))
                 }
                 Text("音乐口味", color = PipoColors.Ink, fontSize = 17.sp, fontWeight = FontWeight.Medium)
@@ -129,10 +128,10 @@ private fun TasteHero(profile: TasteProfile?, onBack: (() -> Unit)?) {
                 Spacer(Modifier.height(20.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Box(Modifier.width(18.dp).height(2.dp).background(PipoColors.Mint, CircleShape))
-                    Text("你的音乐画像", color = PipoColors.TasteMuted, fontSize = 13.sp, lineHeight = 20.sp)
+                    Text("你的口味画像", color = PipoColors.TasteMuted, fontSize = 13.sp, lineHeight = 20.sp)
                 }
                 Spacer(Modifier.height(8.dp))
-                val summary = profile?.summary?.takeIf { it.isNotBlank() } ?: "还没有音乐画像"
+                val summary = profile?.summary?.takeIf { it.isNotBlank() } ?: "暂无口味画像"
                 val compact = summary.length > 28
                 Text(summary, color = PipoColors.Ink,
                     style = TextStyle(
@@ -141,18 +140,18 @@ private fun TasteHero(profile: TasteProfile?, onBack: (() -> Unit)?) {
                         letterSpacing = (-0.6).sp, lineBreak = LineBreak.Heading,
                     ),
                     modifier = Modifier.widthIn(max = if (compact) 520.dp else 260.dp).semantics { heading() })
-                Text("从对话、收藏与聆听，持续了解你", color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 21.sp,
+                Text("根据你的对话、喜欢的歌曲和播放记录持续更新", color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 21.sp,
                     modifier = Modifier.padding(top = 12.dp))
                 if (profile != null) {
                     if (profile.moods.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
                         ChipFlow(profile.moods)
                     }
-                    Text("来自 ${profile.sourcePlaylistCount} 张歌单 · ${profile.sampledTrackCount} 首分析样本",
+                    Text("基于 ${profile.sourcePlaylistCount} 个歌单中的 ${profile.sampledTrackCount} 首歌曲",
                         color = PipoColors.TasteMuted, fontSize = 12.sp, lineHeight = 18.sp,
                         modifier = Modifier.padding(top = 12.dp))
                 } else {
-                    Text("你明确表达的偏好和近期聆听记录仍可在下方查看。", color = PipoColors.TasteMuted,
+                    Text("你的偏好和最近的播放记录可在下方查看", color = PipoColors.TasteMuted,
                         fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 12.dp))
                 }
                 Spacer(Modifier.height(28.dp))
@@ -173,10 +172,15 @@ private fun UnifiedTasteSection(profile: TasteProfile?) {
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { loadError = true }
     }
-    SectionTitle("你明确说过")
+    SectionTitle("你的偏好")
     if (explicit.isEmpty()) {
-        Text("还没有记录长期偏好。你可以告诉 AI 喜欢或不喜欢什么；一次点歌不会被直接记作长期喜好。",
-            color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 22.sp)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (snapshot != null && !loadError) {
+                PipoEmptyArtwork(EmptyArtworkKind.Taste, Modifier.align(Alignment.CenterHorizontally), size = 96.dp)
+            }
+            Text("还没有记录偏好。可以聊聊你喜欢的歌手或听感，比如“工作时更喜欢简单编曲”；单次点歌不会被记为偏好。",
+                color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 22.sp)
+        }
     }
     val actionLineHeight = with(LocalDensity.current) { 24.sp.toDp() }
     val actionHeight = (actionLineHeight + 24.dp).coerceAtLeast(48.dp)
@@ -187,40 +191,44 @@ private fun UnifiedTasteSection(profile: TasteProfile?) {
         // 无容器缩进：正文、来源、分隔线与标题共用页面左边界。
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f).padding(top = textTopInset, bottom = 12.dp, end = 12.dp)) {
-                Text("${if (fact.liked) "偏爱" else "尽量避开"} · ${fact.value}", color = PipoColors.Ink,
+                val label = if (fact.dimension == "listening_style") {
+                    if (fact.liked) "听感偏好" else "听感避开"
+                } else if (fact.liked) "偏爱" else "尽量避开"
+                Text("$label · ${fact.value}", color = PipoColors.Ink,
                     fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium)
-                Text("对话 · ${dateOnly(fact.updatedAt / 1000)} · “${fact.evidence}”", color = PipoColors.TasteMuted,
+                val source = if (fact.fromSettings) "设置 · 关于你" else "对话 · ${dateOnly(fact.updatedAt / 1000)}"
+                Text("$source · “${fact.evidence}”", color = PipoColors.TasteMuted,
                     fontSize = 12.sp, lineHeight = 18.sp)
             }
-            TextButton(
+            if (!fact.fromSettings) TextButton(
                 onClick = { PipoGraph.userTaste.forget(fact.key) }, contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.width(actionWidth).height(actionHeight)
-                    .semantics { contentDescription = "忘记偏好：${fact.value}" },
+                    .semantics { contentDescription = "删除偏好：${fact.value}" },
             ) {
-                Text("忘记", color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 24.sp, maxLines = 1,
+                Text("删除", color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 24.sp, maxLines = 1,
                     textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
             }
         }
     }
     Spacer(Modifier.height(24.dp))
-    SectionTitle("最近的聆听")
+    SectionTitle("最近在听")
     val recent = snapshot?.behavior
-    Text(recent?.brief() ?: if (loadError) "聆听记录暂时读取失败，下次进入时重试。"
-        else if (snapshot == null) "正在整理聆听记录…"
-        else "继续聆听，听完、重听和跳过会逐渐形成近期倾向。",
+    Text(recent?.brief() ?: if (loadError) "播放记录加载失败，请稍后再试"
+        else if (snapshot == null) "加载中…"
+        else "多听一些歌后，这里会显示你最近的倾向",
         color = PipoColors.TasteMuted, fontSize = 14.sp, lineHeight = 22.sp)
     if (recent?.hasSignal == true) {
-        Text("依据 ${recent.observedCount} 条播放记录 · 近期信号会随时间减弱",
+        Text("基于最近 ${recent.observedCount} 次播放",
             color = PipoColors.TasteMuted, fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp))
     }
     snapshot?.takeIf { it.libraryCount > 0 }?.let { value ->
         Spacer(Modifier.height(24.dp))
-        SectionTitle("收藏中的音乐人")
-        Text("来自资料库 ${value.libraryCount} 首歌曲，作为探索起点", color = PipoColors.TasteMuted,
+        SectionTitle("资料库中的歌手")
+        Text("统计自资料库中的 ${value.libraryCount} 首歌曲", color = PipoColors.TasteMuted,
             fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(bottom = 12.dp))
         ChipFlow(value.libraryArtists.take(8))
     }
-    Text("本次点歌要求始终优先。长期偏好帮助选歌，近期情绪随聆听变化。",
+    Text("Pipo 会优先满足你当下的点歌要求，再参考以上偏好选歌",
         color = PipoColors.TasteMuted, fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 24.dp))
 }
 
@@ -359,7 +367,7 @@ private fun ArtistGrid(artists: List<ArtistAffinity>) {
                                 color = PipoColors.TasteMuted, fontSize = 11.sp, lineHeight = 17.sp)
                             Text(artist.name, color = PipoColors.Ink, fontSize = 16.sp, lineHeight = 23.sp,
                                 fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
-                            Text("亲和度 ${(artist.affinity.tasteStrength() * 100).toInt()}", color = PipoColors.TasteMuted,
+                            Text("匹配度 ${(artist.affinity.tasteStrength() * 100).toInt()}%", color = PipoColors.TasteMuted,
                                 fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp))
                         }
                     }

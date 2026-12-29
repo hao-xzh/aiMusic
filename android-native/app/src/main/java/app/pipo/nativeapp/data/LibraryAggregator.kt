@@ -55,7 +55,7 @@ object LibraryAggregator {
         val skipHotArtists: List<String>,
     )
 
-    fun aggregate(
+    suspend fun aggregate(
         library: List<NativeTrack>,
         featuresStore: AudioFeaturesStore,
         semanticStore: TrackSemanticStore,
@@ -64,6 +64,7 @@ object LibraryAggregator {
     ): Aggregate {
         val total = library.size
         if (total == 0) return EMPTY
+        semanticStore.awaitLoaded()
 
         // ---- 艺人 / 专辑频次 ----
         val artistCounts = HashMap<String, Int>()

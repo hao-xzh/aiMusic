@@ -25,30 +25,32 @@ import androidx.compose.ui.unit.sp
 /** The frozen contract's smoky fields; normal text flow grows for font scaling. */
 @Composable
 internal fun BrowseSearchField(value: String, onValueChange: (String) -> Unit, hint: String, onSearch: (() -> Unit)? = null, glass: Boolean = false, modifier: Modifier = Modifier) {
+    val colors = LocalBrowseCoverColors.current
+    val fieldTint = if (colors.lightSurface) colors.ink else Color.White
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         singleLine = true,
-        textStyle = TextStyle(color = BrowseInk, fontSize = 16.sp),
-        cursorBrush = SolidColor(BrowseInk),
+        textStyle = TextStyle(color = colors.ink, fontSize = 16.sp),
+        cursorBrush = SolidColor(colors.ink),
         keyboardOptions = KeyboardOptions(imeAction = if (onSearch != null) ImeAction.Search else ImeAction.Done),
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() }),
         modifier = modifier.fillMaxWidth().semantics { contentDescription = hint },
         decorationBox = { field ->
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(PipoDimens.SurfaceCornerDp))
-                    .background(if (glass) Color.Transparent else Color.White.copy(alpha = 0.035f))
-                    .border(0.5.dp, Color.White.copy(alpha = if (glass) 0f else 0.12f), RoundedCornerShape(PipoDimens.SurfaceCornerDp))
+                    .background(if (glass) Color.Transparent else fieldTint.copy(alpha = 0.035f))
+                    .border(0.5.dp, fieldTint.copy(alpha = if (glass) 0f else 0.12f), RoundedCornerShape(PipoDimens.SurfaceCornerDp))
                     .heightIn(min = 48.dp).padding(start = 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SearchIcon(BrowseMuted, Modifier.size(22.dp))
+                SearchIcon(colors.muted, Modifier.size(22.dp))
                 Box(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 12.dp)) {
-                    if (value.isEmpty()) Text(hint, color = BrowseMuted, fontSize = 16.sp)
+                    if (value.isEmpty()) Text(hint, color = colors.muted, fontSize = 16.sp)
                     field()
                 }
                 if (value.isNotEmpty()) IconButton(onClick = { onValueChange("") }, modifier = Modifier.semantics { contentDescription = "清空" }) {
-                    CloseIcon(BrowseMuted, Modifier.size(18.dp))
+                    CloseIcon(colors.muted, Modifier.size(18.dp))
                 }
             }
         },

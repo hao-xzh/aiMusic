@@ -1,0 +1,244 @@
+{
+  "manifest_version": 3,
+  "manifest_kind": "execution_control",
+  "scope_id": "android-goal-driven-agent",
+  "objective": "完成既有目标驱动Agent，并接通语音/文字同源上下文、增量记忆、自然音乐讨论和可修订听感偏好。",
+  "canonical_execution_manifest": "android-native/agent-manifest.json",
+  "work_queue_status": "completed",
+  "source_index_ref": "docs/development/goal-agent-plan.md",
+  "items": [
+    {
+      "item_id": "AGENT-1",
+      "title": "模型理解语义，去除关键词覆盖与固定路线",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已移除原话关键词改写、固定DJ路线及业务调用上限。 静态差异检查通过；统一编译由AGENT-6记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-2",
+      "title": "选歌和队列编辑分开，开放可组合能力",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-1"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接通有序多曲目选择、通用播放/队列原语与现有制作工具。 静态差异检查通过；统一编译由AGENT-6记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-3",
+      "title": "异步真实回执、顺序与防重恢复",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-2"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已统一前后台实际写入读回、revision与持久操作回执。 静态差异检查通过；统一编译由AGENT-6记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-4",
+      "title": "目标持续执行与自然结束",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-3"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "工具回执回传模型持续执行，移除自动收尾和结尾文案审查。 静态差异检查通过；统一编译由AGENT-6记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-5",
+      "title": "执行中补充、更正和停止",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-4"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "运行中输入持久化并在工具边界消费，显式停止及末尾输入竞态已接线。 静态差异检查通过；统一编译由AGENT-6记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-6",
+      "title": "精简提示与工具协议，稳定批次验证",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-5"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "提示与工具定义已拆分，Kotlin编译及差异检查通过；运行边界见交付说明。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-7",
+      "title": "上下文分层、压缩续作与稳定前缀",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "稳定历史与动态快照分层，完整目标与引用按需读取；最终Kotlin编译通过。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-8",
+      "title": "有来源的长期记忆与口味库增量整合",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-7"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "证据/来源/修订、纠正与遗忘屏障、异步增量口味学习已实现；最终Kotlin编译通过。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-9",
+      "title": "缓存用量归一化与扩展批次验证",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-8"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "服务缓存用量归一化；Kotlin编译、Rust宿主cargo check及diff检查通过，实际命中率未测量。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-10",
+      "title": "统一24小时会话与执行记录生命周期",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "旧会话与终态任务/已确认操作回执按24小时清理，活跃与恢复引用受保护；静态检查和Kotlin编译通过。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-11",
+      "title": "临时文件和生成音频安全回收",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-10"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "24小时成品/临时文件/旧会话索引回收、作业瘦身和防重退休已实现，独立源码审查无明确major/blocking；最终编译由AGENT-12记录。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-12",
+      "title": "自动调度、并发保护与验证",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-11"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "统一生命周期、播放/生产并发保护与恢复已接通，Kotlin最终编译和diff检查通过；无运行/实际删除验证，详见交付说明。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-11"
+    },
+    {
+      "item_id": "AGENT-13",
+      "title": "共享上下文与自然语言口味",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "前后台Agent与Live启动接通共享上下文；自然听感偏好、修正、删除和推荐提示接通。定点空白检查通过，统一构建由AGENT-15执行。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-12"
+    },
+    {
+      "item_id": "AGENT-14",
+      "title": "通话增量同步、逐轮归档与委派隔离",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-13"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接通版本事实同步、逐轮修订归档和原始来源学习，Live委派意图分流及工具权限；审查发现的迟到转写隐藏问题已修复。构建验包归AGENT-15，实际通话未验证。",
+      "result_ref": "docs/development/goal-agent-plan.md",
+      "audit_ref": null,
+      "updated_at": "2026-11-12"
+    },
+    {
+      "item_id": "AGENT-15",
+      "title": "稳定批次审查与Android交付",
+      "source_ref": "docs/development/goal-agent-plan.md",
+      "contract_ref": null,
+      "depends_on": [
+        "AGENT-14"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Release重编译、lint、签名/版本/ABI/CRC/对齐及新增功能验包通过；实际通话未验证，手测路径和边界见交付说明。",
+      "result_ref": "android-native/release-apks/Pipo-0.4.12-41-live-shared-memory-20261112-161011-arm64.json",
+      "audit_ref": "docs/development/goal-agent-plan.md",
+      "updated_at": "2026-11-12"
+    }
+  ],
+  "updated_at": "2026-11-12"
+}

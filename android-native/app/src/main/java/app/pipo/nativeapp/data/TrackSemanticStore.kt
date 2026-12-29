@@ -1,6 +1,11 @@
 package app.pipo.nativeapp.data
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -13,51 +18,45 @@ import java.util.concurrent.ConcurrentHashMap
  *   - LLM 调用很贵，所以这层 cache 永远先查内存再查盘
  */
 class TrackSemanticStore(context: Context) {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val app = context.applicationContext
+    private val prefs by lazy { app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     private val memory = ConcurrentHashMap<String, TrackSemanticProfile>()
 
-    init {
+    private val loaded = CoroutineScope(SupervisorJob() + Dispatchers.IO).async {
         loadAll().forEach { (id, p) -> memory[id] = p }
     }
 
-    fun get(trackId: String): TrackSemanticProfile? = memory[trackId]
+    /** 决策和写入前等待历史数据；同步读取仅提供已就绪的内存快照。 */
+    suspend fun awaitLoaded() { loaded.await() }
+
+    fun get(trackId: String): TrackSemanticProfile? = if (loaded.isCompleted) memory[trackId] else null
 
     fun getMany(trackIds: Collection<String>): Map<String, TrackSemanticProfile> {
         val out = LinkedHashMap<String, TrackSemanticProfile>(trackIds.size)
+        if (!loaded.isCompleted) return out
         for (id in trackIds) memory[id]?.let { out[id] = it }
         return out
     }
 
-    fun has(trackId: String): Boolean = memory.containsKey(trackId)
+    fun has(trackId: String): Boolean = loaded.isCompleted && memory.containsKey(trackId)
 
-    @Synchronized
-    fun put(profile: TrackSemanticProfile) {
-        memory[profile.trackId] = profile
-        persistMerge(profile)
-    }
+    suspend fun put(profile: TrackSemanticProfile) = putAll(listOf(profile))
 
-    @Synchronized
-    fun putAll(profiles: Collection<TrackSemanticProfile>) {
+    suspend fun putAll(profiles: Collection<TrackSemanticProfile>) {
         if (profiles.isEmpty()) return
-        profiles.forEach { memory[it.trackId] = it }
-        // 一次落盘，避免多次 commit
-        val current = readJsonMap()
-        profiles.forEach { current.put(it.trackId, encode(it)) }
-        capAndWrite(current)
+        awaitLoaded()
+        withContext(Dispatchers.IO) {
+            synchronized(this@TrackSemanticStore) {
+                profiles.forEach { memory[it.trackId] = it }
+                val current = readJsonMap()
+                profiles.forEach { current.put(it.trackId, encode(it)) }
+                capAndWrite(current)
+            }
+        }
     }
 
-    fun count(): Int = memory.size
-
-    // @Synchronized:read-modify-write 必须串行;put 已经持锁,这里嵌套 sync 是 reentrant
-    // OK。如果未来从其他入口直接调 persistMerge 也安全。
-    @Synchronized
-    private fun persistMerge(profile: TrackSemanticProfile) {
-        val current = readJsonMap()
-        current.put(profile.trackId, encode(profile))
-        capAndWrite(current)
-    }
+    fun count(): Int = if (loaded.isCompleted) memory.size else 0
 
     private fun readJsonMap(): JSONObject {
         val raw = prefs.getString(KEY, null) ?: return JSONObject()

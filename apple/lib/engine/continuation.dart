@@ -104,17 +104,18 @@ extension QueueRecommendations on PlaybackEngine {
   }
 
   void applyManualPlaybackMode() {
+    onPlaybackOverride();
     final source = _plan ?? _pausedRadioPlan;
     if (source == null) return;
     _tasteRefill?.cancel();
     // A mode toggle keeps this queue's recommendation context. Replacing
     // the queue or changing accounts discards it in _setQueuePlan.
     final resume =
-        Platform.isMacOS && pref('playbackMode', 'PlaylistLoop') == 'AiRadio';
+        isDesktop && pref('playbackMode', 'PlaylistLoop') == 'AiRadio';
     _plan = resume
         ? _QueuePlan('AiRadio', home: source.home, goal: source.goal)
         : null;
-    _pausedRadioPlan = !resume && Platform.isMacOS ? source : null;
+    _pausedRadioPlan = !resume && isDesktop ? source : null;
     _continuation = null;
     _radioRetryAfter = null;
     _queueDataChanged();
@@ -126,7 +127,7 @@ extension QueueRecommendations on PlaybackEngine {
 
   bool _filterUpcoming() {
     final at = _localIndex;
-    if (at < 0 || _mixing || !Platform.isMacOS) return false;
+    if (at < 0 || _mixing || !isDesktop) return false;
     final previous = _entries.length;
     for (var i = previous - 1; i > at; i--) {
       final item = _entries[i];
@@ -142,7 +143,7 @@ extension QueueRecommendations on PlaybackEngine {
   }
 
   void refreshQueueTaste() {
-    if (!Platform.isMacOS ||
+    if (!isDesktop ||
         _disposed ||
         !_ready ||
         _playbackOwner(accounts) != _playbackAccount) {
@@ -183,7 +184,7 @@ extension QueueRecommendations on PlaybackEngine {
     }
     if (_continuation case final continuation?) return continuation;
     if (!force && _entries.length - _localIndex - 1 > 3) return Future.value();
-    if ((!force || !Platform.isMacOS) &&
+    if ((!force || !isDesktop) &&
         _radioRetryAfter?.isAfter(DateTime.now()) == true) {
       return Future.value();
     }

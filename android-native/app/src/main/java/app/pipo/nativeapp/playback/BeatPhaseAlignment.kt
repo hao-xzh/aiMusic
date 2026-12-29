@@ -54,6 +54,29 @@ internal data class BeatPhaseAlignment private constructor(
             return BeatPhaseAlignment(firstA * 1000.0, 60_000.0 / bpmA, firstB * 1000.0, 60_000.0 / bpmB)
         }
 
+        /**
+         * 结构拍网格版：以规划器选出的两个强拍（上一首出段起点、下一首入点）为本地锚点，
+         * 长曲的拍网格漂移不会累积到接缝处。[tempoRatio] 已折算半拍/倍拍（下一首/上一首）。
+         */
+        fun fromGrid(
+            currentAnchorMs: Long,
+            currentBpm: Double,
+            nextAnchorMs: Long,
+            tempoRatio: Double,
+        ): BeatPhaseAlignment? {
+            if (!currentBpm.isFinite() || currentBpm !in 45.0..220.0) return null
+            if (!tempoRatio.isFinite() || tempoRatio <= 0.0) return null
+            // 速度比 = 下一首 BPM / 上一首 BPM；变速到对齐需要 1/ratio，必须在温和范围内。
+            if (1.0 / tempoRatio !in MIN_TEMPO_RATIO..MAX_TEMPO_RATIO) return null
+            val currentBeatMs = 60_000.0 / currentBpm
+            return BeatPhaseAlignment(
+                currentAnchorMs.toDouble(),
+                currentBeatMs,
+                nextAnchorMs.toDouble(),
+                currentBeatMs / tempoRatio,
+            )
+        }
+
         const val MIN_TEMPO_RATIO = 0.965
         const val MAX_TEMPO_RATIO = 1.035
         private const val MIN_CONFIDENCE = 0.45

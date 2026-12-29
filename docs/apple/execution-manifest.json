@@ -1,0 +1,1348 @@
+{
+  "manifest_version": 3,
+  "manifest_kind": "execution_control",
+  "scope_id": "pipo-apple-flutter",
+  "objective": "沿用当前 android-native/app 的功能、交互和资源，使用 Flutter 开发 iPhone、iPad 和 Mac 版 Pipo，保留已完成的桌面 CD 盒墙、歌单和队列、播放与歌词、账号恢复、助手、性能优化和 Windows 独立源码交付。历史要求由原工作项保留。本批在现有 Mac 推荐引擎中接入安卓版按口味主动找歌、在线曲目核验和后台排序，保持首屏响应与既有播放行为，交付本机正式版。 本批在 apple/ 现有 iPhone 入口适配已确认的 8 张手机效果图和双向手势转场，保留桌面、iPad 宽屏和原生安卓。 2026-12-29 对现有 Flutter 全链路作无感优化和明确错误修复，保持画面、动画、音质和正常交互不变。 手机跟进 Windows 共享页面、两类队列与唱片转场，补齐原生歌词 HDR 和系统媒体控件，交付兼容更新的安卓试用包。 同步安卓原生歌词排版，清理旧插画，补齐手机及 Windows 弹窗，APK 只交付小米 17 Ultra 的 arm64 试用包。 手机 QQ 音乐登录默认扫码，另提供受限 QQ 唤起并核对原授权回调。 2026-12-29 起 Windows 并入 aiMusic 的 apple/ 多端工程，仅维护原仓库。手机保留扫码登录。",
+  "canonical_execution_manifest": "docs/apple/execution-manifest.json",
+  "work_queue_status": "complete",
+  "items": [
+    {
+      "item_id": "BASE",
+      "title": "Flutter Apple 工程、资源、共享数据与路由约定",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/PipoNativeApp.kt",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已验证 iOS 模拟器与 Mac 调试包，参见 docs/apple/validation.md",
+      "result_ref": "apple/lib/core.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "BRIDGE",
+      "title": "原生 Rust 服务、音频处理和模型能力复用",
+      "source_ref": "android-native/native-bridge/src/lib.rs",
+      "contract_ref": null,
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "两端静态库已编译并链接，模型和外部调用验证边界见 docs/apple/validation.md",
+      "result_ref": "apple/native/src/lib.rs",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "ENTRY",
+      "title": "欢迎、登录、多音源账号和设置",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/LoginScreen.kt",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测横屏欢迎、空表单、搜索来源和侧滑返回",
+      "result_ref": "apple/lib/entry.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "BROWSE",
+      "title": "首页封面墙、搜索、资料库、详情、口味、唱片架",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/BrowseHost.kt",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测首页、资料库、封面修改和窗口适配，范围见 docs/apple/validation.md",
+      "result_ref": "apple/lib/browse.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "PLAYER",
+      "title": "播放器、歌词、队列、横屏和转场",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/PlayerScreen.kt",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测双语歌词、跳转、队列和换曲，真机 HDR 见 docs/apple/validation.md",
+      "result_ref": "apple/lib/player.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "AGENT",
+      "title": "助手、语音、工具调用、记忆、MCP",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/NativeAiPet.kt",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接入助手、语音和工程工具，需外部服务的验证见 docs/apple/validation.md",
+      "result_ref": "apple/lib/assistant.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:35:43+08:00"
+    },
+    {
+      "item_id": "ENGINE",
+      "title": "播放服务、缓存、推荐、无缝切换、Mixtape 与 Studio",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/playback",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本地自动换曲与队列已复测，专业音频及外部服务验证边界见 docs/apple/validation.md",
+      "result_ref": "apple/lib/engine.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:35:43+08:00"
+    },
+    {
+      "item_id": "HOST",
+      "title": "应用状态、来源路由、系统媒体、一起听与组件",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/PipoGraph.kt",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测三端路由、设置恢复和 Mac 快捷键，见 docs/apple/validation.md",
+      "result_ref": "apple/lib/app_state.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "VERIFY",
+      "title": "三端构建、交互和动效验收",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui",
+      "contract_ref": null,
+      "depends_on": [
+        "BASE",
+        "BRIDGE",
+        "ENTRY",
+        "BROWSE",
+        "PLAYER",
+        "HOST"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本机与模拟器可执行路径已复核，iPad 自由缩窗限制和外部验证边界见交付说明",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-25T20:54:26+08:00"
+    },
+    {
+      "item_id": "MAC_STAGE",
+      "title": "Mac 首页唱片陈列、欢迎页与顶部导航",
+      "source_ref": "apple/lib/main.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "BROWSE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Mac 已实测单首黑胶、三张封套、满幅唱片墙、横拖和点播，见 docs/apple/validation.md",
+      "result_ref": "apple/lib/browse/desktop_home.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-26T13:13:20+08:00"
+    },
+    {
+      "item_id": "MAC_DOCK",
+      "title": "Mac 常驻播放条与定位操作",
+      "source_ref": "apple/lib/navigation.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "HOST"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测拖动、恢复和队列同步，见 docs/apple/validation.md",
+      "result_ref": "apple/lib/desktop_dock.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-26T00:04:48+08:00"
+    },
+    {
+      "item_id": "MAC_LYRICS",
+      "title": "Mac 播放与逐字歌词版面",
+      "source_ref": "apple/lib/player/screen.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "PLAYER"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Mac 已实测播放与歌词两态、唱片转场和重复曲目操作，见 docs/apple/validation.md",
+      "result_ref": "apple/lib/player/desktop.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-26T13:13:20+08:00"
+    },
+    {
+      "item_id": "MAC_COLLECTION",
+      "title": "Mac 资料库与搜索版面",
+      "source_ref": "apple/lib/browse/library.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "BROWSE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复核歌单详情、搜索快捷键和返回，见 docs/apple/validation.md",
+      "result_ref": "apple/lib/browse/library.dart",
+      "audit_ref": null,
+      "updated_at": "2026-12-26T00:04:48+08:00"
+    },
+    {
+      "item_id": "MAC_SHELF_1228",
+      "title": "歌单唱片架、手机图标与封面融合、滚动性能",
+      "source_ref": "apple/lib/browse/library.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_COLLECTION",
+        "MAC_DOCK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对图标、融色、首个空闲帧展开逻辑、实时拖动、滚轮、详情、卡片点播与时间线。纯鼠标停稳响应未独立计时。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_WALL_PAN",
+      "title": "Mac 首页封面墙双向拖动与惯性",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/HomeCoverWall.kt",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_STAGE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "实测多方向拖动、惯性、滚轮、右击和点播，底栏同步。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_QQ_AUTH",
+      "title": "QQ 音乐扫码回调与账号刷新",
+      "source_ref": "apple/lib/qq.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "ENTRY",
+        "HOST"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "实测 Mac 二维码加载、刷新、切换与取消，iPhone 移动页加载及返回。真实扫码授权与账号同步需本人操作。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_NOW_PLAYING",
+      "title": "宽窗合并播放与歌词，融合封面",
+      "source_ref": "apple/lib/player/screen.dart",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_LYRICS",
+        "MAC_DOCK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对宽屏合并、紧凑与窄窗、封面渐隐、歌词聚焦和逐级返回。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_LYRIC_RENDER",
+      "title": "逐字歌词行距、扫色、封面换色及 HDR",
+      "source_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_LYRICS"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "实测逐字扫色、错时跟随、快句和双语换行。HDR 内核编译通过，显示器未提供额外亮度。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_QUEUE_RACK",
+      "title": "Mac 当前播放列表右侧展开纵向 3D 唱片架",
+      "source_ref": "用户提供 b3885572f08e13aff08e1fb77ace86a0.jpg 与侧边展开指示",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "实测右侧唱片架预览、单向切歌、队列列表同步及收起保留原封面。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T12:43:40+08:00"
+    },
+    {
+      "item_id": "MAC_DISC_FLOW",
+      "title": "Mac 歌单详情和播放页共用 CD",
+      "source_ref": "用户分享的小红书视频 6adaf7d0000000002a0116ac 与本轮补充要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "保留唱片斜向轨迹，前一张到位后下一张再从其背面展开。已在本机资料库实测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T22:53:26+08:00"
+    },
+    {
+      "item_id": "MAC_CD_LYRICS",
+      "title": "Mac 居中歌词和逐行上行",
+      "source_ref": "用户 12 月 28 日补充的 Apple Music 网页版播放背景与 HDR 要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已在本机核对播放页随封面流动的背景和白色歌词，当前屏幕无 EDR 余量。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T21:11:12+08:00"
+    },
+    {
+      "item_id": "MAC_ELASTIC_AUDIO",
+      "title": "Mac 底部弹性进度条",
+      "source_ref": "用户分享的小红书视频 6adaf7d0000000002a0116ac 与本轮补充要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "两处进度条均已实测高位拖动、端头随动、回弹和实际跳转。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_JEWEL_SHELF",
+      "title": "透明 CD 盒翻面、悬浮和滚动操作",
+      "source_ref": "codex://threads/01a2bbf5-cce5-7023-b527-836ae1a2e8ec 与 12 月 28 日续接要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复测点击翻面、滚动收拢和刻度拖动吸附，保留歌单浏览位置。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_WALL_DISC_DOCK",
+      "title": "满幅盒墙、统一桌面播放条与 CD 联动",
+      "source_ref": "codex://threads/01a2bbf5-cce5-7023-b527-836ae1a2e8ec 与 12 月 28 日续接要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "实测错位满幅盒墙、同向标题、出盒入场、专辑色玻璃和缩回小 CD 的落点。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_CLOUD_DISCS",
+      "title": "网易云盘直达同款 CD 详情",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "网易云盘直达详情，本机载入 242 首，已复测索引、点播、刷新及返回。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_CHAT_TAB",
+      "title": "桌面音乐助手改为常驻宽屏 Tab",
+      "source_ref": "codex://threads/01a2bc3f-3e4c-7852-931e-6b0c10f04cc3",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "宽屏助手常驻侧栏，本机实测 80% 内容宽度和四首歌单的播放与返回。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_QUEUE_BAR",
+      "title": "播放条上展为宽版横向队列",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "队列与歌单共用横向曲线和曲目面板。已在本机验证展开、收起、曲目定位以及环形菜单。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T22:53:26+08:00"
+    },
+    {
+      "item_id": "MAC_QUIET_RESTORE",
+      "title": "Mac 调试版静默恢复登录",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本机多次更新启动未弹密码框。旧 QQ 授权不可静默读取，待本人扫码验证安全隔区跨版本恢复。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T19:41:17+08:00"
+    },
+    {
+      "item_id": "MAC_SCENE_PERF",
+      "title": "首页、播放器、歌单架与详情性能",
+      "source_ref": "codex://threads/01a2bbf5-cce5-7023-b527-836ae1a2e8ec 与 12 月 28 日续接要求",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_JEWEL_SHELF",
+        "MAC_WALL_DISC_DOCK",
+        "MAC_DISC_FLOW",
+        "MAC_CD_LYRICS",
+        "MAC_ELASTIC_AUDIO",
+        "MAC_CLOUD_DISCS",
+        "MAC_QUEUE_BAR"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已验证桌面导航、资料库首张选择、顺序展开、唱片层级和宽队列。各构建与显示倍率的手动操作时间线分别见验收记录。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T23:07:05+08:00"
+    },
+    {
+      "item_id": "MAC_HOME_TASTE",
+      "title": "首页口味选曲与可用模型精排",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "ENGINE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本机首页使用同账号口味档案并实际应用模型精排。1,335 首样本内任意 24 首主艺人最多 3 首，未见重复封面。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T22:53:26+08:00"
+    },
+    {
+      "item_id": "MAC_FLAC_PLAY",
+      "title": "歌单 FLAC 首播及切歌恢复",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "ENGINE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "在本机已登录歌单详情完成未缓存 FLAC 点播、原音质缓存读取和连续曲尾切换，分别验证类型、按范围返回和末段处理。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T23:07:05+08:00"
+    },
+    {
+      "item_id": "MAC_SOURCE_ASSETS",
+      "title": "清理无用资源并确认授权",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "保留使用中的桌面资源和模型，去除重复资源。已核对四个模型和字体、图标、依赖的许可来源。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T22:53:26+08:00"
+    },
+    {
+      "item_id": "MAC_NATIVE_SOURCE",
+      "title": "梳理独立 Mac 构建依赖",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Mac 独立源码包含所需 Rust 模块与实际锁文件，剔除 JNI、旧账号迁移和联播服务。独立目录构建已通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T22:53:26+08:00"
+    },
+    {
+      "item_id": "MAC_PUBLIC",
+      "title": "Pipo Mac 独立源码仓库、文档和发布",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "apple/README.md#mac-桌面设计",
+      "depends_on": [
+        "MAC_SOURCE_ASSETS",
+        "MAC_NATIVE_SOURCE",
+        "MAC_HOME_TASTE",
+        "MAC_FLAC_PLAY",
+        "MAC_SCENE_PERF"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已公开 https://github.com/hao-xzh/Pipo-Mac ，main 首次提交 58619cd。核对了源码树、184 个文件、三张截图、四个模型、README、隐私邮箱和 MIT-NC 非商业许可。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-28T23:20:17+08:00"
+    },
+    {
+      "item_id": "WIN_NATIVE",
+      "title": "Windows 原生音频库和数据桥接",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "https://github.com/hao-xzh/Pipo-Mac/tree/58619cd",
+      "depends_on": [
+        "MAC_PUBLIC"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Windows x64 依赖与 DLL 调用路径已核对，实际编译和导出检查并入安装包构建。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T09:26:25+08:00"
+    },
+    {
+      "item_id": "WIN_WEBVIEW",
+      "title": "Windows 上的 QQ 授权界面",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "https://github.com/hao-xzh/Pipo-Mac/tree/58619cd",
+      "depends_on": [
+        "MAC_PUBLIC"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接入 WebView2 扫码组件，静态分析通过。真实账号扫码仍需 Windows 环境。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T09:26:25+08:00"
+    },
+    {
+      "item_id": "WIN_DESKTOP",
+      "title": "Windows 桌面和播放入口",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "https://github.com/hao-xzh/Pipo-Mac/tree/58619cd",
+      "depends_on": [
+        "MAC_PUBLIC"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已加入 Windows runner、桌面布局、音频插件和封面选择，静态检查通过。与安装包一起构建。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T09:26:25+08:00"
+    },
+    {
+      "item_id": "WIN_INSTALL",
+      "title": "Windows 安装脚本和交付",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "https://github.com/hao-xzh/Pipo-Mac/tree/58619cd",
+      "depends_on": [
+        "WIN_DESKTOP",
+        "WIN_NATIVE",
+        "WIN_WEBVIEW"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Windows x64 已构建并本机解包核对，发布仓库仅保留源码。首次安装与真实账号行为未在 Windows 电脑实测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:07:50+08:00"
+    },
+    {
+      "item_id": "MAC_TASTE_RULES",
+      "title": "手填偏好识别和艺人身份规则",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/SettingsTaste.kt",
+      "depends_on": [
+        "MAC_HOME_TASTE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已统一手填偏好解析、艺名和多维标识，条件偏好保留为语义。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:49:20+08:00"
+    },
+    {
+      "item_id": "MAC_AI_DRAFT",
+      "title": "助手的选歌约束与续播意图",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/agent/runtime/AgentToolLoop.kt",
+      "depends_on": [
+        "AGENT"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "助手新主队列传递续播目标，选歌、恢复及提交复核当前口味和明确点名。播放应用由 MAC_AUTO_CONTINUE 验收。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:49:20+08:00"
+    },
+    {
+      "item_id": "MAC_TASTE_STORE",
+      "title": "账号级偏好存取与口味设置、对话记忆",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/UserTasteStore.kt",
+      "depends_on": [
+        "ENTRY",
+        "AGENT"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手填与对话偏好按账号合并，原文优先、删除按条比对版本，首页与播放消费随下游联验。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:49:20+08:00"
+    },
+    {
+      "item_id": "MAC_PERSONAL_HOME",
+      "title": "首页候选过滤、行为排序、AI 精排和缓存失效",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/RecommendEngine.kt",
+      "depends_on": [
+        "MAC_TASTE_STORE",
+        "MAC_TASTE_RULES"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "首页按明确偏好、歌单画像、收藏和近期行为筛选，兼顾熟歌与探索，候选缓存和模型返回均按当前状态复核。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:58:42+08:00"
+    },
+    {
+      "item_id": "MAC_AUTO_CONTINUE",
+      "title": "AI 自动续歌、队列快照和恢复",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/AiQueueContinuationSnapshot.kt",
+      "depends_on": [
+        "MAC_TASTE_STORE",
+        "MAC_TASTE_RULES",
+        "MAC_AI_DRAFT"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "按队列存续播策略和结构化意图，区分自动条目、手动排歌与明确点播，切换账号和修改偏好使过期请求失效。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T10:58:42+08:00"
+    },
+    {
+      "item_id": "MAC_TASTE_CHECK",
+      "title": "本地静态检查、Release 更新与实际联动核验",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/TasteScreen.kt",
+      "depends_on": [
+        "MAC_PERSONAL_HOME",
+        "MAC_AUTO_CONTINUE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本机正式版安装通过，临时偏好已恢复。实测首页精排、助手排歌和自动追加、工具步骤透明底，以及换歌后普通队列重启恢复。用户接手体验。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T11:14:44+08:00"
+    },
+    {
+      "item_id": "RETIRE_TAURI",
+      "title": "移除旧桌面入口、分离共享源码",
+      "source_ref": "codex://threads/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已移除 Tauri 桌面工程，保留 PWA 和离线试听，原共享 Rust 模块移入 native-bridge。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T11:53:48+08:00"
+    },
+    {
+      "item_id": "MAC_PLAYBACK_STABILITY",
+      "title": "Mac 播放与衔接稳定性",
+      "source_ref": "codex://threads/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0",
+      "contract_ref": "apple/lib/engine.dart",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "切歌、拖动定位和无缝预排按最新操作与队列归属提交，原生修改失败可重建当前队列。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T11:53:48+08:00"
+    },
+    {
+      "item_id": "MAC_ANIMATION_STABILITY",
+      "title": "Mac 歌词与播放动画稳定性",
+      "source_ref": "codex://threads/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0",
+      "contract_ref": "apple/lib/player/lyric_view.dart",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "歌单抽出时最多显示五张 CD，修复慢请求下展开停顿。复用歌词绘制与 Metal 背景资源。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T11:53:48+08:00"
+    },
+    {
+      "item_id": "MAC_UI_STABILITY",
+      "title": "Mac 浏览和交互稳定性",
+      "source_ref": "codex://threads/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0",
+      "contract_ref": "apple/lib/main.dart",
+      "depends_on": [],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "登录后合并重复请求，分开更新推荐与目录，后台解析和排序。防止过期结果改写界面。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T11:53:48+08:00"
+    },
+    {
+      "item_id": "MAC_STABILITY_CHECK",
+      "title": "共享依赖和新版 Mac 集成验证",
+      "source_ref": "apple/README.md",
+      "contract_ref": null,
+      "depends_on": [
+        "RETIRE_TAURI",
+        "MAC_PLAYBACK_STABILITY",
+        "MAC_ANIMATION_STABILITY",
+        "MAC_UI_STABILITY"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "本地 arm64 Release 构建、桥接导出、Metal 内核和签名通过核对。真实账号与动态表现的手动复核路径见交付说明。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T12:01:08+08:00"
+    },
+    {
+      "item_id": "MAC_HOME_RECALL",
+      "title": "根据口味发现新歌并匹配真实曲目",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/AiDiscoveryRecall.kt",
+      "depends_on": [
+        "MAC_PERSONAL_HOME"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接入按口味提出歌曲、模型精排和曲库核验，候选与账号及口味绑定，引擎定向静态通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T14:33:22+08:00"
+    },
+    {
+      "item_id": "MAC_HOME_PUBLISH",
+      "title": "首屏与异步候选合并、排序和刷新隔离",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/data/RecommendEngine.kt",
+      "depends_on": [
+        "MAC_HOME_RECALL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Mac 先显示本地列表，异步合并核验曲目并复核账号和播放状态，保护按下的唱片与菜单。5 个 Dart 文件格式通过，Dart 全库分析无问题。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T14:39:29+08:00"
+    },
+    {
+      "item_id": "MAC_HOME_RELEASE",
+      "title": "本地静态检查、正式版构建和更新",
+      "source_ref": "codex://threads/01a2bc25-48b1-7eb2-aff6-ecb5c6a9e175",
+      "contract_ref": "android-native/app/src/main/java/app/pipo/nativeapp/ui/BrowseViewModel.kt",
+      "depends_on": [
+        "MAC_HOME_PUBLISH"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "合并 Mac Release 安装重启一次，本机一次模型请求提名 22 首有效建议、匹配 16 首，前 24 首中有 12 首来自主动找歌。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T14:57:16+08:00"
+    },
+    {
+      "item_id": "PHONE_SHELL",
+      "title": "手机视口、五栏导航、共享迷你条与转场",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/lib/main.dart",
+      "depends_on": [
+        "BASE"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机入口、导航和共享迷你条已接入，Dart 定向分析通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:37:03+08:00"
+    },
+    {
+      "item_id": "PHONE_WALL",
+      "title": "斜向 CD 盒墙与抽盘",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/lib/browse/desktop_home.dart",
+      "depends_on": [
+        "PHONE_SHELL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "复用推荐、斜向盒墙与抽盘接力，保留少量封面和空态，静态检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:52:05+08:00"
+    },
+    {
+      "item_id": "PHONE_LIBRARY",
+      "title": "盒架、展开、弧形详情与返回",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/lib/browse/desktop_library.dart",
+      "depends_on": [
+        "PHONE_SHELL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机盒架、叠盘、弧形详情、刻度、快滑和侧滑返回已接入，静态检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:52:05+08:00"
+    },
+    {
+      "item_id": "PHONE_PLAY",
+      "title": "播放、歌词聚焦与队列手势",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/lib/player/desktop.dart",
+      "depends_on": [
+        "PHONE_SHELL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "共用原曲时钟、逐字歌词、弹性进度、队列和飞入，手机增加聚焦与双向拖动，静态检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:52:05+08:00"
+    },
+    {
+      "item_id": "PHONE_CHAT",
+      "title": "助手和现有入口联动",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/lib/assistant/surfaces.dart",
+      "depends_on": [
+        "PHONE_SHELL"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "助手使用现有会话、语音、结果卡和播放入口，适配键盘、安全区及底栏，静态检查通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:52:05+08:00"
+    },
+    {
+      "item_id": "PHONE_CHECK",
+      "title": "手机联动与平台边界核验",
+      "source_ref": "~/.codex/visualizations/2026/12/29/01a2bfdb-e7c7-7cc0-af30-087f5b482fd0/Pipo-Mobile/",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "PHONE_WALL",
+        "PHONE_LIBRARY",
+        "PHONE_PLAY",
+        "PHONE_CHAT"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Dart 全库分析、格式与差异检查通过，iOS 模拟器目标 arm64 调试包 0.4.34（63）构建及产物核验通过。未启动模拟器或真机，手测路径见交付说明。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T15:57:29+08:00"
+    },
+    {
+      "item_id": "R63_PLAY",
+      "title": "切歌、控制意图、中断、原生接管与进度恢复",
+      "source_ref": "apple/lib/engine.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "完成切歌、中断、MusicKit、PCM、暂停定位及反馈归属的源码修复。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_STUDIO",
+      "title": "工程分析、渲染与 Mixtape 交付的完整性和资源",
+      "source_ref": "apple/lib/engine/studio.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已处理素材、自动切片、取消、内存和成品登记。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_ROOM",
+      "title": "房间接管、命令确认及媒体状态发布",
+      "source_ref": "apple/lib/room.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "房间接管、命令回执和换号撤销已接通。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_CACHE",
+      "title": "预取音质、音频写入与清理",
+      "source_ref": "apple/lib/engine/media.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已收敛缓存并发、延迟清理和预取偏好。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_AGENT",
+      "title": "助手接单、停止、回执、卡片重播",
+      "source_ref": "apple/lib/assistant/tools.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "修正接单、停止、恢复、回执和完整曲序。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_BRIDGE",
+      "title": "登录提交、桥接传输及原生作业取消",
+      "source_ref": "apple/native/src/lib.rs",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "临时扫码会话与原生作业已接入，macOS 桥编译通过。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_CAT",
+      "title": "曲库完整性、过期刷新和绑定写回确认",
+      "source_ref": "apple/lib/catalog_cache.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已区分目录与详情版本、预览和写入确认。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_TASTE",
+      "title": "账号、偏好、推荐排序和记录归属",
+      "source_ref": "apple/lib/app_state.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "偏好分区、迟到草稿、口味统计与反馈来源已核对。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_UI",
+      "title": "搜索及队列纠错、保持导航状态",
+      "source_ref": "apple/lib/browse/search.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "搜索、保留页面、收藏和点播顺序已接通，后续与手机批次合并复核。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_LYRIC",
+      "title": "歌词数据、声部和预览边界",
+      "source_ref": "apple/lib/player/lyric_clock.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "伴唱身份、预览与聚焦边界已核对。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_DESK",
+      "title": "不可见页面的时钟、盘面与原生资源生命周期",
+      "source_ref": "apple/lib/navigation.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已处理隐藏状态、盘面复用、菜单和 HDR 活跃资源。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:10:10+08:00"
+    },
+    {
+      "item_id": "R63_CHECK",
+      "title": "跨模块联动及静态核验",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "R63_PLAY",
+        "R63_STUDIO",
+        "R63_ROOM",
+        "R63_CACHE",
+        "R63_AGENT",
+        "R63_BRIDGE",
+        "R63_CAT",
+        "R63_TASTE",
+        "R63_UI",
+        "R63_LYRIC",
+        "R63_DESK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "两轮及 +65 合并复核完成。Dart、Swift、Kotlin 和三个 Rust 桥目标通过。最终修复未全部进入 +65，设备及听感验证边界见验收说明。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T19:16:50+08:00"
+    },
+    {
+      "item_id": "PHONE_COMMON",
+      "title": "手机共享欢迎、登录、设置与资料库缺省页",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/lib/entry/surface.dart",
+      "depends_on": [
+        "PHONE_CHECK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对手机共享页面、缺省插画与 QQ 扫码、一键登录分支，真实授权待设备确认。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:30:57+08:00"
+    },
+    {
+      "item_id": "PHONE_FLIGHT",
+      "title": "播放器落盘、歌词与两种队列联动、手机安全区",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/lib/player/phone.dart",
+      "depends_on": [
+        "PHONE_CHECK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对播放器、全屏队列、迷你播放条弹窗与安全区的源码和静态分析。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:30:57+08:00"
+    },
+    {
+      "item_id": "PHONE_HDR",
+      "title": "手机逐字歌词原生 HDR 与降级",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/lib/hdr.dart",
+      "depends_on": [
+        "PHONE_PLAY"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已接入手机逐字歌词增益图、iPhone 渐隐与动态回退，实际显示需 HDR 设备确认。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:30:57+08:00"
+    },
+    {
+      "item_id": "PHONE_MEDIA",
+      "title": "iPhone 与 Android 系统正在播放和岛上控件",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/lib/engine/media.dart",
+      "depends_on": [
+        "PHONE_PLAY"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已对接系统播放控件和通知图标保留规则，厂商岛上呈现待设备确认。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:30:57+08:00"
+    },
+    {
+      "item_id": "PHONE_APK",
+      "title": "双端联动核对与安卓试用包",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/android/app/build.gradle.kts",
+      "depends_on": [
+        "PHONE_COMMON",
+        "PHONE_FLIGHT",
+        "PHONE_HDR",
+        "PHONE_MEDIA",
+        "PHONE_SURFACES"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已交付小米 17 Ultra arm64-v8a 0.4.34+64 本地同签试用包，已清理旧包。QQ 授权、HDR、飞盘和岛上控件待设备核实。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:41:39+08:00"
+    },
+    {
+      "item_id": "PHONE_SURFACES",
+      "title": "手机与 Windows 共用弹窗样式、缺省插画与字体",
+      "source_ref": "apple/README.md",
+      "contract_ref": "apple/lib/core.dart",
+      "depends_on": [
+        "PHONE_CHECK"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对原生字重、两端字体、Windows 与手机弹层，移除无引用旧图。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T18:30:57+08:00"
+    },
+    {
+      "item_id": "R63_R2MEDIA",
+      "title": "合并后全链复审与修复，系统控制、播放及资源归属",
+      "source_ref": "apple/lib/engine/media.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "PHONE_APK",
+        "PHONE_SURFACES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已核对预取接手、确定控制、纠偏撤销和房间定位，保留播放策略及衔接参数。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T19:16:50+08:00"
+    },
+    {
+      "item_id": "R63_R2UI",
+      "title": "合并后全链复审与修复，手机与桌面共用组件、队列和歌词",
+      "source_ref": "apple/lib/player/queue_flight.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "PHONE_APK",
+        "PHONE_SURFACES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "手机 +64、+65 后已复核队列身份、隐藏刷新、首行、HDR 绑定及 Android 扫码引擎生命周期。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T19:16:50+08:00"
+    },
+    {
+      "item_id": "R63_R2DATA",
+      "title": "合并后全链复审与修复，账号、曲库、助手、工程和缓存",
+      "source_ref": "apple/lib/app_state.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "PHONE_APK",
+        "PHONE_SURFACES"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已复核冷启动、收藏权限与双向配对、助手和工程回执、实帧解码、旧工程兼容及文件保护。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T19:16:50+08:00"
+    },
+    {
+      "item_id": "UNIFY_WIN_HOST",
+      "title": "合入 Windows 运行入口、依赖、构建与安装脚本",
+      "source_ref": "apple/windows/CMakeLists.txt",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "WIN_INSTALL"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "Windows runner、WebView2 依赖、共用 Rust 源码和安装入口已迁入。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T21:50:51+08:00"
+    },
+    {
+      "item_id": "UNIFY_WIN_AUDIO",
+      "title": "接回 Windows 播放、切歌、进度和系统媒体",
+      "source_ref": "apple/lib/engine.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "WIN_NATIVE"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "接入 Windows 媒体控制和切歌，共用桌面预处理并保留各平台提交路径。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T21:50:51+08:00"
+    },
+    {
+      "item_id": "UNIFY_WIN_ACCOUNT",
+      "title": "统一桌面授权、语音和封面导入",
+      "source_ref": "apple/lib/qq.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "WIN_WEBVIEW"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "已合入桌面扫码、语音与封面导入，手机保持原路径。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T21:50:51+08:00"
+    },
+    {
+      "item_id": "UNIFY_WIN_DESKTOP",
+      "title": "共用全新的桌面界面和交互",
+      "source_ref": "apple/lib/main.dart",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "WIN_DESKTOP"
+      ],
+      "phase": "implementation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "共用桌面布局、交互与弹窗，保留 Windows 透明播放队列和快捷键。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T21:50:51+08:00"
+    },
+    {
+      "item_id": "UNIFY_WIN_CHECK",
+      "title": "核对共享工程、公开提交范围与安装入口",
+      "source_ref": "apple/pubspec.yaml",
+      "contract_ref": "apple/README.md",
+      "depends_on": [
+        "UNIFY_WIN_HOST",
+        "UNIFY_WIN_AUDIO",
+        "UNIFY_WIN_ACCOUNT",
+        "UNIFY_WIN_DESKTOP"
+      ],
+      "phase": "validation",
+      "status": "done",
+      "blocker": null,
+      "next_action": "统一入口及依赖已通过 Dart 分析和源码检查。用户限定不构建，Windows 运行效果留待设备复测。",
+      "result_ref": "docs/apple/validation.md",
+      "audit_ref": null,
+      "updated_at": "2026-12-29T21:51:27+08:00"
+    }
+  ],
+  "updated_at": "2026-12-29T21:51:27+08:00"
+}

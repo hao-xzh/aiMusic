@@ -141,7 +141,7 @@ final _tools = <String, _Tool>{
           'For queue edits use expected_revision from state and a unique operation_id. '
           'Use insert without anchor_key to play next while preserving the queue, set jump=true only to play immediately. '
           'Use replace for a new requested queue; use play for a chosen queued or searched song. '
-          'When starting a new local Mac queue from keys, give the real intent_mode and structured music constraints, including genres, languages, moods or scenes when applicable. '
+          'When starting a new local desktop queue from keys, give the real intent_mode and structured music constraints, including genres, languages, moods or scenes when applicable. '
           'The new queue defaults to same_intent. Choose disabled for explicit stopping or a fixed total, and single_loop only for explicit single-track repeat. '
           'Use next without a track key for the queued next song. The receipt records applied operations.',
       {
@@ -186,7 +186,7 @@ final _tools = <String, _Tool>{
       '更新播放队列',
       'Apply a validated select_tracks draft or explicit ordered track keys, using the latest playback revision. '
           'A draft retains its order, required tracks, and replace/insert behavior. '
-          'For direct keys on the local Mac player, provide the same intent and constraints as select_tracks.',
+          'For direct keys on the local desktop player, provide the same intent and constraints as select_tracks.',
       {
         'draft_id': _text,
         'track_keys': _strings,
@@ -364,6 +364,7 @@ class _AssistantTools {
   int revision = 0;
   int _index = -1;
   bool _playing = false;
+  bool _external = false;
   String _queue = '';
   String _mode = '';
   bool mutating = false;
@@ -380,11 +381,13 @@ class _AssistantTools {
     if (_queue != queue ||
         _index != app.index ||
         _playing != app.playing ||
+        _external != app.externalPlayback ||
         _mode != mode) {
       revision++;
       _queue = queue;
       _index = app.index;
       _playing = app.playing;
+      _external = app.externalPlayback;
       _mode = mode;
     }
     return revision;
@@ -394,10 +397,11 @@ class _AssistantTools {
     Json args,
     String name,
     Future<Json> Function() run,
+    bool Function()? valid,
   ) async {
     if (mutating) return _failed('正在处理另一条播放或资料指令，请稍后再试。');
     final operationId = _string(args['operation_id']);
-    final encoded = jsonEncode({'tool': name, 'args': args});
+    final encoded = _effectKey(name, args);
     final saved = receipts[operationId];
     if (operationId.isNotEmpty && saved != null) {
       return saved.input == encoded ? saved.output : _failed('操作编号已被使用。');
@@ -405,6 +409,7 @@ class _AssistantTools {
     mutating = true;
     try {
       final result = await run();
+      if (valid?.call() == false) return _failed('任务已停止。');
       if (operationId.isNotEmpty && result['ok'] == true) {
         if (receipts.length >= 128) receipts.remove(receipts.keys.first);
         receipts[operationId] = (output: result, input: encoded);
@@ -422,7 +427,7 @@ class _ToolTurn {
   final _AssistantTools _shared;
   final _AgentTask? _task;
   Pipo get app => _shared.owner.app;
-  bool get _localAssistantQueue => Platform.isMacOS && !app.externalPlayback;
+  bool get _localAssistantQueue => isDesktop && !app.externalPlayback;
   final found = <String, Track>{};
   String? _studioRequestId;
 
@@ -499,6 +504,8 @@ class _ToolTurn {
     final tool = _tools[name];
     if (tool == null || !tool.validates(args)) return _failed('工具或参数不可用。');
     if (valid?.call() == false) return _failed('任务已停止。');
+    Future<Json> mutate(Future<Json> Function() run) =>
+        _shared.mutate(args, name, run, valid);
     try {
       switch (name) {
         case 'search_tracks':
@@ -543,46 +550,28 @@ class _ToolTurn {
           if (_string(args['operation_id']).isEmpty) {
             return _failed('需要唯一的播放操作编号。');
           }
-          return await _shared.mutate(
-            args,
-            name,
-            () => _playback(args, cards, userText: userText),
-          );
+          return await mutate(() => _playback(args, valid, userText: userText));
         case 'commit_queue':
-          return await _shared.mutate(
-            args,
-            name,
-            () => _commitSelected(args, cards, userText),
-          );
+          return await mutate(() => _commitSelected(args, valid, userText));
         case 'skip_current':
-          return await _shared.mutate(
-            args,
-            name,
+          return await mutate(
             () => _playback({
               'operation': 'next',
               'expected_revision': _shared.playerRevision,
-            }, cards),
+            }, valid),
           );
         case 'like_current':
         case 'like_track':
-          return await _shared.mutate(
-            args,
-            name,
-            () => _favorite(args, name, valid),
-          );
+          return await mutate(() => _favorite(args, name, valid));
         case 'retry_favorite':
-          return await _shared.mutate(args, name, () => _retryFavorite(valid));
+          return await mutate(() => _retryFavorite(valid));
         case 'refresh_studio_metadata':
           return await _refreshStudioMetadata(args, valid);
         case 'analyze_online_media':
           return await _onlineMediaMetadata(args, valid);
         case 'modify_playlist_current':
         case 'create_playlist_from_tracks':
-          return await _shared.mutate(
-            args,
-            name,
-            () => _modifyPlaylist(args, name),
-          );
+          return await mutate(() => _modifyPlaylist(args, name, valid));
         case 'get_execution_context':
           return _readTask(args);
         case 'get_tool_result':
@@ -631,13 +620,9 @@ class _ToolTurn {
           return await _workbench(name, args, cards, valid);
         case 'taste_memory':
           if (args['operation'] == 'search') {
-            return await _shared.owner.taste(args, userText);
+            return await _shared.owner.taste(args, userText, valid);
           }
-          return await _shared.mutate(
-            args,
-            name,
-            () => _shared.owner.taste(args, userText),
-          );
+          return await mutate(() => _shared.owner.taste(args, userText, valid));
       }
     } on _AssistantFailure catch (error) {
       return _failed(error.message);
@@ -646,6 +631,14 @@ class _ToolTurn {
     } on ArgumentError {
       return _failed('工具参数超出支持范围。');
     } on Exception {
+      if (name == 'create_playlist_from_tracks' ||
+          name == 'modify_playlist_current') {
+        return {
+          'ok': false,
+          'status': 'unknown',
+          'message': '歌单操作未确认，请先核对歌单状态。',
+        };
+      }
       return _failed('未能完成操作，请检查当前状态和音乐账号。');
     }
     return _failed('工具不可用。');
@@ -755,7 +748,7 @@ class _ToolTurn {
 
   Future<Json> _playback(
     Json args,
-    List<Track>? cards, {
+    bool Function()? valid, {
     String userText = '',
     Json? selectionPolicy,
   }) async {
@@ -766,6 +759,25 @@ class _ToolTurn {
     }
     final tracks = _resolve(args);
     final selected = tracks.firstOrNull;
+    if (app.externalPlayback && operation != 'set_mode') {
+      final confirmed = await app.applyRoomCommand(operation, tracks, args);
+      if (valid?.call() == false) return _failed('任务已停止。');
+      if (!confirmed) {
+        return {
+          'ok': false,
+          'status': 'unknown',
+          'message': '房间操作未确认，请先核对房间状态。',
+        };
+      }
+      if (['insert', 'append', 'replace', 'play'].contains(operation)) {
+        _recordPlaylist(tracks, inserted: operation == 'insert');
+      }
+      return {
+        'ok': true,
+        'status': 'confirmed',
+        'message': '房间已确认指令，请查询房间状态核对播放结果。',
+      };
+    }
     if (local && operation == 'next' && selected != null) {
       operation = 'insert';
       args = {...args, 'jump': false}..remove('anchor_key');
@@ -819,7 +831,9 @@ class _ToolTurn {
           preserveCurrent:
               operation == 'replace' && args['preserve_current'] == true,
         );
-        if (!applied) return _failed(app.error ?? '新播放队列未应用，请重新查询播放状态。');
+        if (!applied) {
+          return _failed(app.playbackError ?? '新播放队列未应用，请重新查询播放状态。');
+        }
         appliedContinuation = continuation;
       }
     }
@@ -874,11 +888,11 @@ class _ToolTurn {
           message = '已切换到 ${selected.title}';
         } else {
           if (app.current == null) return _failed('当前没有可播放的曲目。');
-          if (!app.playing) await app.toggle();
+          await app.setPlaying(true);
           message = '已继续播放';
         }
       case 'pause':
-        if (app.playing) await app.toggle();
+        await app.setPlaying(false);
         message = '已暂停';
       case 'next':
         final at = app.index;
@@ -944,20 +958,18 @@ class _ToolTurn {
         (['play', 'next', 'previous'].contains(operation) ||
             (operation == 'insert' && args['jump'] == true) ||
             (operation == 'replace' && args['preserve_current'] != true));
-    final playbackError = app.error;
+    if (valid?.call() == false) return _failed('任务已停止。');
+    final playbackError = app.playbackError;
     if (requestsPlayback && playbackError != null && playbackError.isNotEmpty) {
       return _failed(playbackError);
     }
     if (['insert', 'append', 'replace', 'play'].contains(operation)) {
-      if (Platform.isMacOS) {
-        _recordPlaylist(tracks, inserted: operation == 'insert');
-      } else {
-        cards?.addAll(
-          tracks
-              .where((track) => !cards.any((item) => item.key == track.key))
-              .take(6),
-        );
-      }
+      _recordPlaylist(
+        operation == 'play' && !newLocalQueue && queued >= 0
+            ? [selected!]
+            : tracks,
+        inserted: operation == 'insert',
+      );
     }
     return {
       'ok': true,
@@ -1173,9 +1185,17 @@ class _ToolTurn {
           'track': track.toJson(),
           'requestId': request,
         });
+        if (valid?.call() == false) return _failed('任务已停止。');
         final summary = <String, dynamic>{};
+        // Keep Acoustics units intact: seconds and RMS dBFS are distinct
+        // from the optional millisecond and LUFS fields.
         for (final key in [
           'bpm',
+          'bpmConfidence',
+          'tonalKey',
+          'tonalConfidence',
+          'durationS',
+          'rmsDb',
           'tempo',
           'key',
           'durationMs',
@@ -1185,8 +1205,12 @@ class _ToolTurn {
         ]) {
           if (result[key] != null) summary[key] = result[key];
         }
+        if (result['ok'] == false || summary.isEmpty) {
+          final message = _string(result['message']);
+          return _failed(message.isEmpty ? '未能读取音频分析。' : message);
+        }
         return {
-          'ok': result['ok'] != false,
+          'ok': true,
           'message': '已读取音频分析',
           'track': _trackRow(track),
           'features': summary,
@@ -1242,7 +1266,11 @@ class _ToolTurn {
     return _applyFavorite(track, args['like'] == true, valid);
   }
 
-  Future<Json> _modifyPlaylist(Json args, String tool) async {
+  Future<Json> _modifyPlaylist(
+    Json args,
+    String tool,
+    bool Function()? valid,
+  ) async {
     var tracks = _resolve(args);
     if (tool == 'create_playlist_from_tracks') {
       if (_string(args['operation_id']).isEmpty ||
@@ -1250,23 +1278,36 @@ class _ToolTurn {
         return _failed('需要指定歌单名称。');
       }
       final platform = _string(args['platform']);
+      final provider = platform.isEmpty ? 'netease' : platform;
+      if (tracks.any((track) => track.provider != provider)) {
+        return _failed('歌曲与歌单来源不匹配或歌单不可编辑');
+      }
+      if (provider == 'qq' &&
+          tracks.any((track) => track.extra['numericId'] == null)) {
+        return _failed('找不到指定曲目，请重新搜索。');
+      }
       final playlist = await app.createPlaylist(
         _string(args['name']),
-        provider: platform.isEmpty ? 'netease' : platform,
+        provider: provider,
       );
+      if (valid?.call() == false) return _failed('任务已停止。');
       if (tracks.isNotEmpty) {
+        Json partial() => {
+          'ok': true,
+          'status': 'partial',
+          'message': '已创建歌单，添加歌曲未确认。',
+          'playlist': playlist.toJson(),
+        };
         try {
           await app.modifyPlaylist(playlist, tracks);
+        } on StateError {
+          return partial();
         } on Exception {
-          return {
-            'ok': true,
-            'status': 'partial',
-            'message': '已创建歌单，添加歌曲失败。',
-            'playlist': playlist.toJson(),
-          };
+          return partial();
         }
+        if (valid?.call() == false) return _failed('任务已停止。');
       }
-      if (Platform.isMacOS) _recordPlaylist(tracks);
+      if (isDesktop) _recordPlaylist(tracks);
       return {'ok': true, 'message': '已创建歌单', 'playlist': playlist.toJson()};
     }
     final playlist = _playlist(args);

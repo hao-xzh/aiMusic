@@ -118,6 +118,15 @@ class DistillCoordinator(private val engine: DistillEngine) {
             if (force) contentCheckQueued = true
             return false
         }
+        // The check time lives in memory, so every cold start used to re-read every playlist of
+        // every platform. A complete saved profile for these accounts stands in for the last check.
+        if (checkedAtMillis == 0L && profile != null && !accountChanged && !legacyProfile &&
+            profile.sourceAccountKey == accountKey && profile.sourceDataComplete &&
+            profile.sourceProviderIds == providerIds && profile.derivedAt > 0L
+        ) {
+            checkedAccountKey = accountKey
+            checkedAtMillis = profile.derivedAt * 1000L
+        }
         if (!force && checkedAccountKey == accountKey &&
             System.currentTimeMillis() - checkedAtMillis < CONTENT_CHECK_INTERVAL_MS
         ) return false
@@ -269,7 +278,9 @@ class DistillCoordinator(private val engine: DistillEngine) {
     }
 
     private companion object {
-        const val CONTENT_CHECK_INTERVAL_MS = 10 * 60 * 1000L
+        // Each check re-reads every playlist of every platform to detect library edits; taste moves
+        // slowly, so a few hours is enough. An explicit user refresh (force) bypasses this.
+        const val CONTENT_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         const val FAILURE_RETRY_DELAY_MS = 10 * 60 * 1000L
     }
 }

@@ -1,0 +1,170 @@
+{
+  "model_variant": "umxhq",
+  "weights_source": "https://zenodo.org/records/3370489/files/vocals-b62c91ce.pth",
+  "openunmix_version": "unknown",
+  "torch_version": "2.14.1",
+  "onnx_version": "1.23.2",
+  "onnxruntime_version": "1.31.1",
+  "n_params": 8893348,
+  "nb_bins_used_by_network(max_bin)": 1487,
+  "nb_output_bins": 2049,
+  "wrapper_vs_stock_module_max_abs_err": 0.0,
+  "export_attempts": [
+    {
+      "kwargs": {
+        "opset_version": 17
+      },
+      "ok": false,
+      "error": "ModuleNotFoundError: No module named 'onnxscript'"
+    },
+    {
+      "kwargs": {
+        "opset_version": 17,
+        "dynamo": false
+      },
+      "ok": true
+    }
+  ],
+  "onnx_opset": [
+    {
+      "domain": "ai.onnx",
+      "version": 17
+    }
+  ],
+  "onnx_inputs": [
+    {
+      "name": "mag",
+      "shape": [
+        "frames",
+        1,
+        2,
+        2049
+      ]
+    }
+  ],
+  "onnx_outputs": [
+    {
+      "name": "vocals_mag",
+      "shape": [
+        "frames",
+        1,
+        2,
+        2049
+      ]
+    }
+  ],
+  "onnx_op_types": [
+    "Add",
+    "BatchNormalization",
+    "Concat",
+    "Constant",
+    "ConstantOfShape",
+    "Gather",
+    "LSTM",
+    "MatMul",
+    "Mul",
+    "Relu",
+    "Reshape",
+    "Shape",
+    "Slice",
+    "Tanh",
+    "Transpose",
+    "Unsqueeze"
+  ],
+  "fp32_vs_torch_frames300": {
+    "output_shape": [
+      300,
+      1,
+      2,
+      2049
+    ],
+    "max_abs_err": 2.3096799850463867e-06,
+    "ref_rms": 0.03624846041202545,
+    "rel_rms_err": 3.918639777111821e-06
+  },
+  "int8_quantize_dynamic_args": {
+    "weight_type": "QInt8",
+    "per_channel": true
+  },
+  "int8_op_types": [
+    "Add",
+    "BatchNormalization",
+    "Cast",
+    "Concat",
+    "Constant",
+    "ConstantOfShape",
+    "DynamicQuantizeLSTM",
+    "DynamicQuantizeLinear",
+    "Gather",
+    "MatMulInteger",
+    "Mul",
+    "Relu",
+    "Reshape",
+    "Shape",
+    "Slice",
+    "Tanh",
+    "Transpose",
+    "Unsqueeze"
+  ],
+  "int8_vs_fp32_frames300_uniform_input": {
+    "max_abs_err": 0.047307491302490234,
+    "rel_rms_err": 0.05235300585627556
+  },
+  "int8_vs_fp32_frames300_spectrogram_like_input": {
+    "max_abs_err": 1.3252677917480469,
+    "rel_rms_err": 0.09201318770647049
+  },
+  "int8_pertensor_vs_fp32_frames300": {
+    "file": "umx_vocals_int8_pertensor.onnx",
+    "size_bytes": 9039095,
+    "rel_rms_err_uniform_input": 0.2999928295612335,
+    "rel_rms_err_spectrogram_like_input": 0.3144916892051697
+  },
+  "timing_frames1700": {
+    "fp32_1_thread": {
+      "min_s": 0.061356666032224894,
+      "median_s": 0.07369054097216576,
+      "runs": [
+        0.0758864589734003,
+        0.07369054097216576,
+        0.061356666032224894
+      ],
+      "cpu_s_median": 0.07356599999999958
+    },
+    "fp32_default_threads": {
+      "min_s": 0.059842374990694225,
+      "median_s": 0.06486491695977747,
+      "runs": [
+        0.059842374990694225,
+        0.06486491695977747,
+        0.06877166603226215
+      ],
+      "cpu_s_median": 0.31822799999999996
+    },
+    "int8_1_thread": {
+      "min_s": 0.09860033297445625,
+      "median_s": 0.09992570895701647,
+      "runs": [
+        0.09992570895701647,
+        0.10074795898981392,
+        0.09860033297445625
+      ],
+      "cpu_s_median": 0.09942999999999991
+    },
+    "int8_default_threads": {
+      "min_s": 0.07938070897944272,
+      "median_s": 0.08036208304110914,
+      "runs": [
+        0.07938070897944272,
+        0.08036441693548113,
+        0.08036208304110914
+      ],
+      "cpu_s_median": 0.3879429999999999
+    }
+  },
+  "cpu_count": 10,
+  "file_sizes": {
+    "umx_vocals_fp32.onnx_bytes": 35623308,
+    "umx_vocals_int8.onnx_bytes": 9126162
+  }
+}

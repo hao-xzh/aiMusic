@@ -21,6 +21,7 @@ object CandidateRanker {
         val recentRecommendation: RecommendationLog.RecentContext? = null,
         val behaviorPreference: BehaviorPreferenceSnapshot = BehaviorPreferenceSnapshot.Empty,
         val userTaste: UserTasteSnapshot? = null,
+        val removals: RecommendationFeedbackLog.RemovalHistory? = null,
     )
 
     // 权重 v2(2026-05) —— 跟 Web 端 candidate-ranker.ts 对齐。
@@ -45,6 +46,8 @@ object CandidateRanker {
             .map(::normalizeArtistKey)
             .filter { it.isNotBlank() }
         val ranked = ArrayList<Ranked>()
+        val namedTitles = (intent.hardTracks + intent.textTracks).map(TrackDedupe::normalizeTitle)
+            .filterTo(HashSet()) { it.isNotEmpty() }
         val requestedDimensions = buildSet {
             if (intent.hardArtists.isNotEmpty() || intent.textArtists.isNotEmpty()) add("artist")
             if (intent.hardGenres.isNotEmpty() || intent.musicHintsGenres.isNotEmpty() || intent.aiMainStyles.isNotEmpty()) add("genre")
@@ -132,7 +135,10 @@ object CandidateRanker {
             val finalScore = baseScore + preferenceDeltaAdjust -
                 recentPlayPenalty - recentRecPenalty - artistFatiguePenalty - energyMismatch
             if (finalScore <= 0) continue
-            ranked.add(Ranked(c, finalScore))
+            // 点名歌手时仍要优先推荐该歌手的其他作品。点名这首歌时保留原分。
+            val namedTrack = namedTitles.isNotEmpty() && TrackDedupe.normalizeTitle(c.track.title) in namedTitles
+            val penalty = if (namedTrack) 0.0 else options.removals?.penalty(c.track) ?: 0.0
+            ranked.add(Ranked(c, finalScore - penalty))
         }
 
         ranked.sortWith(compareByDescending<Ranked> { it.finalScore }.thenBy { TrackDedupe.songKey(it.candidate.track) })

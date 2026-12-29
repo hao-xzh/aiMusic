@@ -17,7 +17,7 @@ class NetEaseMusicProvider(private val repository: PipoRepository, scope: Corout
     }))
 
     override suspend fun refreshAccount() {
-        repository.refreshAccount()
+        repository.refreshAccountForBrowse()
         val account = repository.account.value
         connection.first { it.account?.id == account?.userId?.toString() &&
             it.account?.hasMusicSubscription == account?.hasMusicSubscription }
@@ -31,8 +31,10 @@ class NetEaseMusicProvider(private val repository: PipoRepository, scope: Corout
     override suspend fun resolveAudio(source: MusicSourceRef, quality: String): MusicAudioSource? {
         val mediaId = requireNotNull(source.neteaseId) { "无效的网易云歌曲" }
         val result = repository.songUrls(listOf(mediaId), quality).firstOrNull { it.id == mediaId && !it.url.isNullOrBlank() } ?: return null
-        val cacheKey = "netease:$mediaId:$quality:${result.bitrate}:${result.sizeBytes}" + if (result.isTrial) ":trial" else ""
-        return MusicAudioSource(requireNotNull(result.url), cacheKey, quality, isTrial = result.isTrial)
+        // 服务端会自动降档：缓存键与档位都以实际返回为准，不能把请求的档位当真相。
+        val actualQuality = result.level?.takeIf { it.isNotBlank() } ?: quality
+        val cacheKey = "netease:$mediaId:$actualQuality:${result.bitrate}:${result.sizeBytes}" + if (result.isTrial) ":trial" else ""
+        return MusicAudioSource(requireNotNull(result.url), cacheKey, actualQuality, isTrial = result.isTrial)
     }
 
     override suspend fun playlists(): List<MusicPlaylist> {
@@ -89,7 +91,7 @@ class NetEaseMusicProvider(private val repository: PipoRepository, scope: Corout
 
     override suspend fun modifyPlaylist(playlist: MusicPlaylist, sources: List<MusicSourceRef>, add: Boolean) {
         val owner = requireAccount()
-        require(playlist.providerId == id && playlist.canEdit && playlist.ownerId == owner) { "只能编辑当前账号自己的歌单" }
+        userCheck(playlist.providerId == id && playlist.canEdit && playlist.ownerId == owner) { "只能编辑你自己创建的歌单" }
         repository.playlistModifyTracks(playlist.remoteId.toLong(), if (add) "add" else "del", sources.map { requireNotNull(it.neteaseId) })
         checkOwner(owner)
     }

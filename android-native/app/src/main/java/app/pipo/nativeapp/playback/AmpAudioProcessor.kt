@@ -42,10 +42,7 @@ class AmpAudioProcessor : BaseAudioProcessor() {
         val pos = inputBuffer.position()
         val limit = inputBuffer.limit()
 
-        val rms = runCatching { computeRms(inputBuffer, pos, limit) }.getOrDefault(0f)
-        // React 端 baseAlpha 0.42 + amp 0.3 系数，amp 大致在 0..1
-        // 这里直接把 RMS 归一化到 0..1 写进去，AiPet 圆球自己再二阶平滑
-        Amp.set(rms.coerceIn(0f, 1f))
+        publishAmplitude(inputBuffer)
 
         // 把数据原样拷给输出（让音频继续往下游 sink 流）
         val out = replaceOutputBuffer(limit - pos)
@@ -53,6 +50,12 @@ class AmpAudioProcessor : BaseAudioProcessor() {
         out.put(inputBuffer)
         out.flip()
         inputBuffer.position(limit)
+    }
+
+    /** 只读采样，浮点输出可直接把同一个缓冲区交给设备。 */
+    internal fun publishAmplitude(buffer: ByteBuffer) {
+        val rms = computeRms(buffer, buffer.position(), buffer.limit())
+        Amp.set(rms.coerceIn(0f, 1f))
     }
 
     private fun computeRms(buf: ByteBuffer, start: Int, end: Int): Float {

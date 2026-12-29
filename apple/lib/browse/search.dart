@@ -49,15 +49,7 @@ class _SearchPageState extends State<_SearchPage> {
     super.dispose();
   }
 
-  List<String> get _configuredSources {
-    final available = app
-        .pref<List<dynamic>>('searchProviderIds', ['netease', 'qq'])
-        .whereType<String>()
-        .where((id) => id == 'netease' || id == 'qq')
-        .toSet();
-    final preferred = app.pref<String>('preferredSearchProviderId', 'netease');
-    return [if (available.remove(preferred)) preferred, ...available];
-  }
+  List<String> get _configuredSources => app.orderedSearchSources;
 
   List<Track>? _mergedResults;
   List<Track> get _results => _mergedResults ??= _mergeResults();
@@ -147,8 +139,14 @@ class _SearchPageState extends State<_SearchPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (defaultTargetPlatform == TargetPlatform.macOS) {
+    if (isDesktop) {
       return _desktopContent(context);
+    }
+    if (phoneLayout(context)) {
+      return ColoredBox(
+        color: DesktopPalette.background,
+        child: SafeArea(bottom: false, child: _desktopContent(context)),
+      );
     }
     return SafeArea(
       bottom: false,
@@ -168,10 +166,16 @@ class _SearchPageState extends State<_SearchPage> {
         final width = constraints.maxWidth;
         final height = constraints.maxHeight;
         final wide = width >= 720;
+        final phone = phoneLayout(context);
+        final short = phone && height < 280;
         final inset = (width * 84 / 1258).clamp(18.0, 108.0);
         final innerWidth = width - 2 * inset;
         final submitted = _submitted.isNotEmpty;
-        final query = _desktopQuery(submitted: submitted, compact: !wide);
+        final query = _desktopQuery(
+          submitted: submitted,
+          compact: !wide || phone,
+          short: short,
+        );
         if (!submitted) {
           final artworkWidth = wide
               ? math.min(width, height * 1258 / 766)
@@ -182,7 +186,9 @@ class _SearchPageState extends State<_SearchPage> {
             width: artworkWidth,
             height: artworkHeight,
           );
-          final top = wide
+          final top = short
+              ? 4.0
+              : wide
               ? (height * 203 / 766).clamp(24.0, 242.0)
               : (height * .13).clamp(20.0, 64.0);
           return Stack(
@@ -220,7 +226,7 @@ class _SearchPageState extends State<_SearchPage> {
             ],
           );
         }
-        final top = (height * 67 / 766).clamp(16.0, 90.0);
+        final top = short ? 4.0 : (height * 67 / 766).clamp(16.0, 90.0);
         if (!wide) {
           return _desktopResultScroll(
             context,
@@ -251,7 +257,10 @@ class _SearchPageState extends State<_SearchPage> {
                 width: queryWidth,
                 child: SingleChildScrollView(
                   primary: false,
-                  padding: const EdgeInsets.only(top: 21, bottom: 20),
+                  keyboardDismissBehavior: phone
+                      ? ScrollViewKeyboardDismissBehavior.onDrag
+                      : ScrollViewKeyboardDismissBehavior.manual,
+                  padding: EdgeInsets.only(top: short ? 0 : 21, bottom: 20),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -276,21 +285,45 @@ class _SearchPageState extends State<_SearchPage> {
     ),
   );
 
-  Widget _desktopQuery({required bool submitted, required bool compact}) {
+  Widget _desktopQuery({
+    required bool submitted,
+    required bool compact,
+    required bool short,
+  }) {
     final sources = _configuredSources;
+    final phone = phoneLayout(context);
+    final title = Text(
+      '搜索',
+      style: DesktopPalette.heading(
+        short ? 28 : (compact ? 42 : (submitted ? 47 : 62)),
+      ).copyWith(height: 1.14, letterSpacing: 2),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '搜索',
-          style: DesktopPalette.heading(
-            compact ? 42 : (submitted ? 47 : 62),
-          ).copyWith(height: 1.14, letterSpacing: 2),
-        ),
-        SizedBox(height: compact ? 16 : (submitted ? 25 : 33)),
+        if (phone)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(child: title),
+              TextButton(
+                onPressed: () {
+                  _focus.unfocus();
+                  app.back();
+                },
+                style: TextButton.styleFrom(
+                  foregroundColor: DesktopPalette.muted,
+                ),
+                child: const Text('取消'),
+              ),
+            ],
+          )
+        else
+          title,
+        SizedBox(height: short ? 4 : (compact ? 16 : (submitted ? 25 : 33))),
         Container(
-          constraints: const BoxConstraints(minHeight: 68),
-          padding: const EdgeInsets.only(bottom: 13),
+          constraints: BoxConstraints(minHeight: short ? 50 : 68),
+          padding: EdgeInsets.only(bottom: short ? 2 : 13),
           decoration: const BoxDecoration(
             border: Border(bottom: BorderSide(color: Color(0xff8a93b1))),
           ),
@@ -332,6 +365,7 @@ class _SearchPageState extends State<_SearchPage> {
                     onPressed: () {
                       _field.clear();
                       _edit('');
+                      if (phone) _focus.requestFocus();
                     },
                   ),
                 const SizedBox(width: 8),
@@ -633,7 +667,12 @@ class _SearchPageState extends State<_SearchPage> {
                 _Brand(app, onSearch: _focus.requestFocus),
                 Row(
                   children: [
-                    Expanded(child: Text('资料库', style: _heading(36))),
+                    Expanded(
+                      child: Text(
+                        phoneLayout(context) ? '搜索' : '资料库',
+                        style: _heading(36),
+                      ),
+                    ),
                     TextButton(
                       style: TextButton.styleFrom(foregroundColor: muted),
                       onPressed: app.back,
@@ -754,15 +793,23 @@ class _SearchField extends StatelessWidget {
       onChanged: onChanged,
       onSubmitted: (_) => onSubmit?.call(),
       textInputAction: TextInputAction.search,
-      style: const TextStyle(color: ink),
+      cursorColor: desktop ? DesktopPalette.gold : null,
+      style: TextStyle(color: desktop ? DesktopPalette.paper : ink),
       decoration: InputDecoration(
         isDense: true,
         filled: true,
-        fillColor: desktop ? const Color(0xff11161c) : const Color(0xff171f29),
+        fillColor: desktop ? DesktopPalette.rail : const Color(0xff171f29),
         hintText: hint,
-        hintStyle: const TextStyle(color: muted, fontSize: 15),
+        hintStyle: TextStyle(
+          color: desktop ? DesktopPalette.muted : muted,
+          fontSize: 15,
+        ),
         prefixIcon: desktop
-            ? const Icon(Icons.search_rounded, color: muted, size: 21)
+            ? const Icon(
+                Icons.search_rounded,
+                color: DesktopPalette.muted,
+                size: 21,
+              )
             : IconButton(
                 onPressed: onSubmit,
                 tooltip: '搜索',
@@ -772,7 +819,11 @@ class _SearchField extends StatelessWidget {
             ? null
             : IconButton(
                 tooltip: '清除',
-                icon: const Icon(Icons.close_rounded, color: muted, size: 18),
+                icon: Icon(
+                  Icons.close_rounded,
+                  color: desktop ? DesktopPalette.muted : muted,
+                  size: 18,
+                ),
                 onPressed: () {
                   controller.clear();
                   onChanged?.call('');
@@ -781,19 +832,19 @@ class _SearchField extends StatelessWidget {
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(desktop ? 10 : 14),
           borderSide: desktop
-              ? const BorderSide(color: _collectionLine)
+              ? const BorderSide(color: DesktopPalette.line)
               : BorderSide.none,
         ),
         enabledBorder: desktop
             ? OutlineInputBorder(
                 borderRadius: BorderRadius.circular(10),
-                borderSide: const BorderSide(color: _collectionLine),
+                borderSide: const BorderSide(color: DesktopPalette.line),
               )
             : null,
         focusedBorder: desktop
             ? OutlineInputBorder(
                 borderRadius: BorderRadius.circular(10),
-                borderSide: const BorderSide(color: mint),
+                borderSide: const BorderSide(color: DesktopPalette.gold),
               )
             : null,
       ),

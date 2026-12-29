@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.ContentMetadata
 import app.pipo.nativeapp.DiagnosticsLogStore
 import app.pipo.nativeapp.data.NativeTrack
 import kotlinx.coroutines.CancellationException
@@ -125,36 +126,32 @@ class NextTrackPrewarmer(
     private suspend fun runWork(work: Work): NextTrackPrewarmOutcome {
         var seeded = false
         return try {
+            val cache = PipoMediaCache.get(appContext)
+            val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(work.key))
+            if (contentLength > 0 && cache.isCached(work.key, 0, contentLength)) {
+                PlaybackLoudness.requestAnalysis(appContext, work.url, work.key, work.track.id)
+                return NextTrackPrewarmOutcome.FULL
+            }
+            seeded = cache.isCached(work.key, 0, STARTUP_BYTES)
             withTimeoutOrNull(PREWARM_TIMEOUT_MS) {
                 if (work.priority.get() == NextTrackPrewarmPriority.FAR &&
                     !PlaybackPreparationGate.canSeedNextTrack()
                 ) {
                     return@withTimeoutOrNull NextTrackPrewarmOutcome.YIELDED
                 }
-                PlaybackPreparationGate.snapshots.first { it.canSeedNextTrack }
-                if (work.cancelled.get()) return@withTimeoutOrNull NextTrackPrewarmOutcome.YIELDED
-
-                when (cachePart(work, STARTUP_BYTES)) {
-                    CacheResult.CACHED -> Unit
-                    CacheResult.YIELDED -> return@withTimeoutOrNull NextTrackPrewarmOutcome.YIELDED
-                    CacheResult.FAILED -> return@withTimeoutOrNull NextTrackPrewarmOutcome.FAILED
+                if (!seeded) {
+                    PlaybackPreparationGate.snapshots.first { it.canSeedNextTrack }
+                    when (cachePart(work, STARTUP_BYTES)) {
+                        CacheResult.CACHED -> Unit
+                        CacheResult.YIELDED -> return@withTimeoutOrNull NextTrackPrewarmOutcome.YIELDED
+                        CacheResult.FAILED -> return@withTimeoutOrNull NextTrackPrewarmOutcome.FAILED
+                    }
+                    seeded = true
+                    recordCompleted(work, "startup")
                 }
-                seeded = true
-                recordCompleted(work, "startup")
                 if (!work.wantsFull.get()) return@withTimeoutOrNull NextTrackPrewarmOutcome.SEEDED
 
-                PlaybackPreparationGate.snapshots.first { it.canFillNextTrack }
-                if (work.cancelled.get()) return@withTimeoutOrNull NextTrackPrewarmOutcome.YIELDED
-                when (cachePart(work, length = null)) {
-                    CacheResult.CACHED -> {
-                        // 不按请求长度判定成功：短资源遇到 EOF 是 CacheWriter 的正常完成，
-                        // 同 key 的头段也会由 CacheWriter 自动跳过，只补还未缓存的 range。
-                        recordCompleted(work, "full")
-                        NextTrackPrewarmOutcome.FULL
-                    }
-                    CacheResult.YIELDED -> NextTrackPrewarmOutcome.SEEDED
-                    CacheResult.FAILED -> NextTrackPrewarmOutcome.FAILED
-                }
+                fillAfterPlaybackHasHeadroom(work)
             } ?: if (seeded) {
                 // 头段已落 cache 后只是在等更高的整曲水位，不能把这类让路计为网络失败。
                 NextTrackPrewarmOutcome.SEEDED
@@ -169,6 +166,23 @@ class NextTrackPrewarmer(
             recordFailure(work, error)
             NextTrackPrewarmOutcome.FAILED
         }
+    }
+
+    private suspend fun fillAfterPlaybackHasHeadroom(work: Work): NextTrackPrewarmOutcome {
+        while (!work.cancelled.get()) {
+            PlaybackPreparationGate.snapshots.first { it.canFillNextTrack }
+            when (cachePart(work, length = null)) {
+                CacheResult.CACHED -> {
+                    recordCompleted(work, "full")
+                    PlaybackLoudness.requestAnalysis(appContext, work.url, work.key, work.track.id)
+                    return NextTrackPrewarmOutcome.FULL
+                }
+                // 水位回落时先释放下载；同一任务在恢复后由 CacheWriter 跳过已有缓存区间。
+                CacheResult.YIELDED -> continue
+                CacheResult.FAILED -> return NextTrackPrewarmOutcome.FAILED
+            }
+        }
+        return NextTrackPrewarmOutcome.YIELDED
     }
 
     private suspend fun cachePart(work: Work, length: Long?): CacheResult = suspendCancellableCoroutine { continuation ->
@@ -191,11 +205,12 @@ class NextTrackPrewarmer(
         val dataSource = PipoMediaDataSources.cacheFactory(appContext).createDataSourceForDownloading()
         val writer = CacheWriter(dataSource, dataSpec, ByteArray(CacheWriter.DEFAULT_BUFFER_SIZE_BYTES), null)
         work.writer.set(writer)
+        val yieldedByGate = AtomicBoolean(false)
         val gateWatcher = workerScope.launch {
             PlaybackPreparationGate.snapshots.first {
                 if (length == null) !it.canFillNextTrack else !it.canSeedNextTrack
             }
-            work.yieldedByGate.set(true)
+            yieldedByGate.set(true)
             writer.cancel()
         }
         val cacheJob = workerScope.launch {
@@ -205,7 +220,7 @@ class NextTrackPrewarmer(
             } catch (error: Exception) {
                 when {
                     error is CancellationException -> CacheResult.YIELDED
-                    work.cancelled.get() || work.yieldedByGate.get() ||
+                    work.cancelled.get() || yieldedByGate.get() ||
                         !canContinue() -> CacheResult.YIELDED
                     else -> {
                         recordFailure(work, error)
@@ -266,7 +281,6 @@ class NextTrackPrewarmer(
         val priority = AtomicReference(initialPriority)
         val wantsFull = AtomicBoolean(initialPriority == NextTrackPrewarmPriority.NEAR)
         val cancelled = AtomicBoolean(false)
-        val yieldedByGate = AtomicBoolean(false)
         val writer = AtomicReference<CacheWriter?>(null)
         val outcome = CompletableDeferred<NextTrackPrewarmOutcome>()
 

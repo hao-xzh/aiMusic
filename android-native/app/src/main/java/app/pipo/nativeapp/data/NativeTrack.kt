@@ -21,6 +21,8 @@ data class NativeTrack(
     val sourceRef: MusicSourceRef? = null,
     val recordingId: String? = null,
     val alternateSources: List<MusicSourceRef> = emptyList(),
+    val studioPlayback: app.pipo.nativeapp.data.studio.StudioPlaybackSlice? = null,
+    val appleAlbumId: String? = null,
 ) {
     /** Old snapshots already identify NetEase explicitly; retain their queue IDs during migration. */
     val musicSource: MusicSourceRef?
@@ -29,5 +31,5 @@ data class NativeTrack(
         }
 
     val sourceKey: String get() = musicSource?.key ?: id
-    val canResolveAudio: Boolean get() = streamUrl.isNotBlank() || musicSource != null
+    val canResolveAudio: Boolean get() = streamUrl.isNotBlank() || musicSource?.let { it.providerId != MusicProviders.APPLE } == true
 }

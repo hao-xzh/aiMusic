@@ -1,5 +1,25 @@
 part of '../assistant.dart';
 
+Future<Json> _readStudioDatabase(String path) => Isolate.run(() async {
+  final value = await File(
+    path,
+  ).openRead().transform(utf8.decoder).transform(json.decoder).single;
+  return _studioObject(value, 'studio database');
+});
+
+Future<void> _writeStudioDatabase(String path, Json data) =>
+    Isolate.run(() async {
+      final writer = File(path).openSync(mode: FileMode.writeOnly);
+      try {
+        await Stream<Object?>.value(data)
+            .transform(JsonUtf8Encoder(null, null, 64 * 1024))
+            .forEach(writer.writeFromSync);
+        writer.flushSync();
+      } finally {
+        writer.closeSync();
+      }
+    });
+
 class _StudioProjects {
   factory _StudioProjects(Pipo app) =>
       _instances[app] ??= _StudioProjects._(app);
@@ -52,6 +72,7 @@ class _StudioProjects {
   final _workCancellation = <String, File>{};
   bool _draining = false;
   (String, String, String)? _running;
+  String? _cancelledRequest;
   Future<Json>? _contract;
 
   String get _owner => base64Url
@@ -81,10 +102,7 @@ class _StudioProjects {
     final pending = File('${file.path}.pending');
     Json data;
     if (await file.exists()) {
-      data = _studioObject(
-        jsonDecode(await file.readAsString()),
-        'studio database',
-      );
+      data = await _readStudioDatabase(file.path);
     } else {
       data = {
         'version': 1,
@@ -98,16 +116,20 @@ class _StudioProjects {
       var changed = false;
       for (final job in _jobs(data).values.cast<Json>()) {
         if (job['state'] != 'running') continue;
-        _terminal(
-          job,
-          'interrupted',
-          error: const _StudioIssue(
-            'job_interrupted',
-            '应用退出时作业尚未完成。',
-            repair: 'retry_job',
-            retryable: true,
-          ),
-        );
+        if (job['cancel_requested'] == true) {
+          _terminal(job, 'cancelled', error: _StudioProjectJobs._cancelled);
+        } else {
+          _terminal(
+            job,
+            'interrupted',
+            error: const _StudioIssue(
+              'job_interrupted',
+              '应用退出时作业尚未完成。',
+              repair: 'retry_job',
+              retryable: true,
+            ),
+          );
+        }
         changed = true;
       }
       if (changed) await _save(owner, data);
@@ -126,7 +148,7 @@ class _StudioProjects {
     final file = await _file(owner);
     await file.parent.create(recursive: true);
     final pending = File('${file.path}.pending');
-    await pending.writeAsString(jsonEncode(data), flush: true);
+    await _writeStudioDatabase(pending.path, data);
     await pending.rename(file.path);
   }
 
@@ -570,6 +592,19 @@ class _StudioProjects {
           _json(job['result'])['proposed_operations'] ?? [],
           'proposed_operations',
         );
+        if (job['tool'] == 'analyze_audio' || job['tool'] == 'detect_slices') {
+          for (final op in ops.where((op) => op['type'] == 'update_asset')) {
+            final asset = _studioEntity(
+              previous['assets'] as List,
+              op['asset_id'],
+              'asset',
+            );
+            if (await _lookupFile(data, _studioRelative(asset['path'])) ==
+                null) {
+              throw const _StudioIssue('artifact_not_found', '所选素材或成品文件已不可用。');
+            }
+          }
+        }
       } else {
         ops = _studioRows(args['operations'], 'operations');
       }
@@ -787,6 +822,7 @@ extension _StudioProjectJobs on _StudioProjects {
       await _save(owner, data);
       final run = _running;
       if (run != null && run.$1 == owner && run.$2 == job['job_id']) {
+        _cancelledRequest = run.$3;
         final signal = _workCancellation[run.$3];
         if (signal != null) {
           try {
@@ -886,7 +922,8 @@ extension _StudioProjectJobs on _StudioProjects {
           job.addAll({'state': 'running', 'updated_at': _studioNow()});
           await _save(owner, data);
           _running = (owner, id, request);
-          return (data, job, request);
+          // Rendering reads the submitted snapshot and file registry only.
+          return (<String, dynamic>{'files': _files(data)}, job, request);
         });
         if (work == null) {
           if (owner != _owner) continue;
@@ -944,46 +981,51 @@ extension _StudioProjectJobs on _StudioProjects {
           for (final entry in _files(data).entries)
             if (!priorFiles.contains(entry.key)) entry.key: entry.value,
         };
-        final keep = await _locked(() async {
-          final current = await _load(owner);
-          final row = _job(current, job['job_id']);
-          if (row['state'] != 'running' || row['attempt'] != job['attempt']) {
-            return false;
-          }
-          final interrupted = failure?.code == 'job_interrupted';
-          final cancelled =
-              row['cancel_requested'] == true ||
-              failure?.code == 'job_cancelled';
-          if (cancelled) {
-            _terminal(row, 'cancelled', error: _cancelled);
-          } else if (failure != null) {
-            _terminal(
-              row,
-              interrupted ? 'interrupted' : 'failed',
-              error: failure,
-            );
-          } else {
-            _files(current).addAll(added);
-            _terminal(row, 'completed', result: result);
-          }
-          await _save(owner, current);
-          return row['state'] == 'completed';
-        });
-        if (!keep) {
-          for (final ref in added.keys.where(
-            (key) => key.startsWith('renders/'),
-          )) {
-            final file = await _lookupFile(data, ref);
-            if (file != null) {
-              try {
-                await file.delete();
-              } on FileSystemException {
-                /* The output was already removed. */
+        var committed = false;
+        try {
+          await _locked(() async {
+            final current = await _load(owner);
+            final row = _job(current, job['job_id']);
+            if (row['state'] != 'running' || row['attempt'] != job['attempt']) {
+              return;
+            }
+            final interrupted = failure?.code == 'job_interrupted';
+            final cancelled =
+                row['cancel_requested'] == true ||
+                failure?.code == 'job_cancelled';
+            if (cancelled) {
+              _terminal(row, 'cancelled', error: _cancelled);
+            } else if (failure != null) {
+              _terminal(
+                row,
+                interrupted ? 'interrupted' : 'failed',
+                error: failure,
+              );
+            } else {
+              _files(current).addAll(added);
+              _terminal(row, 'completed', result: result);
+            }
+            await _save(owner, current);
+            committed = row['state'] == 'completed';
+          });
+        } finally {
+          if (!committed) {
+            for (final ref in added.keys.where(
+              (key) => key.startsWith('renders/'),
+            )) {
+              final file = await _lookupFile(data, ref);
+              if (file != null) {
+                try {
+                  await file.delete();
+                } on FileSystemException {
+                  /* The output was already removed. */
+                }
               }
             }
           }
         }
         _running = null;
+        _cancelledRequest = null;
       }
     } on Object {
       // Reload next time a tool opens this account, so an uncommitted job is visible as interrupted.
@@ -991,6 +1033,7 @@ extension _StudioProjectJobs on _StudioProjects {
       if (run != null) _hydrated.remove(run.$1);
     } finally {
       _running = null;
+      _cancelledRequest = null;
       _draining = false;
     }
   }
@@ -1024,8 +1067,9 @@ extension _StudioProjectJobs on _StudioProjects {
       final base = await _mediaRoot(root);
       if (!await base.exists()) continue;
       final canonical = await base.resolveSymbolicLinks();
-      if (!candidate.startsWith('$canonical/')) continue;
-      final relative = candidate.substring(canonical.length + 1);
+      final prefix = '$canonical${Platform.pathSeparator}';
+      if (!candidate.startsWith(prefix)) continue;
+      final relative = _studioPosixPath(candidate.substring(prefix.length));
       final format = relative.split('.').last.toLowerCase();
       if (!(rendered && const {'zip', 'cue', 'json'}.contains(format)) &&
           !const {
@@ -1084,19 +1128,21 @@ extension _StudioProjectJobs on _StudioProjects {
       }
       final canonical = await file.resolveSymbolicLinks();
       final parent = await base.resolveSymbolicLinks();
-      return canonical.startsWith('$parent/') ? File(canonical) : null;
+      return canonical.startsWith('$parent${Platform.pathSeparator}')
+          ? File(canonical)
+          : null;
     } on FileSystemException {
       return null;
     }
   }
 
   Future<List<Track>> artifactTracks(Json receipt) async {
+    final id = _string(_json(receipt['result'])['job_id']);
+    if (receipt['ok'] != true || id.isEmpty) return <Track>[];
     final owner = _owner;
     return _locked(() async {
       final data = await _load(owner);
-      if (owner != _owner || receipt['ok'] != true) return <Track>[];
-      final job = _json(receipt['result']);
-      final id = _string(job['job_id']);
+      if (owner != _owner) return <Track>[];
       final stored = _json(_jobs(data)[id]);
       if (stored['state'] != 'completed') return <Track>[];
       final result = _json(stored['result']);
@@ -1122,7 +1168,32 @@ extension _StudioProjectJobs on _StudioProjects {
   }
 }
 
+typedef _LegacyImport = ({int frames, int rate, int channels});
+
 extension _StudioProjectWork on _StudioProjects {
+  // Older compressed imports were measured on a millisecond-rounded timeline.
+  // Only use that timeline for the exact file version verified by _lookupFile.
+  _LegacyImport? _legacyImport(Json data, Json asset) {
+    final ref = _studioRelative(asset['path']);
+    if (ref.toLowerCase().endsWith('.wav')) return null;
+    final metadata = asset['metadata'];
+    if (metadata is! Json || metadata.containsKey('frame_basis')) return null;
+    final original = metadata['original'];
+    final registered = _files(data)[ref];
+    if (original is! Json ||
+        registered is! Json ||
+        original['path'] != ref ||
+        original['bytes'] != registered['bytes'] ||
+        original['mtime_ms'] != registered['mtime_ms']) {
+      return null;
+    }
+    return (
+      frames: _studioInt(asset['frames'], 'asset.frames', 1),
+      rate: _studioInt(asset['sample_rate'], 'asset.sample_rate', 8000, 384000),
+      channels: _studioInt(asset['channels'], 'asset.channels', 1, 2),
+    );
+  }
+
   Future<Json> _perform(Json data, Json job, String request) async {
     final project = _studioObject(job['project_snapshot'], 'project_snapshot');
     final args = _studioObject(job['arguments'], 'arguments');
@@ -1178,6 +1249,8 @@ extension _StudioProjectWork on _StudioProjects {
       );
     }
     if (asset != null) {
+      final legacy = _legacyImport(data, asset);
+      if (legacy != null) base['legacy_import'] = legacy;
       final frames = _studioInt(asset['frames'], 'asset.frames');
       final start = base['source_start_frame'] as int? ?? 0;
       _studioInt(start, 'start_frame', 0, frames - 1);
@@ -1198,6 +1271,8 @@ extension _StudioProjectWork on _StudioProjects {
       final prior = _json(metadata['analysis']);
       final stat = await file.stat();
       final identity = {
+        // Older reports could originate from the shared native track 0 cache.
+        'path': ref,
         'bytes': stat.size,
         'mtime_ms': stat.modified.millisecondsSinceEpoch,
         'start_frame': start,
@@ -1289,9 +1364,13 @@ extension _StudioProjectWork on _StudioProjects {
           : _string(args['mode']);
       base['mode'] = mode;
       if (args.containsKey('parts')) base['parts'] = args['parts'];
-      if (args.containsKey('markers')) base['markers'] = args['markers'];
-      if ((mode == 'beat' || mode == 'transient') &&
-          !base.containsKey('markers')) {
+      final automatic = mode == 'beat' || mode == 'transient';
+      final markers = args['markers'];
+      if (args.containsKey('markers') &&
+          !(automatic && markers is List && markers.isEmpty)) {
+        base['markers'] = markers;
+      }
+      if (automatic && !base.containsKey('markers')) {
         final analysis = _json(_json(asset!['metadata'])['analysis']);
         final row = analysis[mode == 'beat' ? 'beats' : 'onsets'];
         final items = row is List
@@ -1311,14 +1390,40 @@ extension _StudioProjectWork on _StudioProjects {
                 .toSet()
                 .toList()
               ..sort();
-        if (points.isEmpty) {
-          throw const _StudioIssue(
-            'slice_analysis_missing',
-            '选区没有可用拍点或起音候选。',
-            repair: 'analyze_audio_then_apply_job_result',
+        if (points.isNotEmpty) {
+          base['markers'] = points.take(4095).toList();
+        } else {
+          // Apple acoustic reports store the measured range, not a beat grid.
+          // Only derive missing markers for an applied report of this file.
+          final measured = _json(analysis['source']);
+          final registered = _json(_files(data)[ref]);
+          final start = measured['start_frame'],
+              count = measured['frame_count'];
+          if (row != null ||
+              analysis['durationS'] is! num ||
+              (measured.containsKey('path') && measured['path'] != ref) ||
+              measured['bytes'] != registered['bytes'] ||
+              measured['mtime_ms'] != registered['mtime_ms'] ||
+              start is! int ||
+              count is! int ||
+              start < 0 ||
+              count <= 0 ||
+              start + count > (asset['frames'] as int) ||
+              start >= end ||
+              start + count <= first) {
+            throw const _StudioIssue(
+              'slice_analysis_missing',
+              '选区没有可用拍点或起音候选。',
+              repair: 'analyze_audio_then_apply_job_result',
+            );
+          }
+          base['analysis_start_frame'] = start;
+          base['analysis_frame_count'] = count;
+          base['snap_zero'] = _studioBool(
+            args['snap_zero'] ?? true,
+            'snap_zero',
           );
         }
-        base['markers'] = points.take(4095).toList();
       }
       final sliced = await _engine(tool, base);
       final items = [
@@ -1329,6 +1434,9 @@ extension _StudioProjectWork on _StudioProjects {
             'source_frame_count': row['frame_count'],
           },
       ];
+      if (items.isEmpty) {
+        throw const _StudioIssue('slice_analysis_missing', '选区没有可用拍点或起音候选。');
+      }
       final metadata = {
         ..._json(asset!['metadata']),
         'slices': {
@@ -1380,6 +1488,11 @@ extension _StudioProjectWork on _StudioProjects {
   }
 
   Future<Json> _engine(String tool, Json args) async {
+    // Cancellation may arrive between the trim, analysis and render stages.
+    if (_cancelledRequest != null &&
+        _cancelledRequest == (args['request_id'] ?? args['requestId'])) {
+      throw _StudioProjectJobs._cancelled;
+    }
     final result = await app.studio({'command': tool, ...args});
     if (result['ok'] == false) {
       throw const _StudioIssue('studio_processing_failed', '未生成可确认的音频结果。');
@@ -1571,7 +1684,7 @@ extension _StudioProjectWork on _StudioProjects {
     final root = await _mediaRoot('renders');
     final base = await root.resolveSymbolicLinks();
     final canonical = await result.resolveSymbolicLinks();
-    if (!canonical.startsWith('$base/')) {
+    if (!canonical.startsWith('$base${Platform.pathSeparator}')) {
       throw const _StudioIssue('invalid_artifact_path', '制作文件位置无效。');
     }
     return File(canonical);
@@ -1631,7 +1744,10 @@ extension _StudioProjectWork on _StudioProjects {
             }),
             ref,
             name,
-            metadata: {'original': version},
+            metadata: {
+              'original': version,
+              if (!ref.toLowerCase().endsWith('.wav')) 'frame_basis': 'decoded',
+            },
           );
     final ops = <Json>[
       if (!usePrior) {'type': 'register_asset', 'asset': asset},

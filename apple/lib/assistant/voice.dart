@@ -1,14 +1,49 @@
 part of '../assistant.dart';
 
 class _Dictation extends ChangeNotifier {
+  _Dictation(this.app);
+
+  final Pipo app;
   final _speech = SpeechToText();
+  Completer<void>? _capture;
+  Future<void>? _releasing;
+  bool _activating = false;
   bool _initialized = false;
+  Future<bool>? _initializing;
+  int _generation = 0;
   bool busy = false;
   bool _accept = false;
   String? status;
   ValueChanged<String>? _onText;
 
+  // The recognizer can be cancelled while activation or listen is in flight.
+  // Retire the same token only after that start and the native stop complete.
+  Future<void> _releaseCapture(Future<void> Function()? finish) {
+    final token = _capture!;
+    _capture = null;
+    return _releasing = token.future
+        .then<void>((_) async {
+          try {
+            if (finish != null) await finish();
+          } finally {
+            await app.voiceCaptureChanged(token, active: false, live: false);
+          }
+        })
+        .whenComplete(() {
+          _releasing = null;
+        });
+  }
+
+  Future<void> _cancelSpeech() async {
+    try {
+      await _speech.cancel();
+    } on Exception {
+      // The system recognizer may already have stopped on an interruption.
+    }
+  }
+
   void _state(String? text, {required bool listening}) {
+    if (!_accept) _onText = null;
     status = text;
     busy = listening;
     notifyListeners();
@@ -16,83 +51,139 @@ class _Dictation extends ChangeNotifier {
 
   Future<void> start(ValueChanged<String> onText) async {
     if (busy) return;
+    final session = ++_generation;
+    if (_capture != null || _releasing != null) {
+      _accept = false;
+      await (_capture != null ? _releaseCapture(_cancelSpeech) : _releasing);
+      if (session != _generation) return;
+    }
     _accept = true;
     _onText = onText;
     _state('正在启动语音输入…', listening: true);
     try {
       if (!_initialized) {
-        _initialized = await _speech.initialize(
-          onStatus: (status) {
-            if (!_accept) return;
-            if (status == SpeechToText.listeningStatus) {
-              _state('正在听，点麦克风结束', listening: true);
-            } else if (status == SpeechToText.doneStatus) {
-              _state(null, listening: false);
-            }
-          },
-          onError: (error) {
-            if (!_accept) return;
-            final message = switch (error.errorMsg) {
-              'error_permission' => '未获得麦克风权限，可以继续输入文字',
-              'error_no_match' || 'error_speech_timeout' => '没有听清，请重试或直接输入',
-              'error_network' || 'error_network_timeout' => '语音服务连接失败，请重试或直接输入',
-              _ => '无法启用语音输入，可以继续输入文字',
-            };
-            _accept = false;
-            _state(message, listening: false);
-          },
-        );
+        final initialization = _initializing ??= _speech
+            .initialize(
+              onStatus: (status) {
+                if (_activating) return;
+                // A final transcript can arrive before iOS restores the audio
+                // session. Only "done" follows native teardown.
+                if (status == SpeechToText.doneStatus && _capture != null) {
+                  unawaited(_releaseCapture(null));
+                }
+                if (!_accept) return;
+                if (status == SpeechToText.listeningStatus) {
+                  _state('正在听，点麦克风结束', listening: true);
+                } else if (status == SpeechToText.doneStatus) {
+                  _state(null, listening: false);
+                }
+              },
+              onError: (error) {
+                if (_activating) return;
+                if (_capture != null) unawaited(_releaseCapture(_cancelSpeech));
+                if (!_accept) return;
+                final message = switch (error.errorMsg) {
+                  'error_permission' => '未获得麦克风权限，可以继续输入文字',
+                  'error_no_match' || 'error_speech_timeout' => '没有听清，请重试或直接输入',
+                  'error_network' ||
+                  'error_network_timeout' => '语音服务连接失败，请重试或直接输入',
+                  _ => '无法启用语音输入，可以继续输入文字',
+                };
+                _accept = false;
+                _state(message, listening: false);
+              },
+            )
+            .whenComplete(() {
+              _initializing = null;
+            });
+        _initialized = await initialization;
       }
-      if (!_accept) return;
+      if (session != _generation || !_accept) return;
       if (!_initialized) {
         _accept = false;
         _state('未获得语音识别或麦克风权限，可以继续输入文字', listening: false);
         return;
       }
-      await _speech.listen(
-        listenOptions: SpeechListenOptions(
-          partialResults: true,
-          listenMode: ListenMode.dictation,
-        ),
-        onResult: (result) {
-          if (!_accept) return;
-          final text = result.recognizedWords.trim();
-          if (text.isNotEmpty) _onText?.call(text);
-          if (result.finalResult) {
-            _accept = false;
-            _state(text.isEmpty ? '没有听清，请重试或直接输入' : null, listening: false);
-          }
-        },
-      );
-    } on Exception {
-      if (_accept) {
-        _accept = false;
-        _state('无法启用语音输入，可以继续输入文字', listening: false);
+      final token = Platform.isIOS && sharedDesktopStyle
+          ? (_capture = Completer<void>())
+          : null;
+      try {
+        if (token != null) {
+          _activating = true;
+          await app.voiceCaptureChanged(token, active: true, live: false);
+          _activating = false;
+          if (session != _generation || _capture != token) return;
+        }
+        await _speech.listen(
+          listenOptions: SpeechListenOptions(
+            partialResults: true,
+            listenMode: ListenMode.dictation,
+          ),
+          onResult: (result) {
+            if (session != _generation || !_accept) return;
+            final text = result.recognizedWords.trim();
+            if (text.isNotEmpty) _onText?.call(text);
+            if (result.finalResult) {
+              _accept = false;
+              _state(text.isEmpty ? '没有听清，请重试或直接输入' : null, listening: false);
+            }
+          },
+        );
+      } finally {
+        _activating = false;
+        token?.complete();
       }
+      // iOS can return false without an error callback (e.g. no input node).
+      // The Dart plugin discards that return value but forwards "listening".
+      if (token != null && _capture == token && !_speech.isListening) {
+        await _startFailed(session);
+      }
+    } on Exception {
+      await _startFailed(session);
     }
+  }
+
+  Future<void> _startFailed(int session) async {
+    if (session != _generation) return;
+    if (_capture != null) await _releaseCapture(_cancelSpeech);
+    if (session != _generation || !_accept) return;
+    _accept = false;
+    _state('无法启用语音输入，可以继续输入文字', listening: false);
   }
 
   Future<void> stop() async {
     if (!busy) return;
+    if (!_initialized || _activating) return cancel();
+    final session = _generation;
     _state('正在识别…', listening: false);
     try {
-      await _speech.stop();
+      if (_capture != null) {
+        await _releaseCapture(_speech.stop);
+      } else {
+        await _speech.stop();
+      }
     } on Exception {
+      if (session != _generation) return;
       _accept = false;
       _state('无法完成语音输入，可以继续输入文字', listening: false);
     }
   }
 
   Future<void> cancel() async {
-    if (!_accept) return;
+    _generation++;
+    if (!_accept && _capture == null) {
+      if (_releasing != null) await _releasing;
+      return;
+    }
     _accept = false;
-    _onText = null;
     _state(null, listening: false);
     if (_initialized) {
-      try {
-        await _speech.cancel();
-      } on Exception {
-        // The system recognizer may already have stopped on an interruption.
+      if (_capture != null) {
+        await _releaseCapture(_activating ? null : _cancelSpeech);
+      } else if (_releasing != null) {
+        await _releasing;
+      } else {
+        await _cancelSpeech();
       }
     }
   }
@@ -118,7 +209,9 @@ class _LiveCall extends ChangeNotifier {
   StreamSubscription<dynamic>? _events;
   HttpClient? _http;
   Future<void>? _captureJob;
+  Object? _captureToken;
   StreamSubscription<Uint8List>? _mic;
+  StreamSubscription<RecordState>? _micState;
   AudioRecorder? _recorder;
   Timer? _deadline, _seconds, _voiceFlush, _delegationDebounce;
   int _generation = 0;
@@ -138,6 +231,8 @@ class _LiveCall extends ChangeNotifier {
   int _outputAt = 0;
   final _accepted = <String>{};
   final _delegations = <String>[];
+  final _waiting = <({String id, String text, bool recordUser})>[];
+  String? _submitting;
 
   bool get active => phase != _CallPhase.idle;
   bool get connected => phase == _CallPhase.connected;
@@ -157,6 +252,7 @@ class _LiveCall extends ChangeNotifier {
     _spoken = '';
     _accepted.clear();
     _delegations.clear();
+    owner.addListener(_submitWaiting);
     _elapsed.reset();
     _outputAt = 0;
     frame.value = (waveform: const [], energy: 0);
@@ -213,7 +309,7 @@ class _LiveCall extends ChangeNotifier {
           'instructions': '${owner.persona}\n$_livePrompt',
           'input': [
             _voiceMessage('user', '当前应用背景：${_limited(owner._userFacts, 650)}'),
-            if (Platform.isMacOS)
+            if (isDesktop)
               _voiceMessage(
                 'user',
                 '音乐偏好参考：${jsonEncode(owner.app.recommendationContext)}',
@@ -241,6 +337,24 @@ class _LiveCall extends ChangeNotifier {
     final recorder = _recorder;
     if (recorder == null) return;
     try {
+      if ((Platform.isIOS || Platform.isAndroid) && sharedDesktopStyle) {
+        final token = _captureToken = Object();
+        await owner.app.voiceCaptureChanged(token, active: true, live: true);
+        if (session != _generation) return;
+        if (Platform.isIOS) {
+          // iOS pauses the recorder on interruptions without closing its PCM
+          // stream. Ignore the initial stop before this recording has started.
+          var started = false;
+          _micState = recorder.onStateChanged().listen((state) {
+            if (state == RecordState.record) {
+              started = true;
+            } else if (state == RecordState.pause ||
+                (started && state == RecordState.stop)) {
+              _interrupted(session, '麦克风连接已中断，请重新拨打');
+            }
+          }, onError: (Object _) => _interrupted(session, '麦克风连接已中断，请重新拨打'));
+        }
+      }
       final stream = await recorder.startStream(
         const RecordConfig(
           encoder: AudioEncoder.pcm16bits,
@@ -331,26 +445,54 @@ class _LiveCall extends ChangeNotifier {
       return;
     }
     _delegationDebounce?.cancel();
-    _delegationDebounce = Timer(const Duration(milliseconds: 380), () async {
+    _delegationDebounce = Timer(const Duration(milliseconds: 380), () {
       if (session != _generation || !connected || _delegations.isEmpty) return;
-      if (owner.pending) {
-        _scheduleDelegation(session);
-        return;
-      }
-      final id = _delegations.removeAt(0);
       final current = _heard.trim();
       final text = current.isEmpty ? _lastArchivedInput : current;
+      if (text.isEmpty) return;
+      _waiting.add((
+        id: _delegations.removeAt(0),
+        text: text,
+        recordUser: current.isNotEmpty,
+      ));
       _heard = '';
       _lastArchivedInput = '';
       _lastArchivedAt = 0;
-      if (text.isEmpty) return;
-      await owner.submit(
-        text,
-        fromCall: true,
-        recordUser: current.isNotEmpty,
-        delegationId: id,
-      );
+      _submitWaiting();
     });
+  }
+
+  void _submitWaiting() {
+    if (!connected ||
+        _waiting.isEmpty ||
+        _submitting != null ||
+        owner.pending ||
+        owner.starting ||
+        owner._checkpoint != null) {
+      return;
+    }
+    final session = _generation;
+    final request = _waiting.first;
+    _submitting = request.id;
+    unawaited(
+      owner
+          .submit(
+            request.text,
+            fromCall: true,
+            recordUser: request.recordUser,
+            delegationId: request.id,
+            onAccepted: () {
+              if (session != _generation) return;
+              _waiting.removeAt(0);
+              _submitting = null;
+            },
+          )
+          .whenComplete(() {
+            if (session == _generation && _submitting == request.id) {
+              _submitting = null;
+            }
+          }),
+    );
   }
 
   void _scheduleVoiceFlush(int session) {
@@ -453,6 +595,7 @@ class _LiveCall extends ChangeNotifier {
     if (!active || phase == _CallPhase.closing) return;
     _generation++;
     phase = _CallPhase.closing;
+    owner.removeListener(_submitWaiting);
     _deadline?.cancel();
     _seconds?.cancel();
     _voiceFlush?.cancel();
@@ -460,29 +603,56 @@ class _LiveCall extends ChangeNotifier {
     _elapsed.stop();
     final recorder = _recorder;
     final captureJob = _captureJob;
+    final captureToken = _captureToken;
     final mic = _mic;
+    final micState = _micState;
     final events = _events;
     final socket = _socket;
     final client = _http;
     _http = null;
     _captureJob = null;
+    _captureToken = null;
     _recorder = null;
     _mic = null;
+    _micState = null;
     _events = null;
     if (sendClose && socket?.readyState == WebSocket.open) {
       _send({'type': 'session.close'});
     }
     _socket = null;
     if (saveTranscript) {
+      for (final request in _waiting) {
+        if (request.recordUser) {
+          unawaited(owner.addVoiceTurn('user', request.text));
+        }
+      }
       _flushUser();
       _flushReply();
     } else {
       _heard = '';
       _spoken = '';
     }
+    _waiting.clear();
+    _submitting = null;
     notifyListeners();
+    final release = _releaseCapture(mic, captureJob, recorder);
+    final silence = _pcm.invokeMethod<void>('stop').catchError((Object _) {});
     await Future.wait<void>([
-      _releaseCapture(mic, captureJob, recorder),
+      if (micState != null) micState.cancel().catchError((Object _) {}),
+      if (captureToken != null)
+        Future.wait<void>([release, silence])
+            .whenComplete(
+              () => owner.app.voiceCaptureChanged(
+                captureToken,
+                active: false,
+                live: true,
+              ),
+            )
+            .then<void>((_) {})
+      else ...[
+        release,
+        silence,
+      ],
       if (events != null) events.cancel().catchError((Object _) {}),
       if (socket != null)
         socket
@@ -490,7 +660,6 @@ class _LiveCall extends ChangeNotifier {
             .timeout(const Duration(seconds: 2))
             .then<void>((_) {})
             .catchError((Object _) {}),
-      _pcm.invokeMethod<void>('stop').catchError((Object _) {}),
     ]);
     client?.close(force: true);
     frame.value = (waveform: const [], energy: 0);

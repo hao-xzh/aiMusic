@@ -12,6 +12,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'apple_music.dart';
 import 'core.dart';
 import 'player.dart' show roomLyricRows;
 
@@ -24,15 +25,17 @@ part 'room/session.dart';
 class RoomController extends ChangeNotifier {
   RoomController(
     this.app, {
-    this.pauseLocal,
-    this.resumeLocal,
+    required this.localPlayRequested,
+    required this.pauseLocal,
+    required this.resumeLocal,
     this.resolveSource,
     this.readLocalLyrics,
     this.onRemoved,
   });
 
   final Pipo app;
-  final Future<void> Function()? pauseLocal, resumeLocal;
+  final bool Function() localPlayRequested;
+  final Future<void> Function() pauseLocal, resumeLocal;
   final Future<String> Function(Track)? resolveSource;
   final Future<Json> Function(Track)? readLocalLyrics;
   final void Function(Track)? onRemoved;
@@ -67,6 +70,20 @@ class RoomController extends ChangeNotifier {
   String? error, notice, libraryNotice;
   int _localNoticeUntil = 0;
   int _lyricVersion = 0;
+  int _accountRevision = 0;
+
+  void accountChanged() {
+    _accountRevision++;
+    final session = _room;
+    if (session == null) {
+      _openingApi?.close();
+      return;
+    }
+    session.accountChanged();
+    libraryBusy = false;
+    librarySharing = session.state.sharing;
+    _notify();
+  }
 
   bool get active => _room != null;
   bool get settingsReady => _storageReady;
@@ -96,9 +113,8 @@ class RoomController extends ChangeNotifier {
 
   List<Track> get queue => _room?.state.queue ?? const [];
   Track? get current => _room?.state.track;
-  int get index =>
-      queue.indexWhere((track) => _trackId(track) == _trackIdForCurrent);
-  String? get _trackIdForCurrent => current == null ? null : _trackId(current!);
+  int get index => _room?.state.index ?? -1;
+  String? get _trackIdForCurrent => _room?.state.currentId;
   bool get playing => !reconnecting && !busy && (_room?.state.playing ?? false);
   bool get loading =>
       active &&
@@ -163,7 +179,7 @@ class RoomController extends ChangeNotifier {
   }
 
   Future<void> open(String address, String enteredCode) async {
-    if (Platform.isMacOS || busy || active || _disposed) return;
+    if (isDesktop || busy || active || _disposed) return;
     final origin = _roomOrigin(address);
     if (origin == null) {
       error = '请输入完整的 HTTPS 服务地址。';
@@ -174,12 +190,15 @@ class RoomController extends ChangeNotifier {
     error = notice = libraryNotice = null;
     _notify();
     final api = _RoomApi(origin);
+    final account = _accountRevision;
+    bool current() => !_disposed && account == _accountRevision;
     _openingApi = api;
     _RoomSession? session;
     try {
       await loadSettings();
+      if (!current()) return;
       final cloud = await _cloudTracks(const Duration(milliseconds: 2500));
-      if (_disposed) return;
+      if (!current()) return;
       final localPlaying = app.playing;
       final localPosition = app.positionMs;
       final localCurrent = app.current;
@@ -224,6 +243,7 @@ class RoomController extends ChangeNotifier {
             code = _text(stored?['code']);
           }
         }
+        if (!current()) return;
         if (!_bearer(code)) throw const _RoomProblem('请输入当前服务的开房码。');
         final startQueue = <Json>[];
         final cloudIds = cloud.keys.toSet();
@@ -250,6 +270,7 @@ class RoomController extends ChangeNotifier {
           if (failure.status != 409) rethrow;
           response = await api.send('POST', code, action: 'resume', body: {});
         }
+        if (!current()) return;
         ticket = _RoomTicket.parse(origin, response);
         if (ticket == null) throw const _RoomProblem('服务返回的房间信息无效。');
         _saved = ticket;
@@ -280,16 +301,18 @@ class RoomController extends ChangeNotifier {
       if (ticket.invite.isEmpty && !state.guest) {
         throw const _RoomProblem('服务返回的邀请地址无效。');
       }
-      if (_disposed) return;
+      if (!current()) return;
       final playerSession = await AudioSession.instance;
-      if (_disposed) return;
+      if (!current()) return;
       session = _RoomSession(this, ticket, api, state, known, cloud);
       await session.audio.open();
-      if (_disposed) return;
-      session.localWasPlaying = app.playing;
-      if (session.localWasPlaying) await (pauseLocal ?? app.toggle)();
-      if (_disposed) return;
+      if (!current()) return;
+      // Take ownership before yielding. A pending local URL can still start
+      // even though the previous player is already silent.
+      session.localWasPlaying = localPlayRequested();
       _room = session;
+      await pauseLocal();
+      if (!_owns(session)) return;
       _lyricVersion++;
       librarySharing = state.sharing;
       reconnecting = false;
@@ -310,7 +333,7 @@ class RoomController extends ChangeNotifier {
     } catch (failure) {
       if (session != null && _owns(session)) {
         await _finish(session, _roomError(failure));
-      } else {
+      } else if (current()) {
         error = _roomError(failure);
       }
     } finally {
@@ -378,7 +401,7 @@ class RoomController extends ChangeNotifier {
     _lyricVersion++;
     if (session.localWasPlaying && !_disposed) {
       try {
-        await (resumeLocal ?? app.toggle)();
+        await resumeLocal();
       } catch (_) {
         /* The app player owns its error state. */
       }
@@ -415,10 +438,17 @@ class RoomController extends ChangeNotifier {
     if (room != null) await room.command(room.requested ? 'pause' : 'play');
   }
 
-  Future<void> setPlaying(bool playing) async =>
-      _room?.command(playing ? 'play' : 'pause');
-  Future<void> previous() async => _room?.command('previous');
-  Future<void> next() async => _room?.command('next');
+  Future<void> setPlaying(bool playing) async {
+    await _room?.command(playing ? 'play' : 'pause');
+  }
+
+  Future<void> previous() async {
+    await _room?.command('previous');
+  }
+
+  Future<void> next() async {
+    await _room?.command('next');
+  }
 
   Future<void> jump(int index) async {
     if (index >= 0 && index < queue.length) {
@@ -427,10 +457,14 @@ class RoomController extends ChangeNotifier {
   }
 
   Future<void> seek(int milliseconds) async {
+    await _seek(milliseconds);
+  }
+
+  Future<bool> _seek(int milliseconds) async {
     final room = _room;
     final currentId = _trackIdForCurrent;
-    if (room == null || currentId == null) return;
-    await room.command(
+    if (room == null || currentId == null) return false;
+    return room.command(
       'seek',
       extra: {
         'positionMs': math.max(0, milliseconds),
@@ -438,6 +472,122 @@ class RoomController extends ChangeNotifier {
         if (room.state.epoch.isNotEmpty) 'expectedEpoch': room.state.epoch,
       },
     );
+  }
+
+  // A command acknowledgement precedes the next state poll. Build a whole
+  // edit from stable IDs and never index into a not-yet-refreshed queue.
+  Future<bool> applyCommand(
+    String operation,
+    List<Track> tracks,
+    Json args,
+  ) async {
+    final room = _room;
+    if (room == null || busy || tracks.length > 180) return false;
+    final id = _trackIdForCurrent;
+    final items = <String, Track>{};
+    for (final track in tracks) {
+      final key = _trackId(track);
+      if (key == null || AppleMusic.isProvider(track.provider)) return false;
+      items[key] = track;
+    }
+    final existing = {for (final t in queue) _trackId(t): t};
+    final batch = <_RoomCommand>[];
+    switch (operation) {
+      case 'pause':
+      case 'previous':
+      case 'next':
+        if (id == null ||
+            (operation == 'next' && (index < 0 || index + 1 >= queue.length))) {
+          return false;
+        }
+        return room.command(operation);
+      case 'seek':
+        final ms = args['position_ms'];
+        return ms is int && ms >= 0 && await _seek(ms);
+      case 'play':
+        if (items.isEmpty) return id != null && await room.command('play');
+        return room.play(items.values);
+      case 'append':
+        return room.commands('enqueue', items.values);
+      case 'replace':
+        if (items.isEmpty) return false;
+        if (args['preserve_current'] != true || id == null) {
+          return room.play(items.values);
+        }
+        if (index < 0) return false;
+        final upcoming = queue.skip(index + 1).toList();
+        for (final old in upcoming.reversed) {
+          final key = _trackId(old);
+          if (key != null && !items.containsKey(key)) {
+            batch.add(
+              _RoomCommand('remove', key, const {}, null, removed: old),
+            );
+          }
+        }
+        // Reuse retained tracks. Removing then re-adding an existing item can
+        // drop its source on the server and would also mark it as disliked.
+        for (final entry in items.entries) {
+          if (entry.key == id) continue;
+          if (!existing.containsKey(entry.key)) {
+            batch.add(
+              _RoomCommand('enqueue', entry.key, const {}, entry.value),
+            );
+          } else {
+            batch.add(_RoomCommand('move', entry.key, const {}, null));
+          }
+        }
+      case 'remove':
+        if (items.containsKey(id) || !items.keys.every(existing.containsKey)) {
+          return false;
+        }
+        return room.commands('remove', items.values, register: false);
+      case 'insert':
+      case 'move':
+        final move = operation == 'move';
+        if (items.isEmpty ||
+            items.containsKey(id) ||
+            (move &&
+                (items.length != 1 ||
+                    !existing.containsKey(items.keys.first)))) {
+          return false;
+        }
+        final anchorKey = args['anchor_key'];
+        final anchor = !move && (anchorKey == null || anchorKey == '')
+            ? id
+            : existing.entries
+                  .where((e) => e.value.key == anchorKey)
+                  .firstOrNull
+                  ?.key;
+        if (anchor == null || items.containsKey(anchor)) return false;
+        if (anchor == id && !move) {
+          for (final t in items.values.toList().reversed) {
+            batch.add(_RoomCommand('playNext', _trackId(t), const {}, t));
+          }
+        } else {
+          final remaining = existing.keys
+              .where((key) => !items.containsKey(key))
+              .toList();
+          final at = remaining.indexOf(anchor);
+          if (at < 0) return false;
+          final before = remaining.elementAtOrNull(at + 1);
+          for (final entry in items.entries) {
+            if (!existing.containsKey(entry.key)) {
+              batch.add(
+                _RoomCommand('enqueue', entry.key, const {}, entry.value),
+              );
+            }
+            batch.add(
+              _RoomCommand('move', entry.key, {'beforeId': ?before}, null),
+            );
+          }
+        }
+        if (!move && args['jump'] == true) {
+          batch.add(_RoomCommand('select', items.keys.first, const {}, null));
+        }
+      default:
+        return false;
+    }
+    return room._queue(batch);
   }
 
   void enqueue(List<Track> tracks, {bool next = false}) {

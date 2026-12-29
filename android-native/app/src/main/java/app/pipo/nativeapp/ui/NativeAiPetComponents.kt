@@ -1,8 +1,17 @@
 package app.pipo.nativeapp.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -10,14 +19,16 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,17 +44,31 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Subject
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,16 +87,41 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.pipo.nativeapp.R
-import coil.compose.AsyncImage
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import app.pipo.nativeapp.data.NativeTrack
+import app.pipo.nativeapp.data.PipoGraph
+import app.pipo.nativeapp.data.dj.station.DjStationStatus
+import app.pipo.nativeapp.data.studio.StudioMixtapeRecord
+import app.pipo.nativeapp.playback.SeamlessRuntimeFlags
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 
 internal data class PetPalette(
     val accent: Color,
@@ -82,7 +132,6 @@ internal data class PetPalette(
     val rope: Color,
     val panel: Color,
     val panelText: Color,
-    val panelTextDim: Color,
     val actionText: Color,
 )
 
@@ -95,9 +144,8 @@ internal fun rememberPetPalette(edges: EdgeColors): PetPalette {
     val halo by animateColorAsState(raw.halo, tween(520), label = "petHalo")
     val rope by animateColorAsState(raw.rope, tween(520), label = "petRope")
     val panel by animateColorAsState(raw.panel, tween(520), label = "petPanel")
-    val panelText = if (relativeLuma(panel) > 0.58f) Color(0xF20A0D14) else Color(0xF2F5F7FF)
-    val panelTextDim = panelText.copy(alpha = 0.62f)
-    val actionText = if (relativeLuma(accent) > 0.58f) Color(0xFF0A0D14) else Color(0xFFF5F7FF)
+    val panelText = pickFg(toneForColor(panel))
+    val actionText = pickFg(toneForColor(accent))
     return PetPalette(
         accent = accent,
         accentTop = accentTop,
@@ -107,22 +155,22 @@ internal fun rememberPetPalette(edges: EdgeColors): PetPalette {
         rope = rope,
         panel = panel,
         panelText = panelText,
-        panelTextDim = panelTextDim,
         actionText = actionText,
     )
 }
 
 private fun buildPetPalette(edges: EdgeColors): PetPalette {
-    val accent = normalizePetAccent(rgbToColor(pickPetAccent(edges), fallback = Color(0xFFC8C3BA)))
-    val top = normalizePetAccent(rgbToColor(edges.top, fallback = accent))
-    val faceBase = Color(0xFFE0D9C4)
+    val panel = appleMusicPureSurfaceColor(edges).copy(alpha = 0.92f)
+    val accent = rgbToColor(edges.accent ?: edges.ambient, fallback = Color(0xFFC8C3BA))
+    val top = rgbToColor(edges.ambient, fallback = accent)
+    val faceBase = mixColors(top, Color.White, 0.76f)
     val liftedAccent = when {
         relativeLuma(accent) < 0.28f -> mixColors(accent, Color.White, 0.58f)
-        relativeLuma(accent) > 0.78f -> mixColors(accent, PipoColors.Bg1, 0.24f)
+        relativeLuma(accent) > 0.78f -> mixColors(accent, Color.Black, 0.24f)
         else -> accent
     }
     val face = mixColors(faceBase, liftedAccent, 0.76f)
-    val panel = mixColors(PipoColors.Bg1, accent, 0.30f).copy(alpha = 0.92f)
+    val panelText = pickFg(toneForColor(panel))
     return PetPalette(
         accent = accent,
         accentTop = top,
@@ -131,35 +179,9 @@ private fun buildPetPalette(edges: EdgeColors): PetPalette {
         halo = mixColors(accent, face, 0.34f),
         rope = mixColors(top, Color.White, 0.45f),
         panel = panel,
-        panelText = Color(0xF2F5F7FF),
-        panelTextDim = Color(0x99FFFFFF),
-        actionText = if (relativeLuma(accent) > 0.58f) Color(0xFF0A0D14) else Color(0xFFF5F7FF),
+        panelText = panelText,
+        actionText = pickFg(toneForColor(accent)),
     )
-}
-
-private fun pickPetAccent(edges: EdgeColors): IntArray? {
-    return listOfNotNull(edges.right, edges.bottom, edges.top)
-        .maxByOrNull { rgb ->
-            val luma = rgbLuma(rgb)
-            val sat = rgbSaturation(rgb)
-            val usableLight = 1f - kotlin.math.abs(luma - 0.56f) / 0.56f
-            sat * 0.62f + usableLight.coerceIn(0f, 1f) * 0.38f
-        }
-}
-
-private fun normalizePetAccent(color: Color): Color {
-    var out = color
-    val luma = relativeLuma(out)
-    out = when {
-        luma < 0.18f -> mixColors(out, Color.White, 0.46f)
-        luma > 0.86f -> mixColors(out, PipoColors.Bg1, 0.22f)
-        else -> out
-    }
-    if (colorSaturation(out) < 0.08f) {
-        // 灰 / 黑白封面:不注入薄荷绿,保持中性(略提亮成可用的暖中性色)
-        out = mixColors(out, Color(0xFFC8C3BA), 0.40f)
-    }
-    return out
 }
 
 private fun mixColors(a: Color, b: Color, amount: Float): Color {
@@ -175,27 +197,6 @@ private fun mixColors(a: Color, b: Color, amount: Float): Color {
 
 private fun relativeLuma(color: Color): Float {
     return (0.299f * color.red + 0.587f * color.green + 0.114f * color.blue).coerceIn(0f, 1f)
-}
-
-private fun colorSaturation(color: Color): Float {
-    val max = maxOf(color.red, color.green, color.blue)
-    val min = minOf(color.red, color.green, color.blue)
-    return if (max <= 0f) 0f else (max - min) / max
-}
-
-private fun rgbLuma(rgb: IntArray): Float {
-    if (rgb.size < 3) return 0.5f
-    return ((0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]) / 255f).coerceIn(0f, 1f)
-}
-
-private fun rgbSaturation(rgb: IntArray): Float {
-    if (rgb.size < 3) return 0f
-    val r = rgb[0] / 255f
-    val g = rgb[1] / 255f
-    val b = rgb[2] / 255f
-    val max = maxOf(r, g, b)
-    val min = minOf(r, g, b)
-    return if (max <= 0f) 0f else (max - min) / max
 }
 
 @Composable
@@ -227,7 +228,7 @@ internal fun HintBubble(text: String, palette: PetPalette) {
 }
 
 @Composable
-internal fun CoverAiCaption(text: String, palette: PetPalette) {
+internal fun CoverAiCaption(text: String, palette: PetPalette, isPlaying: Boolean) {
     if (text.isBlank()) return
     Row(
         modifier = Modifier
@@ -239,9 +240,8 @@ internal fun CoverAiCaption(text: String, palette: PetPalette) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        Image(
-            painter = painterResource(id = R.mipmap.ic_launcher_round),
-            contentDescription = null,
+        PipoVinylLogo(
+            isPlaying = isPlaying,
             modifier = Modifier
                 .size(20.dp)
                 .clip(CircleShape),
@@ -349,19 +349,27 @@ internal fun PetCommandBar(
     hintText: String,
     onInputChange: (String) -> Unit,
     onSend: () -> Unit,
+    onStop: () -> Unit = {},
+    actionsEnabled: Boolean = true,
     requestKeyboard: Boolean = true,
     voiceBusy: Boolean = false,
+    voiceEnabled: Boolean = true,
     voiceStatus: String? = null,
     onVoice: () -> Unit = {},
+    onLiveVoice: (() -> Unit)? = null,
     onTextMode: () -> Unit = {},
+    voiceActionLabel: String = "语音输入",
 ) {
-    val canSend = input.isNotBlank() && !pending && !voiceBusy
+    val canSend = actionsEnabled && input.isNotBlank() && !voiceBusy
+    val showStop = pending && input.isBlank()
+    val actionEnabled = actionsEnabled && (showStop || canSend)
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val composerShape = RoundedCornerShape(26.dp)
     val composerSurface = Color(0xFF171A21)
     val composerText = Color(0xFFF2F3F6)
     val inputStyle = TextStyle(color = composerText, fontSize = 15.sp, lineHeight = 20.sp)
+    var voiceOptionsOpen by remember(voiceEnabled, voiceBusy, onLiveVoice != null) { mutableStateOf(false) }
 
     LaunchedEffect(requestKeyboard) {
         if (requestKeyboard) {
@@ -385,11 +393,29 @@ internal fun PetCommandBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            IconButton(onClick = onVoice, enabled = !pending, modifier = Modifier.size(44.dp)) {
-                Icon(if (voiceBusy) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                    contentDescription = if (voiceBusy) "结束语音输入" else "语音输入",
-                    tint = if (voiceBusy) palette.accent else composerText.copy(alpha = 0.76f),
-                    modifier = Modifier.size(21.dp))
+            Box {
+                IconButton(
+                    onClick = { if (voiceBusy || onLiveVoice == null) onVoice() else voiceOptionsOpen = true },
+                    enabled = voiceEnabled,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(if (voiceBusy) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                        contentDescription = if (voiceBusy) "结束语音输入" else voiceActionLabel,
+                        tint = if (voiceBusy) palette.accent else composerText.copy(alpha = if (voiceEnabled) 0.76f else 0.25f),
+                        modifier = Modifier.size(21.dp))
+                }
+                if (onLiveVoice != null && voiceEnabled && !voiceBusy) {
+                    DropdownMenu(expanded = voiceOptionsOpen, onDismissRequest = { voiceOptionsOpen = false }) {
+                        DropdownMenuItem(text = { Text("语音转文字") }, onClick = {
+                            voiceOptionsOpen = false
+                            onVoice()
+                        })
+                        DropdownMenuItem(text = { Text("实时通话") }, onClick = {
+                            voiceOptionsOpen = false
+                            onLiveVoice()
+                        })
+                    }
+                }
             }
 
             Box(
@@ -430,22 +456,22 @@ internal fun PetCommandBar(
             }
 
             IconButton(
-                onClick = onSend,
-                enabled = canSend,
+                onClick = { if (showStop) onStop() else if (canSend) onSend() },
+                enabled = actionEnabled,
                 modifier = Modifier.size(44.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(if (canSend) palette.accent else Color(0x0FFFFFFF)),
+                        .background(if (actionEnabled) palette.accent else Color(0x0FFFFFFF)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        Icons.Rounded.ArrowUpward,
-                        contentDescription = "发送",
-                        tint = if (canSend) palette.actionText else composerText.copy(alpha = 0.38f),
-                        modifier = Modifier.size(18.dp),
+                        if (showStop) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
+                        contentDescription = if (showStop) "停止当前任务" else "发送",
+                        tint = if (actionEnabled) palette.actionText else composerText.copy(alpha = 0.38f),
+                        modifier = Modifier.size(if (showStop) 21.dp else 18.dp),
                     )
                 }
             }
@@ -596,148 +622,551 @@ internal fun PetOrb(
 }
 
 @Composable
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun ChatHistoryPanel(
     messages: List<PetMessage>,
-    pending: Boolean,
+    showThinking: Boolean,
     palette: PetPalette,
+    onPlayMixtape: (String) -> Unit,
+    studioPreviewEnabled: Boolean,
+    studioPreviewEpoch: Long,
+    onPlayStudioMixtape: (List<NativeTrack>) -> Unit,
     modifier: Modifier = Modifier,
-    maxHeight: Dp = 280.dp,
-    /** 全屏模式:透明背景(背后是真实播放页 + AiChatBackdrop + 实底气泡),不再套一层面板。 */
-    transparent: Boolean = false,
+    chatOpenEpoch: Long = 0,
 ) {
     val listState = rememberLazyListState()
+    val context = LocalContext.current
+    var studioPreviewId by remember { mutableStateOf<String?>(null) }
+    var studioPreviewPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+    var studioPreviewFile by remember { mutableStateOf<java.io.File?>(null) }
+    val liveVoiceActive by app.pipo.nativeapp.data.voice.LiveAudioFocus.active.collectAsState()
 
-    // reverseLayout 下 index 0 在最底部。新消息进来滚到 0 即贴底显示最新一条。
-    LaunchedEffect(messages.size, pending) {
-        if (messages.isNotEmpty() || pending) {
-            listState.animateScrollToItem(0)
+    fun stopStudioPreview() {
+        val player = studioPreviewPlayer
+        studioPreviewPlayer = null
+        studioPreviewId = null
+        try { player?.release() } finally {
+            studioPreviewFile?.let(app.pipo.nativeapp.data.agent.lifecycle.AgentAudioPins::unpin)
+            studioPreviewFile = null
+            if (player != null) app.pipo.nativeapp.playback.PipoMediaCache.requestGeneratedTrim(context)
         }
     }
 
-    // 全屏模式(transparent)下不套面板:整屏就是消息容器,消息气泡浮在播放页背景上。
-    val framed = !transparent
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(max = maxHeight)
-            .then(
-                if (framed) {
-                    Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(palette.panel)
-                        .drawBehind {
-                            drawRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(palette.accent.copy(alpha = 0.18f), Color.Transparent),
-                                    startY = 0f,
-                                    endY = 32f,
-                                )
-                            )
-                        }
-                } else {
-                    Modifier
-                },
-            )
-            .padding(horizontal = if (framed) 12.dp else 2.dp, vertical = 10.dp)
-    ) {
+    fun toggleStudioPreview(record: StudioMixtapeRecord) {
+        if (!studioPreviewEnabled) return
+        val wasPlaying = studioPreviewId == record.id
+        stopStudioPreview()
+        if (wasPlaying) return
+        try {
+            val uri = android.net.Uri.parse(record.track.streamUrl)
+            val file = java.io.File(requireNotNull(uri.path)).also { require(uri.scheme == "file" && it.isFile) }
+            app.pipo.nativeapp.data.agent.lifecycle.AgentAudioPins.pin(file)
+            studioPreviewFile = file
+            val player = ExoPlayer.Builder(context.applicationContext).build()
+            studioPreviewPlayer = player
+            studioPreviewId = record.id
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), !liveVoiceActive)
+            player.volume = if (liveVoiceActive) 0.20f else 1f
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED && studioPreviewPlayer === player) stopStudioPreview()
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (studioPreviewPlayer !== player) return
+                    stopStudioPreview()
+                    Toast.makeText(context, "这段 Mixtape 暂时无法试听", Toast.LENGTH_SHORT).show()
+                }
+            })
+            player.setMediaItem(MediaItem.fromUri(record.track.streamUrl))
+            player.prepare()
+            player.play()
+        } catch (_: Exception) {
+            stopStudioPreview()
+            Toast.makeText(context, "这段 Mixtape 暂时无法试听", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(Unit) { onDispose { stopStudioPreview() } }
+    LaunchedEffect(studioPreviewEnabled, studioPreviewEpoch) { stopStudioPreview() }
+    LaunchedEffect(liveVoiceActive) {
+        studioPreviewPlayer?.let { player ->
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), !liveVoiceActive)
+            player.volume = if (liveVoiceActive) 0.20f else 1f
+        }
+    }
+
+    // SnapshotStateList itself keeps the same identity across edits; effect keys must
+    // capture immutable content, otherwise a receipt update cannot restart following.
+    val transcript = messages.toList()
+    val taskSnapshots by PipoGraph.agentTasks.store.tasks.collectAsState()
+    val taskDurations = remember(taskSnapshots) {
+        taskSnapshots.filter { !it.status.isPending && it.createdAt > 0 && it.updatedAt >= it.createdAt }
+            .associate { it.id to (it.updatedAt - it.createdAt) }
+    }
+    val finalReplies = transcript.filter { it.isFinalReply && it.taskId != null }
+        .groupBy { requireNotNull(it.taskId) }
+        .mapValues { (_, replies) -> replies.first().let { it.createdAtMillis to it.text } }
+    var expandedWorkLogReplies by remember { mutableStateOf(emptyMap<String, Pair<Long, String>>()) }
+    val expandedWorkLogs = expandedWorkLogReplies.filter { (taskId, reply) -> finalReplies[taskId] == reply }.keys
+    val rows = chatTranscriptRows(transcript, expandedWorkLogs, taskDurations)
+    var followLatest by remember { mutableStateOf(true) }
+    var draggingHistory by remember { mutableStateOf(false) }
+    val lastContentIndex = if (showThinking) rows.size else rows.indexOfLast { it.visible }
+    val bottomTolerancePx = with(LocalDensity.current) { 12.dp.roundToPx() }
+    val isAtLatest by remember(listState, lastContentIndex, bottomTolerancePx) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            // Pausing follow (for example, browsing a tool group) does not mean the
+            // conversation has moved away from its bottom. Ignore tiny layout gaps.
+            if (lastContentIndex < 0 || layout.visibleItemsInfo.isEmpty() || !listState.canScrollForward) true
+            else layout.visibleItemsInfo.lastOrNull { it.index == lastContentIndex }?.let { last ->
+                last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset <= bottomTolerancePx
+            } ?: false
+        }
+    }
+    val latestUser = transcript.lastOrNull { it.fromUser }
+    // User browsing wins over automatic following, including the frame before a drag
+    // has moved the list. Programmatic movement must not be mistaken for that gesture.
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> { draggingHistory = true; followLatest = false }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> draggingHistory = false
+                else -> Unit
+            }
+        }
+    }
+    LaunchedEffect(latestUser?.taskId, latestUser?.inputSequence, latestUser?.timelineOrder,
+        latestUser?.createdAtMillis, chatOpenEpoch) {
+        followLatest = true
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { !draggingHistory && !listState.isScrollInProgress &&
+            !listState.canScrollForward
+        }.distinctUntilChanged().collect { atLatest ->
+            if (atLatest) followLatest = true
+        }
+    }
+    // Normal conversation order keeps a disclosure anchored above its contents.
+    // Only this owner follows new output; explicit expansion keeps its reading spot.
+    LaunchedEffect(listState, followLatest, rows.lastOrNull()?.key, showThinking,
+        latestUser?.createdAtMillis, chatOpenEpoch) {
+        if (!followLatest) return@LaunchedEffect
+        snapshotFlow {
+            if (!draggingHistory && !listState.isScrollInProgress && listState.canScrollForward) {
+                val layout = listState.layoutInfo
+                Triple(layout.totalItemsCount, layout.visibleItemsInfo.lastOrNull()?.index,
+                    layout.visibleItemsInfo.lastOrNull()?.let {
+                        it.offset + it.size + layout.afterContentPadding - layout.viewportEndOffset
+                    })
+            } else null
+        }.distinctUntilChanged().collect { position ->
+            val count = position?.first ?: return@collect
+            if (count == 0) return@collect
+            val lastIndex = count - 1
+            if (listState.layoutInfo.visibleItemsInfo.none { it.index == lastIndex }) {
+                listState.scrollToItem(lastIndex)
+            }
+            // A long final message can be taller than the viewport. Follow its
+            // measured bottom, without starting another animation on every token.
+            val layout = listState.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull { it.index == lastIndex }
+            val overflow = last?.let { it.offset + it.size + layout.afterContentPadding - layout.viewportEndOffset } ?: 0
+            if (overflow > 0) listState.scrollBy(overflow.toFloat())
+        }
+    }
+
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val toolDetailsMaxHeight = (maxHeight * 0.42f).coerceIn(56.dp, 300.dp)
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxWidth(),
-            // 反向布局：底部对齐，最新一条永远贴在命令条上方。键盘弹起时可视高度从底部收缩，
-            // 底部锚点(index 0)自动保持不动 —— 最新消息跟着键盘一起升上来，无需监听 ime 手动
-            // 回滚（这正是「键盘升起后最新消息不跟上」的根因修复）。
-            reverseLayout = true,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
         ) {
-            // reverseLayout 下先声明的排在最底：thinking 泡 → 最新消息 → … → 最旧(顶部)。
-            if (pending) {
-                item {
-                    ThinkingBubbleItem(palette = palette)
+            items(count = rows.size, key = { index ->
+                rows[index].key
+            }) { index ->
+                val row = rows[index]
+                Box(Modifier.fillMaxWidth().animateItem(
+                    fadeInSpec = tween(120), placementSpec = null, fadeOutSpec = null,
+                )) {
+                    AnimatedVisibility(
+                        visible = row.visible,
+                        enter = expandVertically(tween(200, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) + fadeIn(tween(120)),
+                        exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) + fadeOut(tween(100)),
+                    ) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                            when (row) {
+                                is ChatTranscriptRow.Operation -> ChatOperationGroup(row, toolDetailsMaxHeight) { followLatest = false }
+                                is ChatTranscriptRow.WorkLog -> ChatWorkLogHeader(row) {
+                                    followLatest = false
+                                    expandedWorkLogReplies = if (row.expanded) expandedWorkLogReplies - row.taskId
+                                    else expandedWorkLogReplies + (row.taskId to requireNotNull(finalReplies[row.taskId]))
+                                }
+                                is ChatTranscriptRow.Message -> ChatTranscriptItem(
+                                    msg = row.message, palette = palette,
+                                    onPlayMixtape = { stationId ->
+                                        stopStudioPreview()
+                                        onPlayMixtape(stationId)
+                                    },
+                                    studioPreviewId = studioPreviewId, onPreviewStudio = ::toggleStudioPreview,
+                                    onPlayStudio = { track ->
+                                        stopStudioPreview()
+                                        onPlayStudioMixtape(track)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            items(messages.size) { index ->
-                val msg = messages[messages.size - 1 - index]
-                MessageBubbleItem(msg = msg, palette = palette)
+            if (showThinking) {
+                item(key = "thinking") {
+                    Box(Modifier.padding(vertical = 4.dp)) { ThinkingDots(tint = palette.accent) }
+                }
+            }
+        }
+        if (!followLatest && !isAtLatest) {
+            IconButton(
+                onClick = { followLatest = true },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+                    .size(48.dp).background(palette.panel, CircleShape),
+            ) {
+                Icon(Icons.Rounded.ArrowDownward, contentDescription = "回到最新消息",
+                    tint = palette.panelText, modifier = Modifier.size(20.dp))
             }
         }
     }
 }
 
 @Composable
-internal fun MessageBubbleItem(msg: PetMessage, palette: PetPalette) {
-    // 成功动作可以只交付结果卡；不为没有自然点评的结果补一个空的助手气泡。
-    if (msg.card == null && msg.text.isBlank()) return
-    // 结果卡片消息(放歌/收藏/加歌单等)—— 左对齐,助手侧。
-    msg.card?.let { card ->
-        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-            when (card) {
-                is PetResultCard.Play -> PlayResultCard(card, palette)
-                is PetResultCard.Action -> ActionChip(card, palette)
-            }
-        }
+private fun ChatWorkLogHeader(
+    workLog: ChatTranscriptRow.WorkLog, onToggle: () -> Unit,
+) {
+    val arrowRotation by animateFloatAsState(if (workLog.expanded) 90f else 0f,
+        tween(180, easing = FastOutSlowInEasing), label = "worklog-arrow")
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 40.dp)
+            .semantics { stateDescription = if (workLog.expanded) "执行详情已展开" else "执行详情已收起" }
+            .clickable(role = Role.Button,
+                onClickLabel = if (workLog.expanded) "收起执行详情" else "展开执行详情",
+                onClick = onToggle),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(Icons.Rounded.Subject, contentDescription = null,
+            tint = PipoColors.InkDim, modifier = Modifier.size(15.dp))
+        Text(
+            chatWorkDurationLabel(workLog.elapsedMillis),
+            color = PipoColors.InkDim, fontSize = 13.sp,
+        )
+        Icon(Icons.Rounded.ChevronRight,
+            contentDescription = null, tint = PipoColors.InkDim,
+            modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = arrowRotation })
+    }
+}
+
+@Composable
+private fun ChatOperationGroup(
+    operation: ChatTranscriptRow.Operation, maxDetailsHeight: Dp, onBrowseDetails: () -> Unit,
+) {
+    if (operation.steps.size == 1 && chatToolDetail(operation.steps.single()).isBlank()) {
+        val step = operation.steps.single()
+        ChatToolCall(chatToolDisplayName(step.toolName.orEmpty(), step.text), step.toolState,
+            chatToolDetail(step), emphasized = operation.active)
         return
     }
-    val alignment = if (msg.fromUser) Alignment.End else Alignment.Start
-    val bubbleColor = if (msg.fromUser) {
-        if (relativeLuma(palette.accent) > 0.56f) {
-            mixColors(palette.accent, Color(0xFF10141E), 0.22f).copy(alpha = 0.96f)
-        } else {
-            mixColors(palette.accent, Color(0xFFF5F7FF), 0.20f).copy(alpha = 0.96f)
+    var expanded by rememberSaveable(operation.key) { mutableStateOf(operation.active) }
+    var wasActive by rememberSaveable(operation.key) { mutableStateOf(operation.active) }
+    LaunchedEffect(operation.active) {
+        if (wasActive != operation.active) {
+            // The outer work-log transition already shrinks this row at delivery.
+            // Avoid a second height animation inside it during that same transition.
+            if (operation.visible) expanded = operation.active
+            wasActive = operation.active
         }
-    } else {
-        Color(0xF20D111A)
     }
-    val textColor = if (msg.fromUser) {
-        if (relativeLuma(bubbleColor) > 0.58f) Color(0xFF0A0D14) else Color(0xFFF5F7FF)
-    } else {
-        Color(0xFFF5F7FF)
-    }
-    val shape = if (msg.fromUser) {
-        RoundedCornerShape(14.dp, 14.dp, 3.dp, 14.dp)
-    } else {
-        RoundedCornerShape(14.dp, 14.dp, 14.dp, 3.dp)
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = alignment
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 260.dp)
-                .clip(shape)
-                .background(bubbleColor)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+    val status = chatOperationStatus(operation)
+    val arrowRotation by animateFloatAsState(if (expanded) 90f else 0f,
+        tween(180, easing = FastOutSlowInEasing), label = "operation-arrow")
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                .semantics { stateDescription = if (expanded) "已展开，$status" else "已收起，$status" }
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = if (expanded) "收起执行步骤" else "展开执行步骤",
+                ) { onBrowseDetails(); expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (operation.active) {
+                CircularProgressIndicator(Modifier.size(12.dp), color = PipoColors.InkDim, strokeWidth = 1.5.dp)
+            } else {
+                Icon(Icons.Rounded.Subject, contentDescription = null,
+                    tint = PipoColors.InkDim, modifier = Modifier.size(14.dp))
+            }
             Text(
-                text = msg.text,
-                color = textColor,
-                style = TextStyle(
-                    fontSize = 13.5.sp,
-                    lineHeight = 18.sp,
-                    letterSpacing = 0.1.sp
-                )
+                chatOperationTitle(operation),
+                modifier = Modifier.weight(1f, fill = false), color = PipoColors.InkDim,
+                fontSize = 13.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
+            Icon(
+                Icons.Rounded.ChevronRight,
+                contentDescription = null, tint = PipoColors.InkDim,
+                modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = arrowRotation },
+            )
+        }
+        ChatToolViewport(
+            expanded = expanded,
+            active = operation.active,
+            maxHeight = maxDetailsHeight,
+            scrollbarColor = PipoColors.Ink.copy(alpha = 0.45f),
+            onUserBrowse = onBrowseDetails,
+        ) {
+            val groups = chatToolDisplayGroups(operation.steps)
+            groups.forEachIndexed { index, (step, count) ->
+                ChatToolCall(
+                    chatToolDisplayName(step.toolName.orEmpty(), step.text) + if (count > 1) "（${count} 条记录）" else "",
+                    step.toolState, chatToolDetail(step),
+                    emphasized = operation.active && index == groups.lastIndex,
+                )
+            }
         }
     }
 }
 
 @Composable
-internal fun ThinkingBubbleItem(palette: PetPalette) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.Start
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 260.dp)
-                .clip(RoundedCornerShape(14.dp, 14.dp, 14.dp, 3.dp))
-                .background(Color(0xF20D111A))
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-        ) {
-            ThinkingDots(tint = palette.accent)
+private fun ChatTranscriptItem(
+    msg: PetMessage, palette: PetPalette, onPlayMixtape: (String) -> Unit,
+    studioPreviewId: String?, onPreviewStudio: (StudioMixtapeRecord) -> Unit, onPlayStudio: (List<NativeTrack>) -> Unit,
+) {
+    when (val card = msg.card) {
+        is PetResultCard.Play -> PlayResultCard(card)
+        is PetResultCard.Mixtape -> ChatMixtapeResultCard(card, onPlayMixtape)
+        is PetResultCard.StudioMixtape -> ChatStudioMixtapeResultCard(
+            card, studioPreviewId == card.resultId, onPreviewStudio, onPlayStudio,
+        )
+        is PetResultCard.Action -> ActionChip(card, palette)
+        null -> when {
+            msg.toolName != null -> ChatToolCall(
+                chatToolDisplayName(msg.toolName, msg.text), msg.toolState, chatToolDetail(msg),
+            )
+            msg.text.isBlank() -> Unit
+            msg.fromUser -> ChatUserBubble(msg.text)
+            else -> ChatTranscriptText(msg.text)
         }
     }
+}
+
+@Composable
+private fun ChatStudioMixtapeResultCard(
+    card: PetResultCard.StudioMixtape,
+    previewing: Boolean,
+    onPreview: (StudioMixtapeRecord) -> Unit,
+    onPlay: (List<NativeTrack>) -> Unit,
+) {
+    val context = LocalContext.current.applicationContext
+    var loaded by remember(card.resultId) { mutableStateOf(false) }
+    var expired by remember(card.resultId) { mutableStateOf(false) }
+    val retentionVersion by app.pipo.nativeapp.data.agent.lifecycle.AgentStorageLifecycle.changes.collectAsState()
+    val record by produceState<StudioMixtapeRecord?>(null, card.resultId, retentionVersion) {
+        val result = withContext(Dispatchers.IO) {
+            PipoGraph.studioMixtapes.hydrateResult(card.resultId) to
+                app.pipo.nativeapp.data.agent.lifecycle.AgentStudioCleanup.deliveryExpired(context, card.resultId)
+        }
+        value = result.first
+        expired = result.second
+        loaded = true
+        PipoGraph.studioMixtapes.metadataUpdates.collect { resultId ->
+            if (resultId == card.resultId) value = withContext(Dispatchers.IO) { PipoGraph.studioMixtapes.result(resultId) }
+        }
+    }
+    val ready = record?.takeIf { it.id == card.resultId }
+    if (ready == null) {
+        ChatToolCall(card.label.ifBlank { "Mixtape" }, "failed".takeIf { loaded },
+            if (loaded && expired) "音频缓存已清理，可重新制作"
+            else if (loaded) "本地音频不可用，请重新制作" else "正在读取本地音频")
+        return
+    }
+    val seconds = ready.durationMs / 1000
+    val duration = if (seconds == 0L) "<1 秒" else "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
+    val track = ready.track
+    val sourceCover = ready.sourceTracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+        ?: track.artworkUrl
+    val coverSurface = remember(card.resultId) { "chat_card:${card.resultId}:${java.util.UUID.randomUUID()}" }
+    DisposableEffect(coverSurface) {
+        onDispose { app.pipo.nativeapp.playback.PlayerPresentationState.removeSurface(coverSurface) }
+    }
+    ChatMediaResultSurface(
+        coverUrl = sourceCover,
+        onCoverState = { status -> app.pipo.nativeapp.playback.PlayerPresentationState.imageState(
+            coverSurface, "studio-mixtape:${ready.id}", sourceCover, status) },
+        onPlay = { if (ready.preview) onPreview(ready) else onPlay(ready.playbackTracks) },
+        playActionLabel = if (ready.preview && previewing) "停止试听" else if (ready.preview) "试听音频" else "播放成品",
+        showingStop = ready.preview && previewing,
+    ) { foreground, secondary ->
+        Text(ready.title, color = foreground, fontSize = 14.sp, lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val sourceTitles = ready.sourceTracks.map { it.title }.filter(String::isNotBlank).distinct().joinToString(" / ")
+        if (sourceTitles.isNotBlank() && sourceTitles != ready.title) {
+            Text(sourceTitles, color = secondary, fontSize = 12.sp, lineHeight = 17.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (track.artist.isNotBlank()) Text(track.artist, color = secondary,
+            fontSize = 12.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("${if (ready.preview && previewing) "正在试听" else if (ready.preview) "试听版" else "混剪成品"} · $duration",
+            color = secondary, fontSize = 11.sp, lineHeight = 15.sp)
+    }
+}
+
+@Composable
+private fun ChatUserBubble(text: String) {
+    Box(Modifier.fillMaxWidth().padding(start = 32.dp), contentAlignment = Alignment.CenterEnd) {
+        Text(
+            text = text,
+            color = Color(0xFFF2F4F8),
+            fontSize = 15.sp,
+            lineHeight = 23.sp,
+            modifier = Modifier.widthIn(max = 440.dp)
+                .background(Color(0xFF293244), RoundedCornerShape(16.dp))
+                .padding(horizontal = 13.dp, vertical = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun ChatTranscriptText(text: String) {
+    ChatMarkdownText(text, color = Color(0xFFF2F4F8), fontSize = 15.sp, lineHeight = 23.sp)
+}
+
+private val chatCitationPattern = Regex("""\[([^\[\]\r\n]+)]\((https?://(?:[^\s()]++|\([^\s()]*\))+)\)""")
+
+@Composable
+private fun ChatCitationText(text: String, color: Color, fontSize: TextUnit, lineHeight: TextUnit) {
+    val uriHandler = LocalUriHandler.current
+    val annotatedText = remember(text, uriHandler) {
+        buildAnnotatedString {
+            var position = 0
+            val styles = TextLinkStyles(style = SpanStyle(textDecoration = TextDecoration.Underline))
+            for (match in chatCitationPattern.findAll(text)) {
+                append(text.substring(position, match.range.first))
+                val (title, url) = match.destructured
+                withLink(LinkAnnotation.Url(url, styles) {
+                    try {
+                        uriHandler.openUri(url)
+                    } catch (_: IllegalArgumentException) {
+                        // Android's UriHandler throws when there is no app to open the link.
+                    }
+                }) {
+                    append(title)
+                }
+                position = match.range.last + 1
+            }
+            append(text.substring(position))
+        }
+    }
+    Text(annotatedText, color = color, fontSize = fontSize, lineHeight = lineHeight)
+}
+
+@Composable
+private fun ChatToolCall(
+    name: String, state: String?, text: String, emphasized: Boolean = true,
+) {
+    val inProgress = state == "running" || state == "retrying"
+    val title = if (inProgress && !name.startsWith("正在")) "正在$name" else name
+    val stateLabel = when (state) {
+        "running", "retrying" -> null
+        "succeeded" -> "完成"
+        "accepted" -> "已受理"
+        "needs_adjustment" -> "需调整"
+        "no_result" -> "无结果"
+        "not_used" -> "未采用"
+        "failed" -> "失败"
+        "interrupted" -> "未返回"
+        "cancelled", "canceled" -> "已取消"
+        else -> null
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (inProgress) CircularProgressIndicator(Modifier.padding(top = 3.dp).size(13.dp),
+            color = PipoColors.InkDim, strokeWidth = 1.5.dp)
+        else Icon(Icons.Rounded.Subject, contentDescription = null, tint = PipoColors.InkDim,
+            modifier = Modifier.padding(top = 3.dp).size(14.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, modifier = Modifier.weight(1f, fill = false),
+                    color = PipoColors.InkDim,
+                    fontSize = 13.sp, fontWeight = if (emphasized) FontWeight.Medium else FontWeight.Normal,
+                )
+                if (stateLabel != null) Text(stateLabel, color = PipoColors.InkDim, fontSize = 11.sp)
+            }
+            if (text.isNotBlank()) {
+                ChatCitationText(text, color = PipoColors.InkDim, fontSize = 13.sp, lineHeight = 19.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMixtapeResultCard(
+    card: PetResultCard.Mixtape,
+    onPlay: (String) -> Unit,
+) {
+    val stations by PipoGraph.djStations.stations.collectAsState()
+    val station = stations.firstOrNull { it.id == card.stationId }
+    val playable = station?.hasPlayableMix == true
+    if (station == null || (station.status == DjStationStatus.Ready && !playable)) {
+        ChatToolCall("Mixtape", "failed", "成品不可播放")
+        return
+    }
+    if (playable) {
+        val subtitle = (listOf(station.name) + station.tracks.map { it.artist }.distinct().take(3))
+            .filter { it.isNotBlank() }.joinToString(" · ")
+        val caption = if (station.chatWorkbench) {
+            val pairs = station.tracks.zipWithNext { from, to -> "${from.id}->${to.id}" }
+            val produced = station.boundaries.filter { it.pairKey in pairs }.distinctBy { it.pairKey }
+            val available = produced.count { station.boundary(it.pairKey) != null }
+            val spliceEnabled = SeamlessRuntimeFlags.current.singlePlayerSpliceEnabled
+            if (pairs.isEmpty()) "单曲结果 · 无需制作衔接"
+            else buildList {
+                add("分轨融合制作成功 ${produced.size}/${pairs.size} 段")
+                if (available < produced.size) add("${produced.size - available} 段产物不可用")
+                if (!spliceEnabled) add("融合播放已关闭，当前原曲顺播")
+                else if (available == 0) add("当前原曲顺播")
+                else if (available < pairs.size) add("当前可播放融合 $available/${pairs.size} 段")
+            }.joinToString(" · ")
+        } else null
+        PlayResultCard(
+            card = PetResultCard.Play(
+                count = station.tracks.size,
+                artists = subtitle,
+                covers = station.tracks.mapNotNull { it.artworkUrl }.take(3),
+                insert = false,
+                similar = false,
+            ),
+            caption = caption,
+            onPlay = { onPlay(card.stationId) },
+        )
+        return
+    }
+
+    val stage = when (station.status) {
+        DjStationStatus.Planned -> station.stage.ifBlank { "等待编排" }
+        DjStationStatus.Building -> station.stage.ifBlank { "正在编排" }
+        DjStationStatus.Verified, DjStationStatus.Named -> station.stage.ifBlank { "正在整理播放结果" }
+        DjStationStatus.Failed -> station.stage.ifBlank { "这段 Mixtape 未能生成，请重试。" }
+        DjStationStatus.Ready -> ""
+    }
+    ChatToolCall(card.label.ifBlank { "Mixtape" }, if (station.status == DjStationStatus.Failed) "failed" else null,
+        if (station.status == DjStationStatus.Failed) stage else "草稿 · $stage")
 }
 
 /** 底部向上展开的一次性彩光；真实页面的水面折射由播放页图层承担。 */
@@ -769,7 +1198,7 @@ internal fun AiChatBackdrop(
 /**
  * 唤起 AI 时浮在播放界面之上的环境光层:封面色中心柔光 + 四周边缘微光 +
  * 输入区极淡压暗(给文字兜底对比度,不是平涂遮罩)。[intensity] 0→1 驱动入场,
- * [pulse] 接 haloPulse 做呼吸。封面色取自 palette(灰封面已被 normalizePetAccent 兜底成薄荷)。
+ * [pulse] 接 haloPulse 做呼吸。灰度封面沿用提取的中性色。
  */
 @Composable
 internal fun GlowBackdrop(
@@ -817,69 +1246,49 @@ internal fun GlowBackdrop(
     }
 }
 
-/** 放歌结果卡:播放图标 + 封面缩略条 + "开整 N 首" + 艺人。映射 AgentUiCard.Play。 */
+/** 排歌结果使用真实封面；只有具备播放 handler 的成品才显示重播按钮。 */
 @Composable
-internal fun PlayResultCard(card: PetResultCard.Play, palette: PetPalette) {
-    val title = when {
+internal fun PlayResultCard(
+    card: PetResultCard.Play,
+    caption: String? = null,
+    onPlay: (() -> Unit)? = null,
+    titleOverride: String? = null,
+    actions: (@Composable () -> Unit)? = null,
+) {
+    val title = titleOverride ?: when {
         card.insert && card.count > 1 -> "插播 · ${card.count} 首"
-        card.insert -> "插一首"
-        card.similar -> "配同款 · ${card.count} 首"
-        else -> "开整 · ${card.count} 首"
+        card.insert -> "下一首播放"
+        card.similar -> "相似歌曲 · ${card.count} 首"
+        else -> "播放 · ${card.count} 首"
     }
-    Row(
-        modifier = Modifier
-            .widthIn(max = 300.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(palette.panel)
-            .drawBehind {
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(palette.accent.copy(alpha = 0.22f), Color.Transparent),
-                        startY = 0f, endY = 26f,
-                    ),
-                )
-            }
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(palette.accent.copy(alpha = 0.9f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            PlayGlyph(color = palette.actionText, modifier = Modifier.size(18.dp))
-        }
-        val covers = card.covers.filterNotNull().take(3)
-        if (covers.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                covers.forEach { url ->
-                    AsyncImage(
-                        model = url,
-                        contentDescription = null,
-                        modifier = Modifier.size(34.dp).clip(RoundedCornerShape(7.dp)),
-                    )
-                }
-            }
-        }
-        Column(modifier = Modifier.weight(1f)) {
+    ChatMediaResultSurface(
+        coverUrl = card.covers.firstOrNull { !it.isNullOrBlank() },
+        modifier = Modifier.widthIn(max = 420.dp),
+        onPlay = onPlay,
+        playActionLabel = "播放成品",
+    ) { foreground, secondary ->
+        Text(
+            title,
+            color = foreground,
+            style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, lineHeight = 19.sp),
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+        if (card.artists.isNotBlank()) {
             Text(
-                title,
-                color = palette.panelText,
-                style = TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, lineHeight = 17.sp),
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                card.artists,
+                color = secondary,
+                style = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
-            if (card.artists.isNotBlank()) {
-                Text(
-                    card.artists,
-                    color = palette.panelTextDim,
-                    style = TextStyle(fontSize = 11.5.sp, lineHeight = 15.sp),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
+        if (caption != null) {
+            Text(
+                caption,
+                color = secondary,
+                style = TextStyle(fontSize = 11.sp, lineHeight = 15.sp),
+            )
+        }
+        actions?.invoke()
     }
 }
 

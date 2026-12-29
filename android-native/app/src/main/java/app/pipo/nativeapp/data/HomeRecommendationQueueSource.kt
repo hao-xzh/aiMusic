@@ -29,6 +29,7 @@ class HomeRecommendationQueueSource(
     override fun permitsDefaultFallback(): Boolean = false
 
     override fun acceptsResolved(track: NativeTrack): Boolean = ownsCurrentAccount() &&
+        !PipoGraph.userTaste.dislikesArtist(track.artist) &&
         !FunctionalMusicFilter.isReligious(track) &&
         !PipoGraph.recommendationFeedbackLog.globallyRejected().contains(track)
 
@@ -93,9 +94,12 @@ class HomeRecommendationQueueSource(
         }
     }
 
-    private fun ownsCurrentAccount(): Boolean = accountKey ==
-        (PipoGraph.repository.account.value?.userId?.toString() ?: "guest") +
-        (PipoGraph.music.qqTransport.connection.value.account?.id?.let { "-qq-$it" } ?: "")
+    private fun ownsCurrentAccount(): Boolean {
+        val music = PipoGraph.music
+        val qq = music.qqTransport.connection.value
+        val netease = PipoGraph.repository.account.value?.userId
+        return accountKey == HomeRecommendationStore.accountKey(netease, HomeRecommendationStore.qqAccountId(qq))
+    }
 
     companion object {
         private const val AI_FAILURE_BACKOFF_NS = 120_000_000_000L
