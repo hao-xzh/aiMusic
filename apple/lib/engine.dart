@@ -31,9 +31,9 @@ import 'music_taste_rules.dart';
 part 'engine/lyric_alignment.dart';
 part 'engine/media.dart';
 part 'engine/audio_focus.dart';
-part 'engine/desktop_seamless.dart';
+part 'engine/normal_seamless.dart';
 part 'engine/mac_seamless.dart';
-part 'engine/windows_seamless.dart';
+part 'engine/queue_seamless.dart';
 part 'engine/mac_pcm.dart';
 part 'engine/normal_transition.dart';
 part 'engine/mixtape.dart';
@@ -46,6 +46,13 @@ part 'engine/stems.dart';
 part 'engine/studio_edits.dart';
 part 'engine/studio_metering.dart';
 part 'engine/studio_spectral.dart';
+
+// Audio backends are independent of phone, tablet and desktop layout.
+final _darwinQueue = Platform.isMacOS || Platform.isIOS;
+final _guardNativeQueue = _darwinQueue || Platform.isWindows;
+// Mac commits the bridge to its PCM output. Other local players retain
+// their current native source and arm its end only after the bridge is ready.
+final _usesQueueCut = isMobilePlatform || Platform.isWindows;
 
 abstract class PlaybackEngine extends Pipo {
   MusicTaste get musicTaste;
@@ -120,10 +127,10 @@ abstract class PlaybackEngine extends Pipo {
   String get playbackMode =>
       externalPlayback ? super.playbackMode : _plan?.mode ?? super.playbackMode;
   String? _renderRequest;
-  _DesktopTransition? _desktopTransition;
+  _NormalTransition? _normalTransition;
   _PcmSession? _pcm;
   _Segment? _streamNext;
-  _MacStreamClock? _streamClock;
+  _DarwinStreamClock? _streamClock;
   _MacBufferWait? _macBufferWait;
   _Segment? _macPreload;
   int _generation = 0;
@@ -203,7 +210,7 @@ abstract class PlaybackEngine extends Pipo {
           : _pcm != null
           ? _pcm!.playing
           : _player.playing &&
-                (!isDesktop ||
+                (!_guardNativeQueue ||
                     _player.processingState != ProcessingState.idle));
   @override
   bool get loading =>
@@ -281,10 +288,10 @@ abstract class PlaybackEngine extends Pipo {
         !identical(_player.sequenceState.currentSource?.tag, segment)) {
       return null;
     }
-    if (Platform.isMacOS && !_mixing && _streamClock?.segment != segment) {
+    if (_darwinQueue && !_mixing && _streamClock?.segment != segment) {
       return positionMs;
     }
-    final position = Platform.isMacOS
+    final position = _darwinQueue
         ? _streamClock?.position ?? _player.lyricPosition
         : _player.position;
     return segment.sourcePosition(position.inMilliseconds);
@@ -303,12 +310,13 @@ abstract class PlaybackEngine extends Pipo {
 
   Future<void> initEngine() async {
     if (_ready) return;
-    if (Platform.isMacOS &&
-        ja.JustAudioPlatform.instance is! _MacAudioPlatform) {
-      ja.JustAudioPlatform.instance = _MacAudioPlatform();
-    } else if (Platform.isWindows &&
-        ja.JustAudioPlatform.instance is! _WindowsAudioPlatform) {
-      ja.JustAudioPlatform.instance = _WindowsAudioPlatform();
+    if (_darwinQueue) {
+      if (ja.JustAudioPlatform.instance is! _DarwinAudioPlatform) {
+        ja.JustAudioPlatform.instance = _DarwinAudioPlatform();
+      }
+    } else if (_usesQueueCut &&
+        ja.JustAudioPlatform.instance is! _QueueAudioPlatform) {
+      ja.JustAudioPlatform.instance = _QueueAudioPlatform();
     }
     _preferences = await SharedPreferences.getInstance();
     _cache = _PlaybackCache(await getTemporaryDirectory());
@@ -960,12 +968,8 @@ abstract class PlaybackEngine extends Pipo {
     final revision = ++_seekRevision;
     // A seek supersedes even a manual Next still waiting for radio tracks.
     _advanceToken = null;
-    if (isDesktop) {
-      if (_desktopTransition != null) _cancelRender();
-      _cancelPlaybackChecks();
-    } else {
-      _cancelEndCheck();
-    }
+    if (_normalTransition != null) _cancelRender();
+    _cancelPlaybackChecks();
     final target = milliseconds.clamp(0, durationMs > 0 ? durationMs : 1 << 31);
     _lastObservation = null;
     final freezeLyrics = mac && _apple == null;
@@ -1011,7 +1015,7 @@ abstract class PlaybackEngine extends Pipo {
       await _withPlatform(() async {
         if (!currentSeek()) return;
         final native = _player.sequenceState.currentSource?.tag;
-        if (isDesktop && native is _Segment && native.entry != entry) {
+        if (native is _Segment && native.entry != entry) {
           // The native queue crossed the boundary while Dart was staging.
           // Apply the seek to the song whose controls the user dragged.
           reload = true;
@@ -1020,12 +1024,15 @@ abstract class PlaybackEngine extends Pipo {
         final at = _segments.indexWhere(
           (segment) => segment.entry == entry && segment.covers(target),
         );
-        final cut = _activeSegment?.windowsCut;
+        final cut = _activeSegment?.queueCut;
         if (at < 0 ||
             _finished ||
-            (cut != null && target >= cut - 1000) ||
-            (mac && !_mixing && _segments[at].bridge != null) ||
-            (isDesktop && _player.processingState == ProcessingState.idle)) {
+            (cut != null && target >= cut - (isMobilePlatform ? 3000 : 1000)) ||
+            ((mac || isMobilePlatform) &&
+                !_mixing &&
+                _segments[at].bridge != null) ||
+            (_guardNativeQueue &&
+                _player.processingState == ProcessingState.idle)) {
           reload = true;
           return;
         }
@@ -1085,13 +1092,13 @@ abstract class PlaybackEngine extends Pipo {
       return;
     }
     if (applied && _unconfirmedLyricSeek == null) ++_lyricClockRevision;
-    _onPlayerEvent(afterSeek: mac && applied);
+    _onPlayerEvent(afterSeek: _darwinQueue && applied);
     if (!applied || !currentSeek()) return;
     if (!mac) _setPosition(target);
-    if (isDesktop && !_mixing && _seamless == true) {
-      _desktopTransition?.nextCheck = 0;
-      if (_desktopTransition == null &&
-          _activeSegment?.windowsCut == null &&
+    if (!_mixing && _seamless == true) {
+      _normalTransition?.nextCheck = 0;
+      if (_normalTransition == null &&
+          _activeSegment?.queueCut == null &&
           durationMs - target >= 7200) {
         _requestStage();
       }
@@ -1273,7 +1280,7 @@ abstract class PlaybackEngine extends Pipo {
     checkCurrent();
     // Only the same queue occurrence can take over its pending prefetch.
     // Never retain a resolved URL or share a failed prefetch with a new play.
-    Future<({String url, bool dolby})> resolveInput() async {
+    Future<ResolvedAudio> resolveInput() async {
       if (entry == null || track.url.isNotEmpty) return resolve(track);
       final pending = entry.resolving;
       if (pending != null &&
@@ -1303,7 +1310,13 @@ abstract class PlaybackEngine extends Pipo {
       throw StateError('这首歌暂无可播放音源。');
     }
     final cacheTarget = cache
-        ? _cache.target(track, uri, account: account, dolby: media.dolby)
+        ? _cache.target(
+            track,
+            uri,
+            account: account,
+            dolby: media.dolby,
+            fileType: isMobilePlatform ? media.fileType : null,
+          )
         : null;
     // The service may have returned a lossless file in place of Atmos.
     // Use an existing full file only after resolving the actual variant.
@@ -1344,14 +1357,14 @@ abstract class PlaybackEngine extends Pipo {
     _stageTask = null;
     final prepared = _pcm?.next ?? _streamNext;
     _cancelPlaybackChecks();
-    if (isDesktop) {
+    if (_guardNativeQueue) {
       if (_pendingMacSeek?.revision != lyricSeekRevision) {
         _pendingMacSeek = null;
       }
       _unconfirmedLyricSeek = null;
-      if (!preserveListen || _failedStageToken != entry.token) {
-        _failedStageToken = null;
-      }
+    }
+    if (!preserveListen || _failedStageToken != entry.token) {
+      _failedStageToken = null;
     }
     _retriedEntry = retryFrom == null ? null : entry.token;
     final owner = ++_generation;
@@ -1446,6 +1459,9 @@ abstract class PlaybackEngine extends Pipo {
       );
       if (!_valid(owner)) return;
       _activeSegment = parts[at];
+      // A newly selected iOS item must actually advance before AVQueuePlayer
+      // can be handed its neighbour. Ready alone can still mean preroll.
+      if (Platform.isIOS && !_mixing) parts[at].stageAfter = position;
       if (_intentToPlay && !externalPlayback) _playAudio(owner);
     } catch (error) {
       if (!_valid(owner)) return;
@@ -1637,7 +1653,7 @@ abstract class PlaybackEngine extends Pipo {
     // AVQueuePlayer can drop the current item while inserting the next.
     // just_audio keeps its play intent even when there is no source tag.
     // Do not overwrite the last valid position with the idle clock's zero.
-    if (isDesktop &&
+    if (_guardNativeQueue &&
         _player.processingState == ProcessingState.idle &&
         _activeSegment != null &&
         _intentToPlay &&
@@ -1649,8 +1665,19 @@ abstract class PlaybackEngine extends Pipo {
       _cancelPlaybackChecks();
       publish = true;
     }
-    final segment = _player.sequenceState.currentSource?.tag;
+    final sequence = _player.sequenceState;
+    final segment = sequence.currentSource?.tag;
     if (segment is! _Segment || !_segments.contains(segment)) return;
+    if (Platform.isIOS) {
+      // just_audio clamps an out-of-range index to the last queue slot while
+      // publishing a playlist edit. Never treat that slot as a handoff.
+      final index = _player.playbackEvent.currentIndex;
+      if (index == null ||
+          index != sequence.currentIndex ||
+          _segments.elementAtOrNull(index) != segment) {
+        return;
+      }
+    }
     final confirmedSeek =
         _unconfirmedLyricSeek != null && _optimisticSeekPosition == null;
     if (confirmedSeek) {
@@ -1699,16 +1726,19 @@ abstract class PlaybackEngine extends Pipo {
       }
     }
     if (segment != was) {
-      if (Platform.isMacOS &&
+      if (_darwinQueue &&
           !afterSeek &&
           (segment.entry != _playingEntry ||
               (was?.bridge != null && segment.bridge == null))) {
         _player.beginLyricHandoff();
       }
       _cancelEndCheck();
-      if (_desktopTransition != null) _cancelRender();
+      if (_normalTransition != null) _cancelRender();
       _activeSegment = segment;
       if (segment.entry != _playingEntry) {
+        if (isMobilePlatform && !_mixing && segment.bridge != null) {
+          Timeline.instantSync('Pipo.audio.seam.playing');
+        }
         _retriedEntry = null;
         _continuation = null;
         _advanceToken = null;
@@ -1730,13 +1760,13 @@ abstract class PlaybackEngine extends Pipo {
       publish = true;
     }
     final state = _player.processingState;
-    if (Platform.isMacOS && !_mixing) {
+    if (_darwinQueue && !_mixing) {
       if (_player.playing &&
           _intentToPlay &&
           state == ProcessingState.ready &&
           _optimisticSeekPosition == null) {
         if (_streamClock?.segment != segment || afterSeek) {
-          _streamClock = _MacStreamClock(
+          _streamClock = _DarwinStreamClock(
             segment,
             afterSeek
                 ? _player.playbackEvent.updatePosition
@@ -1768,7 +1798,21 @@ abstract class PlaybackEngine extends Pipo {
           ),
       playingAudio: _player.playing && state == ProcessingState.ready,
     );
-    final measured = segment.reportedDuration(_player.duration?.inMilliseconds);
+    final waitingAt = segment.stageAfter;
+    if (waitingAt != null && afterSeek) {
+      // A seek while paused may move behind the restored resume point.
+      segment.stageAfter = positionMs;
+    } else if (waitingAt != null &&
+        _intentToPlay &&
+        _player.playing &&
+        state == ProcessingState.ready &&
+        positionMs > waitingAt) {
+      segment.stageAfter = null;
+      _requestStage();
+    }
+    final measured = segment.queueCut != null && isMobilePlatform
+        ? _duration
+        : segment.reportedDuration(_player.duration?.inMilliseconds);
     if (measured > 0 && measured != _duration) {
       _duration = measured;
       publish = true;
@@ -1779,7 +1823,7 @@ abstract class PlaybackEngine extends Pipo {
       // can detach the already prepared next song. Retire both clips together
       // once that song is actually current.
       final keepingTail =
-          isDesktop &&
+          _guardNativeQueue &&
           segment.fallbackTail &&
           segment.entry == was?.entry &&
           _segments.last.entry == _nextEntry();
@@ -1787,10 +1831,10 @@ abstract class PlaybackEngine extends Pipo {
     }
     if (state == ProcessingState.completed && !_finished) {
       unawaited(_advance(manual: false));
-    } else if (isDesktop) {
+    } else {
       if (Platform.isMacOS) _watchMacBuffer(segment, state, position);
-      _watchTrackEnd(segment, position);
-      if (_desktopTransition != null) _driveDesktopTransition();
+      if (_guardNativeQueue) _watchTrackEnd(segment, position);
+      if (_normalTransition != null) _driveNormalTransition();
     }
     if (publish) _publish();
   }
@@ -1836,6 +1880,7 @@ abstract class PlaybackEngine extends Pipo {
     if (duration == null ||
         duration <= Duration.zero ||
         position < duration ||
+        (Platform.isIOS && segment.queueCut != null) ||
         segment.end != null ||
         segment.bridge != null ||
         !_intentToPlay ||
@@ -1847,8 +1892,23 @@ abstract class PlaybackEngine extends Pipo {
     }
     if (_endCheck != null) return;
     final owner = _generation;
-    _endCheck = Timer(const Duration(milliseconds: 650), () {
+    final seekRevision = _seekRevision;
+    _endCheck = Timer(const Duration(milliseconds: 650), () async {
       _endCheck = null;
+      if (Platform.isIOS) {
+        final id = segment.nativeSource;
+        if (id == null || !_valid(owner) || _activeSegment != segment) return;
+        try {
+          final ended = await _DarwinAudioPlatform.channel.invokeMethod<bool>(
+            'atSourceEnd',
+            {'id': id.player, 'source': id.source},
+          );
+          if (ended != true || seekRevision != _seekRevision) return;
+        } on Exception {
+          // A replaced/disposed queue cannot confirm this item.
+          return;
+        }
+      }
       if (!_valid(owner) ||
           _activeSegment != segment ||
           _playingEntry != segment.entry ||
@@ -1896,7 +1956,7 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   bool _mayRecover(_QueueEntry entry, _MediaInput source) =>
-      isDesktop &&
+      _guardNativeQueue &&
       !_disposed &&
       !externalPlayback &&
       !_finished &&
@@ -1931,7 +1991,7 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   void _recoverOrStop() {
-    if (!isDesktop) {
+    if (!_guardNativeQueue) {
       _playbackFailed();
       return;
     }

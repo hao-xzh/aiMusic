@@ -1067,8 +1067,15 @@ class _DiscFanState extends State<DiscFan> {
   static const _rimStep = Offset(.024, -.020);
   Timer? _wheelEnd;
   int _gesture = 0;
-  ({int pointer, int index, List<Track> tracks, int gesture})? _pressedDisc;
-  ({int pointer, int index, List<Track> tracks, int gesture})? _heldDisc;
+  int? _primaryPointer;
+  ({
+    int pointer,
+    int index,
+    String key,
+    List<Track> tracks,
+    int gesture,
+  })? _pressedDisc,
+      _heldDisc;
   double? _lastPaintedPosition;
   final _textures = _RushPrints();
   Timer? _paletteDelay;
@@ -1154,13 +1161,42 @@ class _DiscFanState extends State<DiscFan> {
   }
 
   void _pressDisc(PointerDownEvent event, int index) {
-    if (event.buttons != kPrimaryButton || _locked || _dragging) return;
+    if (event.buttons != kPrimaryButton ||
+        _locked ||
+        _dragging ||
+        _primaryPointer != null) {
+      return;
+    }
     _pressedDisc = (
       pointer: event.pointer,
       index: index,
+      key: widget.tracks[index].key,
       tracks: widget.tracks,
       gesture: _gesture,
     );
+  }
+
+  void _clearPress() {
+    _pressedDisc = _heldDisc = null;
+  }
+
+  void _activatePress({required bool more}) {
+    final press = more ? _heldDisc : _pressedDisc;
+    _clearPress();
+    if (press == null ||
+        _locked ||
+        _dragging ||
+        press.gesture != _gesture ||
+        !identical(press.tracks, widget.tracks) ||
+        widget.tracks.elementAtOrNull(press.index)?.key != press.key) {
+      return;
+    }
+    _wheelEnd?.cancel();
+    if (more) {
+      widget.onMore?.call(press.index);
+    } else {
+      widget.onTap(press.index);
+    }
   }
 
   @override
@@ -1169,6 +1205,9 @@ class _DiscFanState extends State<DiscFan> {
     if (widget.rushing != oldWidget.rushing) {
       oldWidget.rushing.artwork.removeListener(_warmLanding);
       widget.rushing.artwork.addListener(_warmLanding);
+    }
+    if (widget.busy || !identical(oldWidget.tracks, widget.tracks)) {
+      _clearPress();
     }
     if (oldWidget.tracks != widget.tracks ||
         oldWidget.busy != widget.busy ||
@@ -1284,7 +1323,8 @@ class _DiscFanState extends State<DiscFan> {
       if (_last < 0 || box.biggest.isEmpty) return const SizedBox.shrink();
       final size = box.biggest;
       final phone = phoneLayout(context);
-      final phoneLongPress = phone && widget.onMore != null;
+      final mobile = isMobilePlatform;
+      final phoneLongPress = mobile && widget.onMore != null;
       final camera = _DiscCamera(size, phone: phone);
       // During the numeric orbit only the counter moves. This cache lives
       // for a single layout, so a resize or newly loaded track replaces it.
@@ -1301,6 +1341,7 @@ class _DiscFanState extends State<DiscFan> {
       double dragAxis(Offset delta) => delta.dx - .31 * delta.dy;
       void begin(DragStartDetails event) {
         if (_locked) return;
+        _clearPress();
         ++_gesture;
         _wheelEnd?.cancel();
         widget.rushing._landing = null;
@@ -1339,10 +1380,24 @@ class _DiscFanState extends State<DiscFan> {
       }
 
       return Listener(
-        onPointerDown: phoneLongPress
+        onPointerDown: mobile
             ? (event) {
-                if (_heldDisc?.pointer != event.pointer) _heldDisc = null;
-                if (_pressedDisc?.pointer != event.pointer) _pressedDisc = null;
+                if (_primaryPointer != null ||
+                    _pressedDisc?.pointer != event.pointer) {
+                  _clearPress();
+                }
+                _primaryPointer ??= event.pointer;
+              }
+            : null,
+        onPointerUp: mobile
+            ? (event) {
+                if (_primaryPointer == event.pointer) _primaryPointer = null;
+              }
+            : null,
+        onPointerCancel: mobile
+            ? (event) {
+                if (_primaryPointer == event.pointer) _primaryPointer = null;
+                _clearPress();
               }
             : null,
         onPointerSignal: (event) {
@@ -1367,25 +1422,17 @@ class _DiscFanState extends State<DiscFan> {
           onHorizontalDragUpdate: phone ? move : null,
           onHorizontalDragEnd: phone ? end : null,
           onHorizontalDragCancel: phone ? cancel : null,
-          // Keep the recognizer above both renderers while the pressed disc
-          // switches from a blurred print to its clear projection.
+          // Both renderers capture the painted disc on pointer down. A fling
+          // can move another record under the finger before the tap wins.
+          excludeFromSemantics: mobile,
+          onTap: mobile ? () => _activatePress(more: false) : null,
+          onTapCancel: mobile ? () => _pressedDisc = null : null,
           onLongPressDown: phoneLongPress
-              ? (_) {
-                  _heldDisc = _pressedDisc;
-                  _pressedDisc = null;
-                }
+              ? (_) => _heldDisc = _pressedDisc
               : null,
           onLongPressCancel: phoneLongPress ? () => _heldDisc = null : null,
           onLongPressStart: phoneLongPress
-              ? (_) {
-                  final held = _heldDisc;
-                  _heldDisc = null;
-                  if (held != null &&
-                      held.gesture == _gesture &&
-                      identical(widget.tracks, held.tracks)) {
-                    _options(held.index);
-                  }
-                }
+              ? (_) => _activatePress(more: true)
               : null,
           child: ClipRect(
             // The catalogue shares its edges with the window. Its outer
@@ -1469,9 +1516,7 @@ class _DiscFanState extends State<DiscFan> {
                                       onMore: widget.onMore == null
                                           ? null
                                           : _options,
-                                      onHoldDown: phoneLongPress
-                                          ? _pressDisc
-                                          : null,
+                                      onHoldDown: mobile ? _pressDisc : null,
                                     ),
                                   ),
                               ],
@@ -1710,7 +1755,7 @@ class _DiscFanState extends State<DiscFan> {
                 widget.onTap(i);
               },
               onMore: widget.onMore == null ? null : () => _options(i),
-              onHoldDown: camera.phone && widget.onMore != null
+              onHoldDown: isMobilePlatform
                   ? (event) => _pressDisc(event, i)
                   : null,
               busy: inMotion,
@@ -1873,9 +1918,13 @@ class _RushPrints {
   }
 
   Rect source(int index, String cover) {
-    // Uncached records borrow nearby colours in list order. Keep the choice
-    // tied to the track, so reversing direction never recolours a visible CD.
-    final row = _rows[cover] ?? (index - _first) % math.max(1, _rows.length);
+    // A touch can select a moving record. Never show another song's print
+    // for a missing cover on mobile. The last row is the bare disc.
+    final row =
+        _rows[cover] ??
+        (isMobilePlatform
+            ? _rows.length
+            : (index - _first) % math.max(1, _rows.length));
     return Rect.fromLTWH(
       0,
       row * _stride.toDouble(),
@@ -1887,7 +1936,10 @@ class _RushPrints {
   ui.Image _bake(List<ui.Image> prints, Color surface, int variant) {
     const size = Size.square(_diameter);
     final rect = Offset.zero & size;
-    final height = math.max(1, prints.length) * _stride;
+    final rows = isMobilePlatform
+        ? prints.length + 1
+        : math.max(1, prints.length);
+    final height = rows * _stride;
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     const pad = (_width - _diameter) / 2;
@@ -1900,7 +1952,7 @@ class _RushPrints {
           tileMode: TileMode.decal,
         ),
     );
-    for (var i = 0; i < math.max(1, prints.length); i++) {
+    for (var i = 0; i < rows; i++) {
       canvas.save();
       canvas.translate(pad, (_height - _diameter) / 2 + i * _stride);
       const _DiscShadow().paint(canvas, size);
@@ -1916,7 +1968,7 @@ class _RushPrints {
             const [0, .32, .49, .58, 1],
           ),
       );
-      if (prints.isNotEmpty) {
+      if (i < prints.length) {
         // Keep the centre dominated by its own artwork. At higher speeds
         // adjacent colours bleed in from opposite edges, not a flat average.
         void layer(int row, double shift, double opacity) {
@@ -1997,7 +2049,9 @@ class _DiscRush extends StatelessWidget {
     final hold = onHoldDown;
     final gestures = GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTapUp: (event) => select(event.localPosition, onTap),
+      onTapUp: hold == null
+          ? (event) => select(event.localPosition, onTap)
+          : null,
       onSecondaryTapUp: (event) => select(event.localPosition, onMore),
       onLongPressStart: hold == null
           ? (event) => select(event.localPosition, onMore)
@@ -2284,7 +2338,7 @@ class _RackDiscState extends State<_RackDisc>
     final hold = widget.onHoldDown;
     final gestures = GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: widget.onActivate,
+      onTap: hold == null ? widget.onActivate : null,
       onSecondaryTap: widget.onMore,
       onLongPress: hold == null ? widget.onMore : null,
     );

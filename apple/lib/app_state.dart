@@ -1529,14 +1529,14 @@ class AppState extends PlaybackEngine {
       : null;
 
   @override
-  Future<({String url, bool dolby})> resolve(Track track) async {
+  Future<ResolvedAudio> resolve(Track track) async {
     if (!AppleMusic.supportsProvider(track.provider)) {
       throw StateError('当前音源暂不可用');
     }
-    if (track.url.isNotEmpty) return (url: track.url, dolby: false);
-    if (track.provider == 'qq') {
-      return (url: await Qq.resolve(track), dolby: false);
+    if (track.url.isNotEmpty) {
+      return (url: track.url, dolby: false, fileType: null);
     }
+    if (track.provider == 'qq') return Qq.resolve(track);
     if (track.provider != 'netease') throw StateError('当前音源暂不可用');
     final levels = [
       if (pref('dolbyAtmos', false)) 'dolby',
@@ -1566,6 +1566,7 @@ class AppState extends PlaybackEngine {
       return (
         url: (row['url'] as String).replaceFirst('http://', 'https://'),
         dolby: row['level'] == 'dolby',
+        fileType: (row['type'] ?? row['encodeType'])?.toString(),
       );
     }
     throw StateError('当前歌曲暂无完整播放权限');
@@ -1853,7 +1854,7 @@ class AppState extends PlaybackEngine {
         return (row['url'] as String).replaceFirst('http://', 'https://');
       }
     }
-    if (track.provider == 'qq') return Qq.resolve(track);
+    if (track.provider == 'qq') return (await Qq.resolve(track)).url;
     throw StateError('这首歌暂时无法在房间播放');
   }
 

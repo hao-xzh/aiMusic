@@ -27,6 +27,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   (int, int) get _step => (_position.dx.floor(), _position.dy.floor());
   Duration? _last;
   bool _pointerDown = false, _dragging = false, _selecting = false;
+  (Track, (int, int))? _pressedTile;
   bool _refreshing = false, _reduceMotion = false, _cascade = false;
   String? _refreshError;
   Track? _preview, _selected;
@@ -183,6 +184,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       return;
     }
     setState(() {
+      _pressedTile = null;
       _outgoing = _tracks;
       _tracks = next;
       if (_cases) {
@@ -275,6 +277,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   void _beginDrag(DragStartDetails _) {
     if (_selecting) return;
     _stopGlide();
+    _pressedTile = null;
     _pointerDown = false;
     _dragging = true;
     _hover.value = null;
@@ -395,8 +398,18 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     if (_selecting || (_cases && _flip.isAnimating)) return;
     final index = _tracks.indexWhere((item) => item.key == track.key);
     if (index < 0) return;
-    final queue = [..._tracks.skip(index), ..._tracks.take(index)];
+    final tracks = _tracks;
+    final queue = [...tracks.skip(index), ...tracks.take(index)];
     final oldPage = app.page;
+    final navigation = app.navigationRevision;
+    var selection = app.playbackSelectionRevision;
+    bool current() =>
+        mounted &&
+        app.page == oldPage &&
+        (!isMobilePlatform ||
+            (oldPage == PageId.home &&
+                app.navigationRevision == navigation &&
+                app.playbackSelectionRevision == selection));
     _stopGlide();
     setState(() {
       _hero = cell;
@@ -409,16 +422,22 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     var opened = false;
     try {
       await SchedulerBinding.instance.endOfFrame;
-      if (!mounted || app.page != oldPage) return;
+      if (!current() || (isMobilePlatform && !identical(tracks, _tracks))) {
+        return;
+      }
       final viewport = _viewport;
       final playback = app.playHome(queue);
+      selection = app.playbackSelectionRevision;
       // Local playback publishes the selected track before resolving its
       // stream. Don't leave the extracted CD parked outside the case while
       // waiting for the network. A room still needs its remote confirmation.
       if (_cases && !app.externalPlayback && app.current?.key == track.key) {
         unawaited(
           playback.catchError((Object _) {
-            if (mounted && app.current?.key == track.key) {
+            if (mounted &&
+                (!isMobilePlatform ||
+                    app.playbackSelectionRevision == selection) &&
+                app.current?.key == track.key) {
               app.report('无法播放，请稍后重试');
             }
           }),
@@ -433,7 +452,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       final remeasure =
           mounted && _phone && viewport != _viewport && !_reduceMotion;
       if (remeasure) await SchedulerBinding.instance.endOfFrame;
-      if (mounted && app.page == oldPage && app.current?.key == track.key) {
+      if (current() && app.current?.key == track.key) {
         if (remeasure) {
           // A rotated wall may have no visible slot for this track. In that
           // case let the player draw its own disc without a stale Hero.
@@ -445,7 +464,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     } on TickerCanceled {
       return;
     } catch (_) {
-      app.report('无法播放，请稍后重试');
+      if (!isMobilePlatform || current()) app.report('无法播放，请稍后重试');
     } finally {
       if (mounted) {
         setState(() {
@@ -866,10 +885,27 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         children: [
           ColoredBox(color: tint),
           Listener(
-            onPointerDown: desktop
+            onPointerDown: desktop || isMobilePlatform
+                ? (event) {
+                    if (desktop) {
+                      _stopGlide();
+                      if (!_wallFocus.hasFocus) _wallFocus.requestFocus();
+                    }
+                    if (isMobilePlatform) {
+                      // The tap recognizer can wait for drag arbitration.
+                      // Capture the visible sleeve before the next wall tick.
+                      _pressedTile = _pointerDown
+                          ? null
+                          : _hit(grid, event.localPosition);
+                      _pointerDown = true;
+                    }
+                  }
+                : null,
+            onPointerUp: isMobilePlatform ? (_) => _pointerDown = false : null,
+            onPointerCancel: isMobilePlatform
                 ? (_) {
-                    _stopGlide();
-                    if (!_wallFocus.hasFocus) _wallFocus.requestFocus();
+                    _pointerDown = false;
+                    _pressedTile = null;
                   }
                 : null,
             onPointerSignal: desktop
@@ -888,10 +924,16 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
                 excludeFromSemantics: embedded,
                 behavior: HitTestBehavior.opaque,
                 onTapDown: (_) => _pointerDown = true,
-                onTapCancel: () => _pointerDown = false,
+                onTapCancel: () {
+                  _pointerDown = false;
+                  _pressedTile = null;
+                },
                 onTapUp: (event) {
                   _pointerDown = false;
-                  final hit = _hit(grid, event.localPosition);
+                  final hit = isMobilePlatform
+                      ? _pressedTile
+                      : _hit(grid, event.localPosition);
+                  _pressedTile = null;
                   if (hit != null) _playTile(hit.$1, hit.$2);
                 },
                 onLongPressStart: (event) {

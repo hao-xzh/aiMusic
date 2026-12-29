@@ -9,14 +9,14 @@ class _SessionPlayer extends AudioPlayer {
         handleAudioSessionActivation: !Platform.isAndroid,
       );
 
-  // Desktop players can announce the next index with the previous
+  // Native queues can announce the next index with the previous
   // item's time anchor. Keep that old position out of the new song's clock,
   // resume point and error recovery. A real seek always takes precedence.
   Stopwatch? _handoff;
   ({DateTime anchor, Stopwatch clock})? _lyricHandoff;
 
   void beginHandoff() {
-    if (isDesktop) _handoff = Stopwatch();
+    if (_guardNativeQueue) _handoff = Stopwatch();
   }
 
   void beginLyricHandoff() {
@@ -72,21 +72,24 @@ class _SessionPlayer extends AudioPlayer {
     // that case just_audio clamps its clock to zero, even after a seek. Use
     // the same native event anchor and speed, bounded by the catalogue length.
     final event = playbackEvent;
-    if (!isDesktop ||
+    if (!_guardNativeQueue ||
         !playing ||
         event.processingState != ProcessingState.ready ||
         event.duration != Duration.zero) {
       return super.position;
     }
     final segment = sequenceState.currentSource?.tag;
-    if (segment is! _Segment ||
-        segment.bridge != null ||
-        segment.end != null ||
-        segment.start != 0 ||
-        segment.entry.track.durationMs <= 0) {
+    if (segment is! _Segment) return super.position;
+    if (!Platform.isIOS &&
+        (segment.bridge != null || segment.end != null || segment.start != 0)) {
       return super.position;
     }
-    final limit = Duration(milliseconds: segment.entry.track.durationMs);
+    // A mobile splice is timed from the clip's start, not from track zero.
+    final length = segment.itemPosition(
+      segment.end ?? segment.entry.track.durationMs,
+    );
+    if (length <= 0) return super.position;
+    final limit = Duration(milliseconds: length);
     final elapsed = DateTime.now().difference(event.updateTime) * speed;
     final at = event.updatePosition + elapsed;
     return at.isNegative ? Duration.zero : (at < limit ? at : limit);
@@ -100,8 +103,7 @@ class _QueueEntry {
   final Track track;
   bool automatic;
   int? shuffleOrder;
-  ({String account, bool dolby, Future<({String url, bool dolby})> result})?
-  resolving;
+  ({String account, bool dolby, Future<ResolvedAudio> result})? resolving;
 }
 
 bool _isAppleTrack(Track track) => AppleMusic.isProvider(track.provider);
@@ -175,7 +177,7 @@ int _rustTrackId(Track track, String account) {
   return id;
 }
 
-// Desktop players probe the extensionless cache URL with bytes=0-1. Some origins
+// Native players probe the extensionless cache URL with bytes=0-1. Some origins
 // omit Accept-Ranges, so just_audio hands the proxy a whole 200 response.
 // Serve the exact local range while the original writer caches the file.
 // ignore: experimental_member_use
@@ -282,7 +284,7 @@ class _PlaybackCachingSource extends LockCachingAudioSource {
       // An HTTP failure before .part creation has no progress notification.
       if (_clearProgress != null && !_writing) unawaited(_finishClear());
     }
-    if (!isDesktop) return response;
+    if (!_guardNativeQueue) return response;
     final mime = response.contentType.split(';').first.trim().toLowerCase();
     final correctType =
         _flac &&
@@ -391,8 +393,9 @@ class _Segment {
   final _RenderedBridge? bridge;
   final _MixtapeTake? take;
   late final IndexedAudioSource audio;
-  ({String player, String source})? desktopSource;
-  int? windowsCut;
+  ({String player, String source})? nativeSource;
+  int? queueCut;
+  int? stageAfter;
   bool resumedFromBuffer = false;
 
   // Re-selecting the preloaded song can leave the first source writing its
@@ -555,18 +558,12 @@ extension _EngineMedia on PlaybackEngine {
       }
       return [_Segment(entry, input)];
     }
-    // In normal desktop playback the original stays whole until a rendered
-    // transition has actually been queued, even on a cold network start.
-    if (isDesktop && !_mixing) return [_Segment(entry, input)];
-    final following = _adjacentAfter(entry);
-    if (following != null && _preserveAlbum(entry.track, following.track)) {
-      return [_Segment(entry, input)];
-    }
-    final length = _mixing ? 6000 : 2800;
-    final cut = entry.track.durationMs - length;
+    // Ordinary playback keeps A whole. It can start online and finish caching
+    // while playing. Only a verified, rendered A → B pair may shorten it.
+    if (!_mixing) return [_Segment(entry, input)];
+    final cut = entry.track.durationMs - 6000;
     // URI clipping on AVQueuePlayer operates in the source timebase.
-    if ((_mixing || _seamless == true) &&
-        _mode != 'SingleLoop' &&
+    if (_mode != 'SingleLoop' &&
         input.localPath != null &&
         cut > 22000 &&
         position < cut) {
@@ -648,7 +645,6 @@ extension _EngineMedia on PlaybackEngine {
     // Use queue entry identity, since two slots can hold the same track.
     if (queueEdit &&
         !qualityChanged &&
-        isDesktop &&
         !_mixing &&
         !_staging &&
         active != null &&
@@ -708,7 +704,11 @@ extension _EngineMedia on PlaybackEngine {
     }
     // The original tail is already queued. Leave both items alone during
     // the short bridge, and prepare C once B's original audio becomes current.
-    if (_pcm?.activeBridge != null) return;
+    if (_pcm?.activeBridge != null ||
+        _activeSegment?.stageAfter != null ||
+        (isMobilePlatform && !_mixing && _activeSegment?.bridge != null)) {
+      return;
+    }
     if (!_ready ||
         _disposed ||
         externalPlayback ||
@@ -747,13 +747,13 @@ extension _EngineMedia on PlaybackEngine {
         _playingEntry == active.entry &&
         _activeSegment == active &&
         _nextEntry() == next &&
-        (!isDesktop || _player.sequenceState.currentSource?.tag == active);
+        _player.sequenceState.currentSource?.tag == active;
     try {
       await _withPlatform(() async {
         if (!live()) return;
         await _reconcileUpcoming(active, next, revision);
       });
-      if (mac) _onPlayerEvent();
+      if (_darwinQueue) _onPlayerEvent();
       if (!live() ||
           next == null ||
           next == active.entry ||
@@ -814,13 +814,13 @@ extension _EngineMedia on PlaybackEngine {
       }
       if (!live()) return;
       _trimCache();
-      if (isDesktop && !_mixing) {
+      if (!_mixing) {
         final queued = _segments
             .where((part) => part.entry == next)
             .firstOrNull;
         if (live() && _activeSegment == active && queued != null) {
-          if (Platform.isWindows) {
-            _scheduleDesktopTransition(active, queued);
+          if (_usesQueueCut) {
+            _scheduleNormalTransition(active, queued);
           } else {
             // A cache fill can use the very same source as the native item.
             _macPreload = queued.audio is _PlaybackCachingSource
@@ -838,10 +838,7 @@ extension _EngineMedia on PlaybackEngine {
         return;
       }
       final cut = active.end;
-      if (cut == null ||
-          active.bridge != null ||
-          cut - positionMs < 4500 ||
-          (_seamless != true && !_mixing)) {
+      if (cut == null || active.bridge != null || cut - positionMs < 4500) {
         return;
       }
       final first = active.entry.track;
@@ -887,7 +884,7 @@ extension _EngineMedia on PlaybackEngine {
         _activeSegment == active &&
         _playingEntry == active.entry &&
         _nextEntry() == next &&
-        (!isDesktop || _player.sequenceState.currentSource?.tag == active);
+        _player.sequenceState.currentSource?.tag == active;
     // The Darwin backend reindexes relative to the already decremented
     // playhead. Remove predecessors one at a time, newest first.
     for (var i = at; i > 0; i--) {
@@ -915,9 +912,19 @@ extension _EngineMedia on PlaybackEngine {
                       : part.bridge!.takeId != authored?.id)),
         );
     if (!stale) return;
-    if (active.windowsCut != null) {
-      if (!await _WindowsAudioPlatform.setEnd(active)) return;
-      active.windowsCut = null;
+    if (active.queueCut != null) {
+      final owner = _generation;
+      var restored = false;
+      try {
+        restored = await _QueueAudioPlatform.setEnd(active);
+      } finally {
+        // Do not leave a revoked bridge in front of the user's new choice.
+        if (!restored && stillCurrent() && isMobilePlatform) {
+          _recoverQueueEdit(owner);
+        }
+      }
+      if (!restored) return;
+      active.queueCut = null;
       if (!stillCurrent()) return;
     }
     final fallbackStart = active.end;
@@ -954,8 +961,7 @@ extension _EngineMedia on PlaybackEngine {
   // Rebuild from the current recording once, retaining the user's last seek.
   void _recoverQueueEdit(int owner) {
     final entry = _playingEntry;
-    if (!isDesktop ||
-        !_valid(owner) ||
+    if (!_valid(owner) ||
         entry == null ||
         _activeSegment?.entry != entry ||
         _initializingSource ||
@@ -1053,7 +1059,7 @@ extension _EngineMedia on PlaybackEngine {
         'incoming': incoming.deck(normal?.cue ?? 0, gapless: true),
         'durationMs': end - cut,
         'bridgeOnly': true,
-        if (normal != null) 'floatOutput': true,
+        if (normal != null) 'floatOutput': !Platform.isAndroid,
         'outputPath': file.path,
         'style': ratio == null ? _plain : _withTempo(),
         'tempoRatio': ?ratio,
@@ -1088,6 +1094,15 @@ extension _EngineMedia on PlaybackEngine {
         final sourceEnd = (result['incomingEndSourceMs'] as num).toDouble();
         if (total <= 0 || sourceEnd <= normal.cue) return null;
         points.add((total, sourceEnd));
+        if (isMobilePlatform) {
+          Timeline.instantSync(
+            'Pipo.audio.seam.ready',
+            arguments: {
+              'leadMs': actualCut - positionMs,
+              'audibleOverlapMs': result['audibleOverlapMs'],
+            },
+          );
+        }
       }
       usable = true;
       return _RenderedBridge(
@@ -1141,8 +1156,8 @@ extension _EngineMedia on PlaybackEngine {
   }
 
   void _cancelRender() {
-    final ready = _desktopTransition?.ready;
-    _desktopTransition = null;
+    final ready = _normalTransition?.ready;
+    _normalTransition = null;
     if (ready != null) unawaited(ready.discard());
     final request = _renderRequest;
     if (request == null) return;
@@ -1259,9 +1274,15 @@ class _PlaybackCache {
     Uri uri, {
     required String account,
     required bool dolby,
+    required String? fileType,
   }) {
     if (uri.scheme != 'https' && uri.scheme != 'http') return null;
-    final ext = path.posix.extension(uri.path).toLowerCase();
+    var ext = path.posix.extension(uri.path).toLowerCase();
+    // A provider can return an opaque CDN path. Use its format only for the
+    // cache filename. Never edit the playback URL or assume an unknown codec.
+    if (!_extensions.contains(ext) && fileType != null) {
+      ext = '.${fileType.trim().toLowerCase()}';
+    }
     if (!_extensions.contains(ext)) return null;
     final file = File(
       path.join(_forAccount(account).path, '${_base(track, dolby)}$ext'),

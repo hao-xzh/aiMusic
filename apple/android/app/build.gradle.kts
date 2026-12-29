@@ -53,3 +53,54 @@ ort.pluginManager.withPlugin("com.android.library") {
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
 }
+
+// Keep just_audio's player and channel. Adapt only the Java input in this
+// checkout's build directory, never the package shared by other Flutter apps.
+val justAudio = project(":just_audio")
+justAudio.pluginManager.withPlugin("com.android.library") {
+    val generated = justAudio.layout.buildDirectory.dir("generated/pipo/java")
+    val pubspec = justAudio.file("../pubspec.yaml")
+    val prepareSources = justAudio.tasks.register<Sync>("preparePipoAudioSources") {
+        inputs.file(pubspec)
+        from(justAudio.file("src/main/java"))
+        into(generated)
+        doLast {
+            check(pubspec.readLines().any { it.trim() == "version: 0.10.6" }) {
+                "Review Pipo's Android source hooks before changing just_audio 0.10.6"
+            }
+            val playerFile = destinationDir.resolve("com/ryanheise/just_audio/AudioPlayer.java")
+            fun String.patchOnce(anchor: String, replacement: String): String {
+                check(indexOf(anchor) >= 0 && indexOf(anchor) == lastIndexOf(anchor)) {
+                    "Unexpected just_audio AudioPlayer.java hook: $anchor"
+                }
+                return replace(anchor, replacement)
+            }
+            val method = "public void onMethodCall(final MethodCall call, final Result result) {"
+            val addSource = "mediaSources.add(getAudioSource(audioSources.get(i)));"
+            val patched = playerFile.readText()
+                .patchOnce(method, """
+                    $method
+                            if ("pipoSetEnd".equals(call.method)) {
+                                if (useLazyPreparation || player == null) result.success(false);
+                                else PipoClippingMediaSource.setEnd(player, mediaSources, call, result);
+                                return;
+                            }
+                """.trimIndent())
+                .patchOnce(addSource, """
+                    Object entry = audioSources.get(i);
+                                MediaSource source = getAudioSource(entry);
+                                mediaSources.add(useLazyPreparation ? source :
+                                    PipoClippingMediaSource.wrap(this.mediaSources, (Map<?, ?>) entry, source));
+                """.trimIndent())
+            playerFile.writeText(patched)
+        }
+    }
+    justAudio.extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+        sourceSets.getByName("main").java.setSrcDirs(
+            listOf(generated, rootProject.file("just_audio_patch"))
+        )
+    }
+    justAudio.tasks.matching { it.name == "preBuild" }.configureEach {
+        dependsOn(prepareSources)
+    }
+}

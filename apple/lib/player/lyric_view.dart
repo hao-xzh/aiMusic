@@ -126,6 +126,9 @@ class _LyricsViewState extends State<_LyricsView>
     super.didUpdateWidget(oldWidget);
     _updateLyricTiming();
     final changedClock = _clock != _app.clock;
+    if (changedClock || !identical(widget.lines, oldWidget.lines)) {
+      _discardBrowse();
+    }
     if (changedClock) {
       _clock.removeListener(_readClock);
       _clock = _app.clock;
@@ -171,10 +174,13 @@ class _LyricsViewState extends State<_LyricsView>
 
   void _repaintGlyphs() => _repaint.value++;
 
+  bool get _playingLyrics =>
+      widget.lines.isNotEmpty && _app.playing && !_app.loading;
+
   void _updateTicker() {
     final motion =
         widget.visible &&
-        (_app.playing && !_app.loading && widget.lines.isNotEmpty ||
+        (_playingLyrics ||
             _transition ||
             _fling != null ||
             _holdUntil > 0 ||
@@ -213,6 +219,13 @@ class _LyricsViewState extends State<_LyricsView>
     if (_seekTarget case final pending?) {
       if ((value - pending).abs() > 350 && now < _seekUntil) return;
       _seekTarget = null;
+    }
+    // Progress can resume after buffering before the player rebuilds.
+    if (!_ticker.isActive &&
+        !_ticker.muted &&
+        _playingLyrics &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      _updateTicker();
     }
     if (jump || !_app.playing) {
       _clockRevision = _app.lyricClockRevision;
@@ -569,6 +582,17 @@ class _LyricsViewState extends State<_LyricsView>
     _holdUntil = _now + 3000;
   }
 
+  // Removing a gesture detector mid-drag need not send an end or cancel.
+  void _discardBrowse() {
+    if (!_dragging && _fling == null && _holdUntil == 0) return;
+    _dragging = false;
+    _fling = null;
+    _holdUntil = 0;
+    _pendingSeek = -1;
+    _held = const {};
+    _offset = _target;
+  }
+
   void _tap(int index) {
     final now = _now;
     if (_pendingSeek == index && now <= _confirmUntil) {
@@ -883,11 +907,15 @@ class _LyricsViewState extends State<_LyricsView>
     return LayoutBuilder(
       builder: (context, box) {
         if (box.maxHeight < 12 || box.maxWidth < 12) {
+          _discardBrowse();
           return const SizedBox.shrink();
         }
         final density = MediaQuery.devicePixelRatioOf(context);
         _measure(box, scaler, density);
-        if (_slots.isEmpty) return const SizedBox.shrink();
+        if (_slots.isEmpty) {
+          _discardBrowse();
+          return const SizedBox.shrink();
+        }
         // As on desktop, let the disc cover the text in paint order.
         // Its bounding box would cut the exposed lines off on both sides.
         final viewportHeight = box.maxHeight;
@@ -974,8 +1002,11 @@ class _LyricsViewState extends State<_LyricsView>
               _dragging = true;
               _pendingSeek = -1;
             },
-            onVerticalDragUpdate: (event) => _browseBy(-event.delta.dy),
+            onVerticalDragUpdate: (event) {
+              if (_dragging) _browseBy(-event.delta.dy);
+            },
             onVerticalDragEnd: (event) {
+              if (!_dragging) return;
               _dragging = false;
               final velocity = (-event.velocity.pixelsPerSecond.dy * .6).clamp(
                 -_height * 2.5,
@@ -990,6 +1021,7 @@ class _LyricsViewState extends State<_LyricsView>
               _updateTicker();
             },
             onVerticalDragCancel: () {
+              if (!_dragging) return;
               _dragging = false;
               _holdUntil = _now + 3000;
               _updateTicker();

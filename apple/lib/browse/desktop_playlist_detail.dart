@@ -686,7 +686,7 @@ class DiscCatalogOverlay extends StatelessWidget {
       final phone = phoneLayout(context);
       final widePhone = phone && (landscapeDetail || _wide(box.biggest));
       final inlineInfo = landscapeDetail
-          ? box.maxHeight < 230
+          ? box.maxHeight < 264
           : phone && _inlineInfo(box.biggest);
       final small = !phone && box.maxWidth < 665;
       final short = box.maxHeight < 520;
@@ -715,12 +715,47 @@ class DiscCatalogOverlay extends StatelessWidget {
         );
       }
 
+      late final changeDuration =
+          motion.rapid ||
+              MediaQuery.disableAnimationsOf(context) ||
+              position.velocity.abs() > 8
+          ? Duration.zero
+          : const Duration(milliseconds: 170);
+      Widget? more(Track track) => onMore == null
+          ? null
+          : DesktopHint(
+              message: '${track.title}的歌曲操作',
+              child: Semantics(
+                container: true,
+                label: '${track.title}的歌曲操作',
+                child: IconButton(
+                  onPressed: () => onMore!(track),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 30,
+                    height: 28,
+                  ),
+                  icon: const Icon(
+                    Icons.more_horiz_rounded,
+                    color: discInk,
+                    size: 18,
+                  ),
+                ),
+              ),
+            );
+
+      // The landscape title shares the back button's row. Only metadata
+      // occupies the clear area above the left branch of the disc fan.
+      const metadataTop = 40.0;
       Widget trackInfo(Widget child) {
         if (!landscapeDetail) return details(child);
         return details(
           ConstrainedBox(
             constraints: BoxConstraints(
-              maxHeight: math.max(0.0, box.maxHeight - 49 - 40),
+              // The left disc rises between settled positions. Keep the
+              // last row clear during a drag as well as after snapping.
+              maxHeight: math.max(16.0, box.maxHeight * .31 - metadataTop),
             ),
             child: FittedBox(
               alignment: Alignment.topLeft,
@@ -736,7 +771,32 @@ class DiscCatalogOverlay extends StatelessWidget {
         children: [
           if (phone) ...[
             beforeIndex.first,
-            const Spacer(),
+            if (landscapeDetail && track != null)
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  heightFactor: 1,
+                  child: SizedBox(
+                    width: infoWidth,
+                    child: details(
+                      MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.3,
+                        child: AnimatedSwitcher(
+                          duration: changeDuration,
+                          child: DiscInfo.heading(
+                            track,
+                            key: ValueKey(track.key),
+                            compact: true,
+                            end: more(track),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              const Spacer(),
             for (final button in beforeIndex.skip(1)) details(button),
           ] else
             ...beforeIndex,
@@ -801,7 +861,9 @@ class DiscCatalogOverlay extends StatelessWidget {
         children: [
           if (track != null)
             Positioned(
-              top: phone
+              top: landscapeDetail
+                  ? metadataTop
+                  : phone
                   ? 49
                   : short
                   ? 6
@@ -810,40 +872,14 @@ class DiscCatalogOverlay extends StatelessWidget {
               width: infoWidth,
               child: trackInfo(
                 AnimatedSwitcher(
-                  duration:
-                      motion.rapid ||
-                          MediaQuery.disableAnimationsOf(context) ||
-                          position.velocity.abs() > 8
-                      ? Duration.zero
-                      : const Duration(milliseconds: 170),
+                  duration: changeDuration,
                   child: DiscInfo(
                     track,
                     key: ValueKey(track.key),
                     compact: short || (phone && box.maxHeight < 595),
                     inlineMetadata: inlineInfo,
-                    end: onMore == null
-                        ? null
-                        : DesktopHint(
-                            message: '${track.title}的歌曲操作',
-                            child: Semantics(
-                              container: true,
-                              label: '${track.title}的歌曲操作',
-                              child: IconButton(
-                                onPressed: () => onMore!(track),
-                                visualDensity: VisualDensity.compact,
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints.tightFor(
-                                  width: 30,
-                                  height: 28,
-                                ),
-                                icon: const Icon(
-                                  Icons.more_horiz_rounded,
-                                  color: discInk,
-                                  size: 18,
-                                ),
-                              ),
-                            ),
-                          ),
+                    metadataOnly: landscapeDetail,
+                    end: landscapeDetail ? null : more(track),
                   ),
                 ),
               ),

@@ -36,7 +36,7 @@ flutter build ios --debug --simulator --no-pub --no-codesign
 ```sh
 flutter pub get
 bash tool/build_android_bridge.sh
-flutter build apk --release --target-platform android-arm64 --no-pub --build-number=69
+flutter build apk --release --target-platform android-arm64 --no-pub --build-number=70
 ```
 
 「设置 → 播放 → 允许与其他应用同时播放」默认关闭。Android [音频焦点插件](packages/pipo_playback_focus/android/src/main/kotlin/app/pipo/flutter/focus/PlaybackFocusPlugin.kt)跟随播放引擎注册。开启并播时不向其他媒体申请独占播放，仍处理系统报告的语音录制、来电、闹钟和耳机断开。iPhone 使用同一个开关控制音乐会话的混音选项。手动暂停或断开耳机后，音乐不会因中断结束而自行恢复。
@@ -57,7 +57,9 @@ flutter build apk --release --target-platform android-arm64 --no-pub --build-num
 ### 手机显示和播放
 
 - iPhone 和 Android 手机共用[横竖屏判断](lib/core.dart)。竖屏使用底部导航，横屏复用 [Mac 侧栏](lib/desktop_bar.dart)，顶部及两侧按系统安全区避让。迷你条在横屏支持拖动进度，窄屏优先保留滑动区域。欢迎、登录、设置、搜索、资料库、音乐口味和助手按剩余空间布局。
-- [横屏播放器](lib/player/phone.dart)和全屏队列将歌词或唱片架放在上方，底部复用[桌面横向控制布局](lib/player/desktop.dart)。手机转屏时保留歌曲、选中项和歌词状态，取消基于旧视口的进行中手势。横屏可点「返回竖屏」，手机握回竖向或离开播放器后释放临时锁定。
+- [横屏播放器](lib/player/phone.dart)将唱片放大至左下，右侧显示歌词，聚焦时保留左侧盘沿。横屏歌单详情将歌名提到返回按钮同一行。播放页和全屏队列底部复用[桌面横向控制布局](lib/player/desktop.dart)。手机转屏时保留歌曲、选中项和歌词状态，取消基于旧视口的进行中手势。横屏可点「返回竖屏」，手机握回竖向或离开播放器后释放临时锁定。
+- 「设置 → 播放 → 智能无缝接歌」开启时，普通播放共用[选段逻辑](lib/engine/normal_transition.dart)和[预渲染调度](lib/engine/normal_seamless.dart)。在线首播可以沿用播放缓存。两首歌准备好后，播放器按人声、节拍和首尾静音选择衔接区间。原生队列确认当前歌曲、过渡和下一首原声后才应用切点。格式不支持、准备超时或曲目变动时保留原音。手动点歌从所选歌曲开始。
+- iOS 与 macOS 共用 [AVQueuePlayer 音源校验和时钟](darwin/PipoSeamless.swift)。Mac 继续独立使用 PCM 输出。Android 在构建目录接入 [Media3 动态裁剪](android/just_audio_patch/com/ryanheise/just_audio/PipoClippingMediaSource.java)。更新 just_audio 版本时需复核 [Gradle 接入点](android/app/build.gradle.kts)和 iOS、macOS 的桥接声明。
 - 首页与迷你条选歌后先完成唱片转场，再从下方展开控制区。自动跟唱时，当前句始终落在歌词区第一行。点歌词或唱片聚焦时，唱片下移，底部露出更多后续歌词和一小段可点的唱片上缘。迷你条上的队列从原位置展开，播放器内的队列在全屏封面上显示。浏览只改变焦点，点歌才切换，返回前对齐正在播放的唱片。
 - [系统媒体会话](lib/engine/media.dart)把封面、歌曲、进度和播放动作交给 iOS 正在播放与 Android 媒体通知。岛上是否展示、可用按钮和尺寸取决于设备、系统设置和后台策略。小米按[媒体通知接入规则](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=2131)由系统展示。
 

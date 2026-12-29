@@ -169,6 +169,7 @@ const flipCurve = Cubic(.32, .72, 0, 1), closeCurve = Cubic(.6, .04, .22, 1);
 // 4x export of desktop_record.svg for ImageProvider / platform decoders.
 const defaultCover = 'assets/desktop_record.png';
 typedef Json = Map<String, dynamic>;
+typedef ResolvedAudio = ({String url, bool dolby, String? fileType});
 
 @immutable
 class Track {
@@ -416,7 +417,7 @@ abstract class Pipo extends ChangeNotifier {
   void clearQueue();
   int get lyricVersion;
   Future<Json> lyrics(Track track);
-  Future<({String url, bool dolby})> resolve(Track track);
+  Future<ResolvedAudio> resolve(Track track);
   Future<Json> studio(Json args);
   void report(String? message);
 }

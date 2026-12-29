@@ -1,8 +1,21 @@
 import AVFoundation
+#if os(iOS)
+import Flutter
+#else
 import FlutterMacOS
+#endif
 import just_audio
 
 private final class PipoQueuePlayer: AudioPlayer, @unchecked Sendable {
+  #if os(iOS)
+  override func pipoBroadcast() {
+    // Buffer KVO can precede currentItem KVO. Re-read the indexed source
+    // on both broadcasts so a new index never inherits the last track's time.
+    if player?.currentItem != nil { pipoUpdatePosition() }
+    super.pipoBroadcast()
+  }
+  #endif
+
   override func pipoItemEnded(_ notification: Notification) {
     if !Thread.isMainThread {
       DispatchQueue.main.async { [weak self] in self?.pipoItemEnded(notification) }
@@ -13,6 +26,14 @@ private final class PipoQueuePlayer: AudioPlayer, @unchecked Sendable {
     // The final item stays current (actionAtItemEnd == .pause).
     guard let ended = notification.object as? AVPlayerItem,
           player?.currentItem === ended else { return }
+    #if os(iOS)
+    // The eager player has no native repeat or lazy treadmill. If the end
+    // notification wins, wait for AVQueuePlayer to commit the next item.
+    // Its currentItem observer will publish the index exactly once.
+    if let queue = player, queue.actionAtItemEnd == .advance, queue.items().count > 1 {
+      return
+    }
+    #endif
     super.pipoItemEnded(notification)
   }
 }
@@ -21,12 +42,19 @@ private final class PipoQueuePlayer: AudioPlayer, @unchecked Sendable {
 final class PipoSeamless {
   private let channel: FlutterMethodChannel
   private let registrar: FlutterPluginRegistrar
+  #if os(macOS)
   private let pcm = PipoPCM()
+  #endif
   private var players: [String: AudioPlayer] = [:]
 
   init(_ registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
-    channel = FlutterMethodChannel(name: "app.pipo.flutter/seamless", binaryMessenger: registrar.messenger)
+    #if os(iOS)
+    let messenger = registrar.messenger()
+    #else
+    let messenger = registrar.messenger
+    #endif
+    channel = FlutterMethodChannel(name: "app.pipo.flutter/seamless", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { return reply(FlutterMethodNotImplemented) }
       self.handle(call, reply: reply)
@@ -42,9 +70,11 @@ final class PipoSeamless {
     guard let args = call.arguments as? [String: Any], let id = args["id"] as? String else {
       return reply(FlutterError(code: "invalid_player", message: nil, details: nil))
     }
+    #if os(macOS)
     if call.method.hasPrefix("pcm") {
       return pcm.handle(call.method, args, reply)
     }
+    #endif
     switch call.method {
     case "init":
       guard players[id] == nil else {
@@ -57,6 +87,49 @@ final class PipoSeamless {
     case "dispose":
       players.removeValue(forKey: id)?.dispose(false)
       reply(nil)
+    #if os(iOS)
+    case "pipoSetEnd":
+      // Keep the original item in place. The bridge and its continuation
+      // must already be the immediate neighbours before shortening A.
+      guard let queue = players[id]?.player,
+            let item = queue.currentItem as? IndexedPlayerItem,
+            let source = args["source"] as? String, item.audioSource?.sourceId == source
+      else { return reply(false) }
+      if args["cutUs"] == nil {
+        item.forwardPlaybackEndTime = .invalid
+        return reply(true)
+      }
+      guard let cutUs = args["cutUs"] as? NSNumber else { return reply(false) }
+      let items = queue.items()
+      let cut = CMTime(value: cutUs.int64Value, timescale: 1_000_000)
+      let now = item.currentTime().seconds
+      guard items.count >= 3, items.first === item,
+            let bridge = items[1] as? IndexedPlayerItem,
+            let tail = items[2] as? IndexedPlayerItem,
+            let bridgeID = args["bridge"] as? String, bridge.audioSource?.sourceId == bridgeID,
+            let tailID = args["tail"] as? String, tail.audioSource?.sourceId == tailID,
+            bridge.status != .failed, tail.status != .failed,
+            item.status == .readyToPlay, queue.actionAtItemEnd == .advance,
+            now.isFinite, cut.seconds - now >= 2,
+            item.duration.seconds.isFinite, cut.seconds < item.duration.seconds
+      else { return reply(false) }
+      // A clipped continuation still uses the original item's time base.
+      item.forwardPlaybackEndTime = cut
+      return reply(true)
+    case "atSourceEnd":
+      // A last item may already have paused before a neighbour was inserted.
+      // Never advance a queue from a clamped or extrapolated Dart timestamp.
+      guard let queue = players[id]?.player,
+            let item = queue.currentItem as? IndexedPlayerItem,
+            let source = args["source"] as? String, item.audioSource?.sourceId == source,
+            queue.timeControlStatus == .paused, item.status == .readyToPlay,
+            !item.forwardPlaybackEndTime.isValid,
+            item.duration.seconds.isFinite, item.duration.seconds > 0
+      else { return reply(false) }
+      let position = item.currentTime().seconds
+      reply(position.isFinite && position >= item.duration.seconds - 0.02)
+    #endif
+    #if os(macOS)
     case "resumeBuffered":
       // Never infer contiguity from the last loaded range. A decoder may
       // have probed the end of a file long before the playhead reaches it.
@@ -78,6 +151,7 @@ final class PipoSeamless {
       else { return reply(false) }
       queue.playImmediately(atRate: 1)
       reply(true)
+    #endif
     case "mediaClock":
       // The source owns the conversion to clip-relative time. A queue index
       // transition alone does not establish a new audio-time anchor.
@@ -98,7 +172,9 @@ final class PipoSeamless {
   }
 
   deinit {
+    #if os(macOS)
     pcm.dispose()
+    #endif
     channel.setMethodCallHandler(nil)
     for player in players.values { player.dispose(true) }
   }

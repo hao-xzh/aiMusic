@@ -6,8 +6,8 @@ const _visibleDisc = .445;
 const _focusedDisc = .275;
 const _spinPeriod = Duration(milliseconds: 44880);
 
-// The horizontal player uses the same print and lyric measure on a desktop
-// window and a landscape phone. The caller supplies its safe stage bounds.
+// Desktop and tablet stage geometry. Phones reserve a separate lyric column
+// in landscape and share the same transport edge and record artwork.
 double _stageDiscDiameter(double width, double height) =>
     math.min(width * .79, height * 1.035);
 

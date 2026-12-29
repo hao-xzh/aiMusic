@@ -2,8 +2,8 @@ part of '../engine.dart';
 
 // Streaming items keep AVFoundation's timebase. A just_audio ready event may
 // precede actual output by the route's full preroll, especially over Bluetooth.
-class _MacStreamClock {
-  _MacStreamClock(this.segment, this.initial);
+class _DarwinStreamClock {
+  _DarwinStreamClock(this.segment, this.initial);
   final _Segment segment;
   final Duration initial;
   final _watch = Stopwatch()..start();
@@ -23,7 +23,7 @@ class _MacStreamClock {
   }
 
   Future<void> refresh(VoidCallback reanchor) async {
-    final id = segment.desktopSource;
+    final id = segment.nativeSource;
     final start = _watch.elapsedMilliseconds;
     if (id == null || _pending || start < _due) return;
     _pending = true;
@@ -35,10 +35,11 @@ class _MacStreamClock {
             ? 120
             : 750);
     try {
-      final result = await _MacAudioPlatform.channel.invokeListMethod<double>(
-        'mediaClock',
-        {'id': id.player, 'source': id.source},
-      );
+      final result = await _DarwinAudioPlatform.channel
+          .invokeListMethod<double>('mediaClock', {
+            'id': id.player,
+            'source': id.source,
+          });
       final end = _watch.elapsedMilliseconds;
       if (result == null || result.length != 2 || end - start > 100) return;
       final first = _at < 0;
@@ -77,7 +78,7 @@ class _PcmSession {
 
   Future<bool> send(String method, [Json args = const {}]) async {
     try {
-      return await _MacAudioPlatform.channel.invokeMethod<bool>(method, {
+      return await _DarwinAudioPlatform.channel.invokeMethod<bool>(method, {
             'id': id,
             ...args,
           }) ==
@@ -224,7 +225,7 @@ extension _MacPcmPlayback on PlaybackEngine {
     final epoch = pcm.epoch;
     pcm.reading = true;
     try {
-      final state = await _MacAudioPlatform.channel
+      final state = await _DarwinAudioPlatform.channel
           .invokeMapMethod<String, dynamic>('pcmPosition', {'id': pcm.id});
       if (!_livePcm(pcm) ||
           epoch != pcm.epoch ||
@@ -303,7 +304,7 @@ extension _MacPcmPlayback on PlaybackEngine {
       if (!bridge && (changed || joined)) _requestStage();
       if (running && !bridge) {
         _preparePcmAudio(pcm);
-        if (_desktopTransition != null) _driveDesktopTransition();
+        if (_normalTransition != null) _driveNormalTransition();
       }
     } on Exception {
       if (_livePcm(pcm) && epoch == pcm.epoch) _fallbackPcm(pcm);
@@ -405,7 +406,7 @@ extension _MacPcmPlayback on PlaybackEngine {
       }
       final staged = _Segment(next.entry, local);
       pcm.staged = staged;
-      _scheduleDesktopTransition(active, staged);
+      _scheduleNormalTransition(active, staged);
     } on Exception {
       // A missing cache file never changes the active output.
     } finally {

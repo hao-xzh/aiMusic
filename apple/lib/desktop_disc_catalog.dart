@@ -314,11 +314,32 @@ class DiscInfo extends StatelessWidget {
     super.key,
     this.compact = false,
     this.inlineMetadata = false,
+    this.metadataOnly = false,
     this.end,
   });
   final Track track;
-  final bool compact, inlineMetadata;
+  final bool compact, inlineMetadata, metadataOnly;
   final Widget? end;
+
+  static Widget heading(
+    Track track, {
+    Key? key,
+    required bool compact,
+    Widget? end,
+  }) => Row(
+    key: key,
+    children: [
+      Expanded(
+        child: Text(
+          track.title.toUpperCase(),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: discSerif.copyWith(fontSize: compact ? 22 : 28),
+        ),
+      ),
+      ?end,
+    ],
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -328,7 +349,13 @@ class DiscInfo extends StatelessWidget {
         border: Border(top: BorderSide(color: discRule, width: .55)),
       ),
       child: Padding(
-        padding: EdgeInsets.symmetric(vertical: compact ? 2.5 : 4),
+        padding: EdgeInsets.symmetric(
+          vertical: metadataOnly
+              ? 1
+              : compact
+              ? 2.5
+              : 4,
+        ),
         child: Row(
           children: [
             Text(
@@ -364,20 +391,10 @@ class DiscInfo extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                track.title.toUpperCase(),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: discSerif.copyWith(fontSize: compact ? 22 : 28),
-              ),
-            ),
-            ?end,
-          ],
-        ),
-        SizedBox(height: compact ? 3 : 6),
+        if (!metadataOnly) ...[
+          heading(track, compact: compact, end: end),
+          SizedBox(height: compact ? 3 : 6),
+        ],
         if (inlineMetadata)
           Text(
             [

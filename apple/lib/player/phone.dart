@@ -77,21 +77,22 @@ extension _PhonePlayerLayout on _PlayerPageState {
             builder: (context, box) {
               final w = box.maxWidth, h = box.maxHeight;
               if (w <= 0 || h <= 0) return const SizedBox.shrink();
+              // Reserve the left side for the record, including the exposed
+              // hub. The transport edge is the same in both orientations.
+              final gap = wide ? (w * .032).clamp(14.0, 28.0) : 0.0;
               final diameter = wide
-                  ? _stageDiscDiameter(w, h)
+                  ? math.min(w * .455, h * .96 / _visibleDisc)
                   : math.min(w * 1.13, h * 1.34);
+              final lyricWidth = wide
+                  ? math.max(w * .46, w - diameter - gap)
+                  : w;
               double arc() => ui.lerpDouble(
                 _visibleDisc,
                 _phoneFocusedArc,
                 _content.value,
               )!;
-              final lyricInsets = wide
-                  ? EdgeInsets.symmetric(
-                      horizontal: (w - _stageLyricWidth(w)) / 2,
-                    )
-                  : EdgeInsets.zero;
               Rect discFrame(double visible) => Rect.fromLTWH(
-                (w - diameter) / 2,
+                wide ? 0 : (w - diameter) / 2,
                 h - diameter * visible,
                 diameter,
                 diameter,
@@ -103,42 +104,40 @@ extension _PhonePlayerLayout on _PlayerPageState {
                 fit: StackFit.expand,
                 clipBehavior: wide ? Clip.hardEdge : Clip.none,
                 children: [
-                  Padding(
-                    padding: lyricInsets,
-                    child: AnimatedBuilder(
-                      animation: turns,
-                      builder: (_, _) {
-                        final visible = arc();
-                        final settled = clear() && !_content.isAnimating;
-                        final lines = _lines(
-                          palette,
-                          wide,
-                          focus: _content.value,
-                          typeWindow: (1 - diameter * visible / h).clamp(
-                            0.0,
-                            1.0,
+                  AnimatedBuilder(
+                    animation: turns,
+                    builder: (_, _) {
+                      final visible = arc();
+                      final settled = clear() && !_content.isAnimating;
+                      // Keep the lyric column clear of the exposed rim, even
+                      // during focus and its reverse animation.
+                      final left = w - lyricWidth;
+                      final clip = discFrame(visible).shift(Offset(-left, 0));
+                      return Positioned(
+                        left: left,
+                        width: lyricWidth,
+                        top: 0,
+                        height: h,
+                        child: FractionalTranslation(
+                          translation: !wide && _lyrics.isEmpty
+                              ? Offset(0, -diameter * visible / (2 * h))
+                              : Offset.zero,
+                          child: _lines(
+                            palette,
+                            wide,
+                            focus: _content.value,
+                            typeWindow: wide
+                                ? 1
+                                : (1 - diameter * visible / h).clamp(0.0, 1.0),
+                            settled: settled,
+                            foregroundDisc:
+                                art != null && settled && clip.right > 0
+                                ? clip
+                                : null,
                           ),
-                          settled: settled,
-                          foregroundDisc: art == null || !settled
-                              ? null
-                              : discFrame(visible).shift(
-                                  Offset(-lyricInsets.left, -lyricInsets.top),
-                                ),
-                        );
-                        // Only center the empty state above the print. The lyrics
-                        // run all the way behind the projected disc below.
-                        if (_lyrics.isEmpty) {
-                          return FractionalTranslation(
-                            translation: Offset(
-                              0,
-                              -diameter * visible / (2 * h),
-                            ),
-                            child: lines,
-                          );
-                        }
-                        return lines;
-                      },
-                    ),
+                        ),
+                      );
+                    },
                   ),
                   if (art != null)
                     AnimatedBuilder(
@@ -224,9 +223,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
           active: active && !reduce,
           playing: app.playing && !reduce,
           clearance: Offset(
-            wide
-                ? (_stageLyricWidth(width - 2 * gutter) / 2 + 12) / width
-                : .49,
+            wide ? ((width - 2 * gutter) / 2 + 12) / width : .49,
             .4,
           ),
         ),

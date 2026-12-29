@@ -85,7 +85,7 @@
 		33CC10F72044A3C60003C045 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Runner/Info.plist; sourceTree = "<group>"; };
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
 		E4AC1DE0564F406CBD51C010 /* PipoLyricOnsets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipoLyricOnsets.swift; sourceTree = "<group>"; };
-		9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipoSeamless.swift; sourceTree = "<group>"; };
+		9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PipoSeamless.swift; path = ../darwin/PipoSeamless.swift; sourceTree = "<group>"; };
 		F13BC9306A5D4F0B90F76A50 /* PipoPCM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipoPCM.swift; sourceTree = "<group>"; };
 		18FAC774DC1A49C7A4F059B7 /* DebugQQAccount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugQQAccount.swift; sourceTree = "<group>"; };
 		09BAE06216934C9CA4D02A01 /* PlayerBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerBackdrop.swift; sourceTree = "<group>"; };
@@ -153,6 +153,7 @@
 				33CC10EE2044A3C60003C045 /* Products */,
 				D73912EC22F37F3D000D13A0 /* Frameworks */,
 				0E2F29CC11509776B01E37E1 /* PipoChannels.swift */,
+				9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */,
 				F8BB2540AB33CD3ABC1E372E /* Pods */,
 				D4FB735E283463D7AC284F11 /* PipoHDR.swift */,
 			);
@@ -196,7 +197,6 @@
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				E4AC1DE0564F406CBD51C010 /* PipoLyricOnsets.swift */,
-				9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */,
 				F13BC9306A5D4F0B90F76A50 /* PipoPCM.swift */,
 				18FAC774DC1A49C7A4F059B7 /* DebugQQAccount.swift */,
 				09BAE06216934C9CA4D02A01 /* PlayerBackdrop.swift */,

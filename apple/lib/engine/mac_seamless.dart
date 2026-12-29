@@ -2,7 +2,7 @@ part of '../engine.dart';
 
 // Eager local playback and the AVFoundation streaming fallback share this
 // channel. Listening rooms still use just_audio's lazy player.
-class _MacAudioPlatform extends ja.MethodChannelJustAudio {
+class _DarwinAudioPlatform extends ja.MethodChannelJustAudio {
   static const channel = MethodChannel('app.pipo.flutter/seamless');
   final _sessions = <String>{};
 
@@ -11,7 +11,7 @@ class _MacAudioPlatform extends ja.MethodChannelJustAudio {
     if (request.useLazyPreparation) return super.init(request);
     await channel.invokeMethod<void>('init', request.toMap());
     _sessions.add(request.id);
-    return _DesktopSession(request.id);
+    return _NativeSession(request.id);
   }
 
   @override
@@ -97,7 +97,7 @@ extension _MacSeamless on PlaybackEngine {
         !_intentToPlay ||
         !_player.playing ||
         _finished ||
-        segment.desktopSource == null ||
+        segment.nativeSource == null ||
         segment.resumedFromBuffer ||
         segment.input.localPath != null ||
         segment.bridge != null ||
@@ -156,9 +156,9 @@ extension _MacSeamless on PlaybackEngine {
   }
 
   Future<void> _resumeMacBuffer(_MacBufferWait wait, int requiredMs) async {
-    final id = wait.segment.desktopSource!;
+    final id = wait.segment.nativeSource!;
     try {
-      final resumed = await _MacAudioPlatform.channel
+      final resumed = await _DarwinAudioPlatform.channel
           .invokeMethod<bool>('resumeBuffered', {
             'id': id.player,
             'source': id.source,
@@ -179,7 +179,7 @@ extension _MacSeamless on PlaybackEngine {
   }
 
   Future<void> _commitMacTransition(
-    _DesktopTransition job,
+    _NormalTransition job,
     _RenderedBridge bridge,
   ) async {
     final pcm = _pcm;
@@ -205,7 +205,7 @@ extension _MacSeamless on PlaybackEngine {
       pcm.stagedBridge = bridge;
       Timeline.instantSync('Pipo.audio.seam.committed');
     } finally {
-      if (_desktopTransition == job) _desktopTransition = null;
+      if (_normalTransition == job) _normalTransition = null;
       if (pcm?.stagedBridge != bridge) await bridge.discard();
     }
   }

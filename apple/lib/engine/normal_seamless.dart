@@ -1,7 +1,7 @@
 part of '../engine.dart';
 
-class _DesktopSession extends ja.MethodChannelAudioPlayer {
-  _DesktopSession(super.id);
+class _NativeSession extends ja.MethodChannelAudioPlayer {
+  _NativeSession(super.id);
 
   // Source IDs cross the native boundary, Dart tags do not. Bind them when
   // serializing both the initial playlist and any later inserts.
@@ -10,10 +10,7 @@ class _DesktopSession extends ja.MethodChannelAudioPlayer {
       message.children.forEach(_bind);
     } else if (message is ja.IndexedAudioSourceMessage &&
         message.tag is _Segment) {
-      (message.tag as _Segment).desktopSource = (
-        player: id,
-        source: message.id,
-      );
+      (message.tag as _Segment).nativeSource = (player: id, source: message.id);
     }
   }
 
@@ -32,22 +29,23 @@ class _DesktopSession extends ja.MethodChannelAudioPlayer {
   }
 }
 
-class _DesktopTransition {
-  _DesktopTransition(this.active, this.next, this.owner, this.revision);
+class _NormalTransition {
+  _NormalTransition(this.active, this.next, this.owner, this.revision);
   final _Segment active, next;
   final int owner, revision;
   bool busy = false;
   int nextCheck = 0;
   int attempts = 0;
+  int warmups = 0, nextWarmup = 0;
   _RenderedBridge? ready;
 }
 
-extension _DesktopSeamless on PlaybackEngine {
-  void _scheduleDesktopTransition(_Segment active, _Segment next) {
+extension _NormalSeamless on PlaybackEngine {
+  void _scheduleNormalTransition(_Segment active, _Segment next) {
     if (_seamless != true ||
         _mode == 'SingleLoop' ||
-        (Platform.isWindows
-            ? active.desktopSource == null || active.windowsCut != null
+        (_usesQueueCut
+            ? active.nativeSource == null || active.queueCut != null
             : _pcm == null) ||
         active.bridge != null ||
         active.input.dolby ||
@@ -57,23 +55,23 @@ extension _DesktopSeamless on PlaybackEngine {
         _preserveAlbum(active.entry.track, next.entry.track) ||
         _player.speed != 1 ||
         next.entry.track.durationMs < 35000 ||
-        _desktopTransition?.active == active) {
+        _normalTransition?.active == active) {
       return;
     }
     for (final input in [active.input, next.input]) {
       if (input.localPath == null && input.cacheFile == null) return;
     }
-    _desktopTransition = _DesktopTransition(
+    _normalTransition = _NormalTransition(
       active,
       next,
       _generation,
       _timelineRevision,
     );
-    _driveDesktopTransition();
+    _driveNormalTransition();
   }
 
-  bool _currentPair(_DesktopTransition job) =>
-      _desktopTransition == job &&
+  bool _currentPair(_NormalTransition job) =>
+      _normalTransition == job &&
       _valid(job.owner) &&
       !externalPlayback &&
       job.revision == _timelineRevision &&
@@ -81,7 +79,7 @@ extension _DesktopSeamless on PlaybackEngine {
       _playingEntry == job.active.entry &&
       _nextEntry() == job.next.entry &&
       _adjacentAfter(job.active.entry) == job.next.entry &&
-      (Platform.isWindows
+      (_usesQueueCut
           ? _player.sequenceState.currentSource?.tag == job.active
           : _pcm?.staged == job.next) &&
       !_finished &&
@@ -89,14 +87,59 @@ extension _DesktopSeamless on PlaybackEngine {
       _seamless == true &&
       _player.speed == 1;
 
-  bool get _transitionPlaying => Platform.isWindows
+  bool get _transitionPlaying => _usesQueueCut
       ? _player.playing && _player.processingState == ProcessingState.ready
       : _pcm?.playing == true;
 
+  // Share the player's writer. No parallel HTTP fetch and no decode from a
+  // .part file. A slow download of A must never be starved by preparing B.
+  Future<void> _warmNextForTransition(
+    _NormalTransition job, {
+    required bool cachedA,
+  }) async {
+    final source = job.next.audio;
+    if (source is! _PlaybackCachingSource ||
+        !_intentToPlay ||
+        !_transitionPlaying ||
+        _cache._pendingClear.contains(source._target.path)) {
+      return;
+    }
+    if (isMobilePlatform) {
+      final remaining = durationMs - positionMs;
+      if (remaining < 8000 ||
+          job.warmups >= 3 ||
+          positionMs < job.nextWarmup ||
+          (positionMs < 15000 && remaining > 90000)) {
+        return;
+      }
+      if (source._requested) {
+        // A player probe can fail before the first bytes arrive. Retry only
+        // after both the writer and its partial file have gone away.
+        if (source._opening > 0 ||
+            await File('${source._target.path}.part').exists() ||
+            await source._target.exists() ||
+            !_currentPair(job) ||
+            !_intentToPlay ||
+            !_transitionPlaying ||
+            _cache._pendingClear.contains(source._target.path) ||
+            _Segment._writerFor(source._target.path) != null) {
+          return;
+        }
+      }
+      final buffered =
+          (_player.bufferedPosition - _player.position).inMilliseconds;
+      if (!cachedA && buffered < math.min(25000, remaining - 200)) return;
+      source._requested = false;
+      job.warmups++;
+      job.nextWarmup = positionMs + 2000 * job.warmups;
+    }
+    source.warm();
+  }
+
   // Drive retries and the commit window from playback time. A slow cache
   // never occupies the platform queue or blocks staging a different song.
-  void _driveDesktopTransition() {
-    final job = _desktopTransition;
+  void _driveNormalTransition() {
+    final job = _normalTransition;
     if (job == null ||
         job.busy ||
         _staging ||
@@ -122,24 +165,27 @@ extension _DesktopSeamless on PlaybackEngine {
       job.nextCheck = positionMs + 1500;
     }
     job.busy = true;
-    unawaited(_runDesktopTransition(job));
+    unawaited(_runNormalTransition(job));
   }
 
-  Future<void> _runDesktopTransition(_DesktopTransition job) async {
+  Future<void> _runNormalTransition(_NormalTransition job) async {
     try {
       if (job.ready == null) {
         final outgoing = await _localForSplice(job.active.input);
-        if (!_currentPair(job) || outgoing == null) return;
-        final incoming = await _localForSplice(job.next.input);
         if (!_currentPair(job)) return;
-        if (incoming == null) {
-          // WinRT can defer opening B until the current item is nearly over.
-          // Start the same cache writer that will serve the queued source.
-          if (Platform.isWindows && job.next.audio is _PlaybackCachingSource) {
-            (job.next.audio as _PlaybackCachingSource).warm();
+        if (outgoing == null) {
+          if (isMobilePlatform) {
+            await _warmNextForTransition(job, cachedA: false);
           }
           return;
         }
+        final incoming = await _localForSplice(job.next.input);
+        if (!_currentPair(job)) return;
+        if (incoming == null) {
+          if (_usesQueueCut) await _warmNextForTransition(job, cachedA: true);
+          return;
+        }
+        if (!_intentToPlay || !_transitionPlaying) return;
         final request = 'pipo-normal-${DateTime.now().microsecondsSinceEpoch}';
         _renderRequest = request;
         try {
@@ -155,7 +201,7 @@ extension _DesktopSeamless on PlaybackEngine {
             playedFrom: _entryStartPosition,
           );
           if (plan == null) {
-            _desktopTransition = null;
+            _normalTransition = null;
             return;
           }
           Timeline.instantSync(
@@ -175,7 +221,7 @@ extension _DesktopSeamless on PlaybackEngine {
             localOutgoing: outgoing,
           );
           if (bridge == null) {
-            if (_currentPair(job)) _desktopTransition = null;
+            if (_currentPair(job)) _normalTransition = null;
             return;
           }
           if (!_currentPair(job)) {
@@ -194,8 +240,8 @@ extension _DesktopSeamless on PlaybackEngine {
         return;
       }
       job.ready = null;
-      if (Platform.isWindows) {
-        await _commitWindowsTransition(job, bridge);
+      if (_usesQueueCut) {
+        await _commitQueueTransition(job, bridge);
       } else {
         await _commitMacTransition(job, bridge);
       }

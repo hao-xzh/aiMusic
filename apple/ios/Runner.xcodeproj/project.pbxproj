@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		2D299AC5B08A06C01F0F32BB /* PipoChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48D4988760F5675F5BEB8C60 /* PipoChannels.swift */; };
+		71259A710CD443ED9F08A7CC /* PipoSeamless.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
@@ -50,6 +51,7 @@
 		331C8081294A63A400263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = AppFrameworkInfo.plist; path = Flutter/AppFrameworkInfo.plist; sourceTree = "<group>"; };
 		48D4988760F5675F5BEB8C60 /* PipoChannels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PipoChannels.swift; path = ../darwin/PipoChannels.swift; sourceTree = "<group>"; };
+		9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PipoSeamless.swift; path = ../darwin/PipoSeamless.swift; sourceTree = "<group>"; };
 		4A08FE489DBC545231F137A6 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		640AD7C5DA4064E5CAE11FB1 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
 		67E1CF9A9B529758E7DC05D2 /* Pods_RunnerTests.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_RunnerTests.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -126,6 +128,7 @@
 				97C146EF1CF9000F007C117D /* Products */,
 				331C8082294A63A400263BE5 /* RunnerTests */,
 				48D4988760F5675F5BEB8C60 /* PipoChannels.swift */,
+				9A1B8ED5C1414BD0B34DB83F /* PipoSeamless.swift */,
 				F3CB8EC5FF7C73202FBE7FA3 /* Pods */,
 				43C6B1DDF113A7503709CF93 /* Frameworks */,
 				D26E740781EE87A5669F1436 /* PipoHDR.swift */,
@@ -386,6 +389,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				2D299AC5B08A06C01F0F32BB /* PipoChannels.swift in Sources */,
+				71259A710CD443ED9F08A7CC /* PipoSeamless.swift in Sources */,
 				C4328FB5A8176D6ECFBFE48F /* PipoHDR.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

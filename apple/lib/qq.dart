@@ -284,7 +284,7 @@ abstract final class Qq {
     return _tracks(result['body']['item_song']);
   }
 
-  static Future<String> resolve(Track t) async {
+  static Future<ResolvedAudio> resolve(Track t) async {
     if (_id.isEmpty) throw StateError('请先登录 QQ 音乐');
     final mid = t.extra['mediaFileId'] ?? t.id;
     for (final format in [
@@ -307,7 +307,11 @@ abstract final class Qq {
       final root =
           (response['sip'] as List?)?.whereType<String>().firstOrNull ??
           'https://dl.stream.qqmusic.qq.com/';
-      return Uri.parse(root).replace(scheme: 'https').resolve(path).toString();
+      return (
+        url: Uri.parse(root).replace(scheme: 'https').resolve(path).toString(),
+        dolby: false,
+        fileType: format.$2.substring(1),
+      );
     }
     throw StateError('QQ 音乐未返回可播放链接');
   }
