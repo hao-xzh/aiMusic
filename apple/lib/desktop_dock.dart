@@ -239,6 +239,7 @@ class DesktopDock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final info = _identity(context);
+    final landscape = phoneLandscape(context);
     final transport = Row(
       mainAxisSize: MainAxisSize.min,
       spacing: 3,
@@ -248,7 +249,7 @@ class DesktopDock extends StatelessWidget {
           app.previous,
           color: ink,
           glyph: _Glyph.previous,
-          size: 36,
+          size: landscape ? 44 : 36,
           glyphSize: 23,
         ),
         DecoratedBox(
@@ -256,17 +257,18 @@ class DesktopDock extends StatelessWidget {
           child: _playButton(
             app,
             const Color(0xff131418),
-            size: 38,
+            size: landscape ? 44 : 38,
             glyphSize: 25,
             animateGlyph: true,
           ),
         ),
-        _nextButton(app, ink, size: 36, glyphSize: 23),
+        _nextButton(app, ink, size: landscape ? 44 : 36, glyphSize: 23),
       ],
     );
-    final progress = _ElasticProgress(
+    Widget progress({bool showTimes = true}) => _ElasticProgress(
       app: app,
       color: ink,
+      showTimes: showTimes,
       lyricAt: lyricAt,
       key: ValueKey((track.key, app.clock)),
     );
@@ -303,48 +305,86 @@ class DesktopDock extends StatelessWidget {
       child: ColoredBox(color: Color(0x24ffffff)),
     );
     if (phoneLayout(context)) {
+      final queue = _QueueHandle(app, dock: context, child: actions.last);
       return SizedBox(
         height: phoneBarHeight(context),
         child: Padding(
           padding: _phoneGlassInset,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              DesktopGlass.dock(joined: app.page == PageId.queue),
-              Material(
-                type: MaterialType.transparency,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 9),
-                  child: Row(
-                    children: [
-                      Expanded(child: info),
-                      transport,
-                      rule,
-                      _QueueHandle(app, dock: context, child: actions.last),
-                    ],
+          child: LayoutBuilder(
+            builder: (context, box) {
+              // Keep the actual glass as the queue anchor. Spend the space
+              // freed by the rail on a real seek control, as on the Mac.
+              final full = landscape && box.maxWidth >= 624;
+              final lyrics = landscape && box.maxWidth >= 396;
+              final row = Row(
+                spacing: full
+                    ? 6
+                    : landscape
+                    ? 3
+                    : 0,
+                children: [
+                  if (landscape)
+                    SizedBox(
+                      width: full
+                          ? (box.maxWidth * .265).clamp(164.0, 286.0)
+                          : (box.maxWidth * .25).clamp(88.0, 148.0),
+                      child: info,
+                    )
+                  else
+                    Expanded(child: info),
+                  if (full) rule,
+                  transport,
+                  if (landscape)
+                    Expanded(
+                      child: _phoneSeekTarget(progress(showTimes: full)),
+                    ),
+                  rule,
+                  if (lyrics) actions.first,
+                  queue,
+                ],
+              );
+              return Stack(
+                fit: StackFit.expand,
+                clipBehavior: Clip.none,
+                children: [
+                  DesktopGlass.dock(joined: app.page == PageId.queue),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      child: landscape && box.maxWidth < 352
+                          ? SingleChildScrollView(
+                              primary: false,
+                              scrollDirection: Axis.horizontal,
+                              clipBehavior: Clip.none,
+                              child: SizedBox(width: 334, child: row),
+                            )
+                          : row,
+                    ),
                   ),
-                ),
-              ),
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 0,
-                height: 2,
-                child: ValueListenableBuilder<int>(
-                  valueListenable: TickerMode.valuesOf(context).enabled
-                      ? app.clock
-                      : AlwaysStoppedAnimation(app.clock.value),
-                  builder: (_, position, _) => LinearProgressIndicator(
-                    value: app.durationMs <= 0
-                        ? 0
-                        : (position / app.durationMs).clamp(0.0, 1.0),
-                    color: ink,
-                    backgroundColor: Colors.transparent,
-                    borderRadius: BorderRadius.circular(1),
-                  ),
-                ),
-              ),
-            ],
+                  if (!landscape)
+                    Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: 0,
+                      height: 2,
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: TickerMode.valuesOf(context).enabled
+                            ? app.clock
+                            : AlwaysStoppedAnimation(app.clock.value),
+                        builder: (_, position, _) => LinearProgressIndicator(
+                          value: app.durationMs <= 0
+                              ? 0
+                              : (position / app.durationMs).clamp(0.0, 1.0),
+                          color: ink,
+                          backgroundColor: Colors.transparent,
+                          borderRadius: BorderRadius.circular(1),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
       );
@@ -370,7 +410,7 @@ class DesktopDock extends StatelessWidget {
               SizedBox(width: (width * .253).clamp(188.0, 286.0), child: info),
             rule,
             transport,
-            if (!stacked) Expanded(child: progress),
+            if (!stacked) Expanded(child: progress()),
             rule,
             commands,
           ],
@@ -405,7 +445,7 @@ class DesktopDock extends StatelessWidget {
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 5,
                                       ),
-                                      child: Center(child: progress),
+                                      child: Center(child: progress()),
                                     ),
                                   ),
                                   Expanded(child: Center(child: row)),

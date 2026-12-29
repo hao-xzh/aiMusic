@@ -58,7 +58,7 @@ class _RecordShelfState extends State<_RecordShelf>
   }
 
   final _spines = <int, Widget>{};
-  double? _cachedWidth;
+  double? _cachedWidth, _cachedSpine;
   late int _index = _selectionIndex();
   late bool _closed = widget.selected.isEmpty;
   late double _from = _index.toDouble();
@@ -276,8 +276,14 @@ class _RecordShelfState extends State<_RecordShelf>
       child: LayoutBuilder(
         builder: (context, limits) {
           final width = limits.maxWidth;
-          final height = limits.maxHeight;
           final phone = phoneLayout(context);
+          final landscape = phone && phoneLandscape(context);
+          final inline = landscape && width >= 336;
+          // The normal strip fills its viewport. If a system overlay leaves
+          // less than one case and its controls, keep both reachable.
+          final height = landscape
+              ? math.max(inline ? 124.0 : 166.0, limits.maxHeight)
+              : limits.maxHeight;
           if (phone && _touch == null) {
             _touch = DiscScrollMotion();
             _scroll.addListener(_sampleGlide);
@@ -294,26 +300,63 @@ class _RecordShelfState extends State<_RecordShelf>
           }
           final compact = height < 460;
           if (phone && height < 110) return const SizedBox.shrink();
-          final rulerSpace = widget.groups.length > 1
+          final rulerSpace = !inline && widget.groups.length > 1
               ? (compact ? 42.0 : 48.0)
               : 0.0;
           final caption = compact ? 53.0 : 72.0;
           final space = math.max(1.0, height - rulerSpace - caption);
           final bottom = math.min(
             math.min(space * .945, 600.0),
-            width * (phone ? .69 : .55) / _JewelCase.ratio,
+            width * (phone && !landscape ? .69 : .55) / _JewelCase.ratio,
           );
           final jacket = bottom * _JewelCase.ratio;
-          final spine = phone
+          final spine = landscape
+              ? math.min(bottom * .24, (bottom * .095).clamp(23.0, 42.0))
+              : phone
               ? (bottom * .105).clamp(23.0, 36.0)
               : (bottom * .084).clamp(32.0, 52.0);
           final pitch = spine + (spine * .136).clamp(3.5, 7.0);
           final items = widget.groups;
           // Flat spines keep their elements and decoded thumbnails in motion.
-          if (_cachedWidth != jacket) {
+          if (_cachedWidth != jacket || _cachedSpine != spine) {
             _spines.clear();
             _cachedWidth = jacket;
+            _cachedSpine = spine;
           }
+          final label = _closed || !widget.active
+              ? null
+              : AnimatedBuilder(
+                  animation: _turn,
+                  child: _RecordCaption(
+                    group: items[_index],
+                    compact: compact,
+                    playing: widget.playingKey == items[_index].key,
+                    onOpen: _openSelection,
+                    onPlay: () => widget.onPlay(items[_index]),
+                    onClose: () => _choose(_index, close: true),
+                  ),
+                  builder: (_, child) => IgnorePointer(
+                    ignoring: !_turn.isCompleted,
+                    child: Opacity(
+                      alwaysIncludeSemantics: true,
+                      opacity: const Interval(
+                        .50,
+                        1,
+                        curve: Curves.easeOut,
+                      ).transform(_turn.value),
+                      child: child,
+                    ),
+                  ),
+                );
+          late final ruler = DiscRuler(
+            count: items.length,
+            index: _index,
+            readPosition: () => _position,
+            motion: _motion,
+            onSelect: _choose,
+            onScrub: _scrub,
+            onRelease: _snapBrowse,
+          );
           final shelf = Listener(
             behavior: HitTestBehavior.opaque,
             onPointerSignal: (event) {
@@ -464,60 +507,58 @@ class _RecordShelfState extends State<_RecordShelf>
                     },
                   ),
                 ),
-                SizedBox(
-                  height: caption,
-                  width: phone
-                      ? width * .83
-                      : math.min(width, math.max(285.0, jacket * .89)),
-                  child: _closed || !widget.active
-                      ? null
-                      : AnimatedBuilder(
-                          animation: _turn,
-                          child: _RecordCaption(
-                            group: items[_index],
-                            compact: compact,
-                            playing: widget.playingKey == items[_index].key,
-                            onOpen: _openSelection,
-                            onPlay: () => widget.onPlay(items[_index]),
-                            onClose: () => _choose(_index, close: true),
+                if (inline) ...[
+                  const Spacer(),
+                  SizedBox(
+                    height: caption,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(horizontal: width * .03),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          SizedBox(
+                            width: items.length == 1
+                                ? math.min(width * .90, 360.0)
+                                : (width * .45).clamp(200.0, 356.0),
+                            child: label,
                           ),
-                          builder: (_, child) => IgnorePointer(
-                            ignoring: !_turn.isCompleted,
-                            child: Opacity(
-                              alwaysIncludeSemantics: true,
-                              opacity: const Interval(
-                                .50,
-                                1,
-                                curve: Curves.easeOut,
-                              ).transform(_turn.value),
-                              child: child,
-                            ),
-                          ),
-                        ),
-                ),
-                if (phone) const Spacer(),
-                if (items.length > 1)
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      width * .03,
-                      compact ? 1 : 6,
-                      width * .03,
-                      0,
-                    ),
-                    child: DiscRuler(
-                      count: items.length,
-                      index: _index,
-                      readPosition: () => _position,
-                      motion: _motion,
-                      onSelect: _choose,
-                      onScrub: _scrub,
-                      onRelease: _snapBrowse,
+                          if (items.length > 1) ...[
+                            const SizedBox(width: 14),
+                            Expanded(child: ruler),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
+                ] else ...[
+                  SizedBox(
+                    height: caption,
+                    width: phone
+                        ? width * .83
+                        : math.min(width, math.max(285.0, jacket * .89)),
+                    child: label,
+                  ),
+                  if (phone) const Spacer(),
+                  if (items.length > 1)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        width * .03,
+                        compact ? 1 : 6,
+                        width * .03,
+                        0,
+                      ),
+                      child: ruler,
+                    ),
+                ],
               ],
             ),
           );
-          if (!phone || items.length < 2) return shelf;
+          final strip = height > limits.maxHeight
+              ? SingleChildScrollView(
+                  child: SizedBox(height: height, child: shelf),
+                )
+              : shelf;
+          if (!phone || items.length < 2) return strip;
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
             onHorizontalDragStart: (_) {
@@ -536,7 +577,7 @@ class _RecordShelfState extends State<_RecordShelf>
             onHorizontalDragEnd: (event) =>
                 _fling(event.primaryVelocity ?? 0, pitch),
             onHorizontalDragCancel: _snapBrowse,
-            child: shelf,
+            child: strip,
           );
         },
       ),
@@ -779,11 +820,37 @@ class _RecordCaption extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final phone = phoneLayout(context);
+    final landscape = phone && phoneLandscape(context);
     final title = group.lead.name;
-    final button = compact ? 35.0 : 43.0;
+    final button = landscape
+        ? 42.0
+        : compact
+        ? 35.0
+        : 43.0;
+    final metadata = Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: phone && !landscape
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.center,
+      children: [
+        Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: discSerif.copyWith(
+            fontSize: compact ? 16 : 22,
+            height: 1.15,
+            fontWeight: FontWeight.w700,
+            color: _shelfWhite,
+          ),
+        ),
+        SizedBox(height: compact ? 2 : 4),
+        _playlistMeta(group),
+      ],
+    );
     return Row(
       children: [
-        if (!phone)
+        if (!phone || landscape)
           SizedBox.square(
             dimension: button,
             child: _toolbarButton(
@@ -802,27 +869,17 @@ class _RecordCaption extends StatelessWidget {
                 behavior: HitTestBehavior.opaque,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: phone
-                        ? CrossAxisAlignment.start
-                        : CrossAxisAlignment.center,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: discSerif.copyWith(
-                          fontSize: compact ? 16 : 22,
-                          height: 1.15,
-                          fontWeight: FontWeight.w700,
-                          color: _shelfWhite,
-                        ),
-                      ),
-                      SizedBox(height: compact ? 2 : 4),
-                      _playlistMeta(group),
-                    ],
-                  ),
+                  child: landscape
+                      ? LayoutBuilder(
+                          builder: (_, bounds) => FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: SizedBox(
+                              width: bounds.maxWidth,
+                              child: metadata,
+                            ),
+                          ),
+                        )
+                      : metadata,
                 ),
               ),
             ),

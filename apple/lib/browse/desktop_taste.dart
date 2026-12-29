@@ -38,15 +38,20 @@ class _DesktopTastePage extends StatelessWidget {
           child: LayoutBuilder(
             builder: (context, size) {
               final width = size.maxWidth;
-              final gutter = (width * 85 / 1258).clamp(20.0, 96.0).toDouble();
+              final landscape = phoneLandscape(context);
+              final gutter = landscape
+                  ? (width * .04).clamp(16.0, 32.0)
+                  : (width * 85 / 1258).clamp(20.0, 96.0).toDouble();
               final split =
-                  width >= 940 &&
+                  width >= (landscape ? 550 : 940) &&
                   MediaQuery.textScalerOf(context).scale(10) <= 13;
-              final gap = (width * 72 / 1258).clamp(36.0, 80.0).toDouble();
+              final gap = landscape
+                  ? gutter
+                  : (width * 72 / 1258).clamp(36.0, 80.0).toDouble();
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _hero(width, gutter),
+                  _hero(width, gutter, landscape: landscape),
                   Padding(
                     padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 42),
                     child: Column(
@@ -59,10 +64,10 @@ class _DesktopTastePage extends StatelessWidget {
                             genres.isEmpty ? null : _genres(),
                             artists.isEmpty ? null : _artists(),
                           ),
-                          const SizedBox(height: 50),
+                          SizedBox(height: landscape ? 28 : 50),
                         ],
                         _columns(split, gap, _preferences(), _activity()),
-                        const SizedBox(height: 50),
+                        SizedBox(height: landscape ? 28 : 50),
                         const _DesktopTasteText(
                           'Pipo 会优先满足你当下的点歌要求，再参考以上偏好选歌',
                           size: 12,
@@ -80,7 +85,7 @@ class _DesktopTastePage extends StatelessWidget {
     ),
   );
 
-  Widget _hero(double width, double gutter) {
+  Widget _hero(double width, double gutter, {required bool landscape}) {
     final rawSummary = profile['summary'];
     final summary = rawSummary is String ? rawSummary.trim() : '';
     final rawMoods = profile['moods'];
@@ -89,7 +94,7 @@ class _DesktopTastePage extends StatelessWidget {
         : const <String>[];
     final scale = width / DesktopScene.taste.width;
     final artHeight = DesktopScene.taste.height * scale;
-    final wide = width >= 800;
+    final wide = width >= (landscape ? 460 : 800);
     const artwork = ExcludeSemantics(
       child: DesktopArtwork(
         DesktopScene.taste,
@@ -118,24 +123,27 @@ class _DesktopTastePage extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 18),
+        SizedBox(height: landscape ? 9 : 18),
         Semantics(
           header: true,
           child: Text(
             summary.isEmpty ? '暂无口味画像' : summary,
             style: DesktopPalette.heading(
-              (width * 49 / 1258).clamp(28.0, 49.0).toDouble(),
+              (width * 49 / 1258)
+                  .clamp(landscape ? 23.0 : 28.0, 49.0)
+                  .toDouble(),
             ).copyWith(height: 1.29, letterSpacing: .65),
           ),
         ),
-        const SizedBox(height: 19),
+        SizedBox(height: landscape ? 10 : 19),
         const _DesktopTasteText('根据你的对话、喜欢的歌曲和播放记录持续更新', size: 15),
-        if (moods.isNotEmpty) ...[const SizedBox(height: 23), _chips(moods)],
-        const SizedBox(height: 14),
+        if (moods.isNotEmpty) ...[
+          SizedBox(height: landscape ? 12 : 23),
+          _chips(moods),
+        ],
+        SizedBox(height: landscape ? 8 : 14),
         _DesktopTasteText(
-          profile.isEmpty
-              ? '你的偏好和最近的播放记录可在下方查看'
-              : _tasteBasis(profile),
+          profile.isEmpty ? '你的偏好和最近的播放记录可在下方查看' : _tasteBasis(profile),
         ),
       ],
     );
@@ -158,7 +166,8 @@ class _DesktopTastePage extends StatelessWidget {
         Positioned(
           left: 0,
           right: 0,
-          bottom: -34 * scale,
+          top: landscape ? 0 : null,
+          bottom: landscape ? null : -34 * scale,
           height: artHeight,
           child: artwork,
         ),
@@ -167,10 +176,13 @@ class _DesktopTastePage extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.only(
               left: gutter,
-              top: width * 57 / 1258,
-              bottom: 36,
+              top: landscape ? 16 : width * 57 / 1258,
+              bottom: landscape ? 20 : 36,
             ),
-            child: SizedBox(width: width * .44 - gutter, child: copy),
+            child: SizedBox(
+              width: width * (landscape ? .50 : .44) - gutter,
+              child: copy,
+            ),
           ),
         ),
       ],

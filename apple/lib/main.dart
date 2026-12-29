@@ -13,7 +13,8 @@ import 'browse.dart';
 import 'core.dart';
 import 'desktop_hint.dart';
 import 'entry.dart';
-import 'desktop_disc.dart' show desktopRailWidth, desktopTitleInset;
+import 'desktop_disc.dart'
+    show desktopRailWidth, desktopTitleInset, phoneRailInset;
 import 'desktop_film.dart';
 import 'listening.dart';
 import 'player.dart';
@@ -25,7 +26,7 @@ part 'desktop_bar.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (Platform.isAndroid && sharedDesktopStyle) {
+  if (Platform.isAndroid && isPhoneDevice) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
   final app = AppState();
@@ -102,6 +103,12 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     supportedLocales: const [Locale('zh', 'CN')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
     scrollBehavior: const MaterialScrollBehavior().copyWith(
+      // Use one fling and edge response for the phone lists. The CD wall,
+      // player and lyric canvas own their direct-manipulation gestures.
+      physics: phoneLayout(context)
+          ? const ClampingScrollPhysics(parent: RangeMaintainingScrollPhysics())
+          : null,
+      overscroll: phoneLayout(context) ? false : null,
       dragDevices: {
         PointerDeviceKind.mouse,
         PointerDeviceKind.touch,
@@ -760,6 +767,7 @@ class _Scene extends StatelessWidget {
         ),
       );
     } else if (phone && (tabs || page == PageId.chat)) {
+      final rail = phoneRailInset(context);
       final footer = _PhoneFooter(app, page);
       if (page == PageId.home) {
         content = Stack(
@@ -784,6 +792,32 @@ class _Scene extends StatelessWidget {
           ),
         );
       }
+      // Keep the same scene, scroll positions, text fields and dock key when
+      // rotating. Only the wall paints underneath the translucent side rail.
+      if (page != PageId.home) {
+        content = SafeArea(
+          left: rail > 0,
+          top: false,
+          right: false,
+          bottom: false,
+          minimum: EdgeInsets.only(left: rail),
+          child: content,
+        );
+      }
+      content = Stack(
+        fit: StackFit.expand,
+        children: [
+          content,
+          if (rail > 0)
+            Positioned(
+              left: 0,
+              width: rail,
+              top: 0,
+              bottom: 0,
+              child: _DesktopRail(app, page, phone: true),
+            ),
+        ],
+      );
     } else if (tabs) {
       final bottom = Column(
         mainAxisSize: MainAxisSize.min,
@@ -938,7 +972,7 @@ class _BackEdge extends StatefulWidget {
   State<_BackEdge> createState() => _BackEdgeState();
 }
 
-class _BackEdgeState extends State<_BackEdge> {
+class _BackEdgeState extends State<_BackEdge> with _RouteDragViewport {
   double distance = 0;
   @override
   Widget build(BuildContext context) {
@@ -954,14 +988,18 @@ class _BackEdgeState extends State<_BackEdge> {
               recognizer
                 ..dragStartBehavior = DragStartBehavior.down
                 ..onStart = (_) {
+                  _dragRoute = route;
                   distance = 0;
                   route.startDrag();
                 }
                 ..onUpdate = (details) {
+                  if (_dragRoute != route) return;
                   distance = (distance + details.delta.dx).clamp(0.0, width);
                   route.drag(distance / width);
                 }
                 ..onEnd = (details) {
+                  if (_dragRoute != route) return;
+                  _dragRoute = null;
                   final speed = details.primaryVelocity ?? 0;
                   route.release(
                     speed >= -850 &&
@@ -969,7 +1007,7 @@ class _BackEdgeState extends State<_BackEdge> {
                             distance >= 24 && speed > 850),
                   );
                 }
-                ..onCancel = () => route.release(false);
+                ..onCancel = _cancelDrag;
             },
           ),
       },

@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:cookie_jar/cookie_jar.dart' show CookieJar;
+import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -57,11 +58,14 @@ abstract final class Qq {
   static bool get loginConfigured =>
       _AuthorizeState._hasQq || _AuthorizeState._hasWechat;
 
-  static Future<bool> login(BuildContext context) async =>
-      await Navigator.of(
-        context,
-      ).push<bool>(MaterialPageRoute(builder: (_) => const _Authorize())) ??
-      false;
+  static Future<bool> login(BuildContext context) async {
+    Widget authorize(BuildContext context) => const _Authorize();
+    // Keep the same edge swipe and reverse transition on both phones.
+    final route = phoneLayout(context)
+        ? CupertinoPageRoute<bool>(builder: authorize)
+        : MaterialPageRoute<bool>(builder: authorize);
+    return await Navigator.of(context).push<bool>(route) ?? false;
+  }
 
   static Future<void> logout() async {
     ++_generation;
@@ -759,7 +763,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
           ? '无法在这台 Mac 上安全保存登录状态，请重试'
           : defaultTargetPlatform == TargetPlatform.windows
           ? '无法保存 QQ 音乐登录状态，请检查 Windows 凭据管理器后重试'
-          : defaultTargetPlatform == TargetPlatform.android
+          : isPhoneDevice
           ? '无法在此设备保存 QQ 音乐登录状态，请重试'
           : '无法保存 QQ 音乐登录状态，请检查系统钥匙串后重试';
       setState(() => _saving = true);
@@ -831,19 +835,33 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
   }
 
   Widget _body(BuildContext context, BoxConstraints bounds) {
+    final landscape = phoneLandscape(context);
+    final split = landscape && bounds.maxWidth >= 460;
     final scan = _scan;
     if (scan != null) {
       final png = scan.image;
+      // Keep the complete white margin in view above the home indicator.
+      final side = split
+          ? min(
+              bounds.maxHeight - 34,
+              (bounds.maxWidth - 72) / 2,
+            ).clamp(168.0, 224.0)
+          : 224.0;
       return SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+        padding: EdgeInsets.symmetric(
+          horizontal: landscape ? 12 : 20,
+          vertical: landscape ? 8 : 12,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            _methodPicker(),
-            const SizedBox(height: 16),
+            if (!split) ...[
+              _methodPicker(),
+              SizedBox(height: landscape ? 6 : 16),
+            ],
             LoginQrPanel(
-              // Match the native 200 dp QR before adding its white margin.
-              imageWidth: 224,
+              sideHeader: split ? _methodPicker() : null,
+              imageWidth: side,
               image: png == null
                   ? null
                   : ColoredBox(
@@ -874,13 +892,7 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
       mainAxisSize: MainAxisSize.min,
       children: [
         _methodPicker(),
-        SizedBox(
-          height:
-              _phone &&
-                  MediaQuery.orientationOf(context) == Orientation.landscape
-              ? 8
-              : 20,
-        ),
+        SizedBox(height: landscape ? 8 : 20),
         if (error != null)
           Text(
             error!,
@@ -894,11 +906,14 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
           ),
       ],
     );
-    return Column(
+    return Flex(
+      direction: split ? Axis.horizontal : Axis.vertical,
       children: [
         if (_phone)
           ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: bounds.maxHeight * .5),
+            constraints: split
+                ? BoxConstraints(maxWidth: bounds.maxWidth * .36)
+                : BoxConstraints(maxHeight: bounds.maxHeight * .5),
             child: SingleChildScrollView(child: controls),
           )
         else
@@ -927,6 +942,17 @@ class _AuthorizeState extends State<_Authorize> with WidgetsBindingObserver {
     child: Scaffold(
       backgroundColor: DesktopPalette.background,
       appBar: AppBar(
+        toolbarHeight: phoneLandscape(context) ? 48 : null,
+        centerTitle: phoneLayout(context) ? false : null,
+        leading: phoneLayout(context)
+            ? IconButton(
+                tooltip: '返回',
+                onPressed: _saving
+                    ? null
+                    : () => Navigator.of(context).maybePop(),
+                icon: const Icon(Icons.arrow_back_rounded),
+              )
+            : null,
         backgroundColor: DesktopPalette.background,
         foregroundColor: DesktopPalette.paper,
         titleTextStyle: DesktopPalette.heading(23),

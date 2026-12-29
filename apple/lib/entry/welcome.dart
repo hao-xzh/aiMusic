@@ -323,12 +323,21 @@ class _DesktopWelcome extends StatelessWidget {
         final safe = phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
         final w = view.maxWidth - safe.horizontal;
         final h = view.maxHeight - safe.vertical;
-        final portrait = phone && (w <= h || w < 520);
+        final landscape = phoneLandscape(context) && w >= 440;
+        final portrait = phone && !landscape;
         final short = h < 650;
-        final inset = (w / 12).clamp(phone ? 20.0 : 32.0, 140.0);
+        final inset = landscape
+            ? (w * .05).clamp(16.0, 44.0)
+            : (w / 12).clamp(phone ? 20.0 : 32.0, 140.0);
         final compact = w < 880 || short;
-        final artWidth = math.min(w, h * (phone ? 1.5 : 1.72));
-        final copyWidth = math.min(w - artWidth * .52 - inset, 540.0);
+        // Leave the animated sail at x=581/1320 outside the action column.
+        final artWidth = landscape
+            ? math.min(h * 1.5, (w - inset - 244) / .57)
+            : math.min(w, h * (phone ? 1.5 : 1.72));
+        final copyWidth = math.min(
+          w - artWidth * (landscape ? .57 : .52) - inset,
+          540.0,
+        );
         final title = portrait
             ? math.min(w * .126, h * .073).clamp(30.0, 60.0)
             : math.min((w * .056).clamp(33.0, 76.0), h * .095);
@@ -475,12 +484,13 @@ class _DesktopWelcome extends StatelessWidget {
             ),
           );
         }
+        final edge = landscape ? 8.0 : 22.0;
         return Stack(
           fit: StackFit.expand,
           children: [
             Positioned(
               right: safe.right,
-              bottom: 0,
+              bottom: safe.bottom,
               width: artWidth,
               height: artWidth / 1.5,
               child: const DesktopArtwork(DesktopScene.welcome),
@@ -488,13 +498,15 @@ class _DesktopWelcome extends StatelessWidget {
             SingleChildScrollView(
               padding: EdgeInsets.only(
                 left: inset + safe.left,
-                top: safe.top,
-                bottom: 22 + safe.bottom,
+                top: safe.top + (landscape ? edge : 0),
+                bottom: edge + safe.bottom,
               ),
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: math.max(0, h - 22)),
+                  constraints: BoxConstraints(
+                    minHeight: math.max(0, h - (landscape ? 2 * edge : edge)),
+                  ),
                   child: SizedBox(
                     width: copyWidth,
                     child: Align(

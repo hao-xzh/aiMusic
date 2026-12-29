@@ -102,21 +102,24 @@ class _ElasticProgress extends StatefulWidget {
     required this.app,
     required this.lyricAt,
     required this.color,
+    this.showTimes = true,
   });
 
   final Pipo app;
   final String Function(int) lyricAt;
   final Color color;
+  final bool showTimes;
 
   @override
   State<_ElasticProgress> createState() => _ElasticProgressState();
 }
 
 class _ElasticProgressState extends State<_ElasticProgress>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final _cord = _ProgressCord(this);
   late ({String? track, int index, bool room}) _timeline;
   int? _pointer;
+  bool _watchingMetrics = false;
   double? _hover, _drag;
   ({int target, Object request})? _seeking;
   double _grabY = 0, _springAnchor = 0;
@@ -155,8 +158,23 @@ class _ElasticProgressState extends State<_ElasticProgress>
     });
   }
 
-  void _resetDrag() {
+  @override
+  void didChangeMetrics() {
+    // A pointer from the old orientation belongs to a different seek rail.
+    // Leave committed seeks alone while the audio engine acknowledges them.
+    if (_pointer != null && mounted) setState(_resetDrag);
+  }
+
+  void _releasePointer() {
+    if (_watchingMetrics) {
+      WidgetsBinding.instance.removeObserver(this);
+      _watchingMetrics = false;
+    }
     _pointer = null;
+  }
+
+  void _resetDrag() {
+    _releasePointer();
     _drag = null;
     _seeking = null;
     _cord.reset();
@@ -175,7 +193,7 @@ class _ElasticProgressState extends State<_ElasticProgress>
     final fraction = _fractionAt(local.dx, width);
     final pull = reduceMotion ? 0.0 : local.dy - _grabY;
     setState(() {
-      _pointer = null;
+      _releasePointer();
       _drag = null;
       _hover =
           event.kind != PointerDeviceKind.touch &&
@@ -215,6 +233,7 @@ class _ElasticProgressState extends State<_ElasticProgress>
 
   @override
   void dispose() {
+    _releasePointer();
     widget.app.removeListener(_timelineChanged);
     _cord.dispose();
     super.dispose();
@@ -238,8 +257,10 @@ class _ElasticProgressState extends State<_ElasticProgress>
           final preview = (progress * duration).round();
           return Row(
             children: [
-              _time(preview, duration),
-              const SizedBox(width: 10),
+              if (widget.showTimes) ...[
+                _time(preview, duration),
+                const SizedBox(width: 10),
+              ],
               Expanded(
                 child: Semantics(
                   container: true,
@@ -283,8 +304,10 @@ class _ElasticProgressState extends State<_ElasticProgress>
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
-              _time(duration - preview, duration, remaining: true),
+              if (widget.showTimes) ...[
+                const SizedBox(width: 10),
+                _time(duration - preview, duration, remaining: true),
+              ],
             ],
           );
         },
@@ -335,6 +358,10 @@ class _ElasticProgressState extends State<_ElasticProgress>
                 setState(() {
                   _resetDrag();
                   _pointer = event.pointer;
+                  if (isPhoneDevice) {
+                    _watchingMetrics = true;
+                    WidgetsBinding.instance.addObserver(this);
+                  }
                   _grabY = event.localPosition.dy;
                   _drag = _fractionAt(event.localPosition.dx, width);
                 });

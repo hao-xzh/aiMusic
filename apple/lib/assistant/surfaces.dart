@@ -431,39 +431,55 @@ class _AssistantPageState extends State<AssistantPage>
   Widget _conversation(BuildContext context, {bool compact = false}) {
     final desktop = isDesktop;
     final phone = widget.phone;
+    final landscape = phone && phoneLandscape(context);
     final empty = _owner.hydrated && _owner.messages.isEmpty && !_owner.pending;
     final centered = (desktop || phone) && empty;
     final notice = _owner.live.notice != null || _owner.notice != null;
     // The outer Scaffold already deducted the keyboard from the body height.
     final keyboard = phone && View.of(context).viewInsets.bottom > 0;
+    final tight = compact || (landscape && keyboard);
 
-    Widget thread({double? phoneHeight}) {
+    Widget thread({BoxConstraints? phoneArea}) {
+      final beside =
+          phoneArea != null &&
+          landscape &&
+          centered &&
+          !keyboard &&
+          phoneArea.maxWidth >= 490;
       final controls = [
-        if (compact && notice) _notices(),
+        if (tight && notice) _notices(),
         _composer(),
         if (centered && !keyboard) ...[
-          if (phone) const SizedBox(height: 14),
+          if (phone) SizedBox(height: landscape ? 8 : 14),
           _suggested(),
         ],
-        if (!compact) SizedBox(height: desktop ? 16 : 8),
+        if (!tight) SizedBox(height: desktop ? 16 : 8),
       ];
-      return Column(
+      return Flex(
+        direction: beside ? Axis.horizontal : Axis.vertical,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (!desktop && !phone) _header(),
           if (!phone && notice) _notices(),
           Flexible(
             fit: centered ? FlexFit.loose : FlexFit.tight,
-            child: _transcript(),
+            child: landscape && keyboard && empty
+                ? const SizedBox.shrink()
+                : _transcript(),
           ),
           if (empty && !centered) _suggested(),
-          if (phoneHeight == null)
+          if (phoneArea == null)
             ...controls
           else
             // Keep the input and voice controls reachable even when a
             // landscape keyboard leaves less room than a notice and a row.
             ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: phoneHeight),
+              constraints: BoxConstraints(
+                maxHeight: phoneArea.maxHeight,
+                maxWidth: beside
+                    ? phoneArea.maxWidth * .68
+                    : phoneArea.maxWidth,
+              ),
               child: SingleChildScrollView(
                 primary: false,
                 reverse: true,
@@ -485,12 +501,11 @@ class _AssistantPageState extends State<AssistantPage>
               ? thread()
               : Column(
                   children: [
-                    if (!compact || !keyboard) _header(),
-                    if (!compact && notice) _notices(),
+                    if (!tight || !keyboard) _header(landscape: landscape),
+                    if (!tight && notice) _notices(),
                     Expanded(
                       child: LayoutBuilder(
-                        builder: (_, area) =>
-                            thread(phoneHeight: area.maxHeight),
+                        builder: (_, area) => thread(phoneArea: area),
                       ),
                     ),
                   ],
@@ -514,7 +529,7 @@ class _AssistantPageState extends State<AssistantPage>
     );
   }
 
-  Widget _header() => Padding(
+  Widget _header({bool landscape = false}) => Padding(
     padding: EdgeInsets.symmetric(horizontal: isDesktop ? 24 : 12),
     child: Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -522,12 +537,17 @@ class _AssistantPageState extends State<AssistantPage>
         if (widget.phone)
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(9, 10, 0, 10),
+              padding: EdgeInsets.fromLTRB(
+                9,
+                landscape ? 4 : 10,
+                0,
+                landscape ? 4 : 10,
+              ),
               child: Text(
                 '音乐助手',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: DesktopPalette.heading(28),
+                style: DesktopPalette.heading(landscape ? 21 : 28),
               ),
             ),
           )
@@ -613,8 +633,19 @@ class _AssistantPageState extends State<AssistantPage>
     return Stack(
       fit: StackFit.expand,
       children: [
-        NotificationListener<ScrollNotification>(
-          onNotification: _movement,
+        NotificationListener<Notification>(
+          onNotification: (notice) {
+            if (notice is ScrollNotification) return _movement(notice);
+            if (notice is ScrollMetricsNotification &&
+                notice.depth == 0 &&
+                widget.phone &&
+                phoneLandscape(context) &&
+                _follow &&
+                notice.metrics.extentAfter > 2) {
+              _followLatest();
+            }
+            return false;
+          },
           child: ListView.builder(
             controller: _scroll,
             keyboardDismissBehavior: widget.phone
@@ -1576,7 +1607,8 @@ class _CallPanelState extends State<_CallPanel>
   @override
   Widget build(BuildContext context) {
     final call = widget.call;
-    return ColoredBox(
+    final landscape = phoneLandscape(context);
+    final panel = ColoredBox(
       color: _callBg,
       child: Center(
         child: ConstrainedBox(
@@ -1586,7 +1618,7 @@ class _CallPanelState extends State<_CallPanel>
             builder: (context, _) => Column(
               children: [
                 SizedBox(
-                  height: 66,
+                  height: landscape ? 48 : 66,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -1606,7 +1638,10 @@ class _CallPanelState extends State<_CallPanel>
                         ),
                       ),
                       IgnorePointer(
-                        child: Column(
+                        child: Flex(
+                          direction: landscape
+                              ? Axis.horizontal
+                              : Axis.vertical,
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             const Text(
@@ -1617,7 +1652,7 @@ class _CallPanelState extends State<_CallPanel>
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
-                            const SizedBox(height: 5),
+                            SizedBox(width: landscape ? 12 : 0, height: 5),
                             Text(
                               _phase(call),
                               style: TextStyle(
@@ -1660,9 +1695,9 @@ class _CallPanelState extends State<_CallPanel>
                       final captions = !call.captions
                           ? const SizedBox()
                           : Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 28,
-                                vertical: 12,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: landscape ? 14 : 28,
+                                vertical: landscape ? 4 : 12,
                               ),
                               child: Center(
                                 child: AnimatedSwitcher(
@@ -1720,9 +1755,9 @@ class _CallPanelState extends State<_CallPanel>
                     ),
                   ),
                 Padding(
-                  padding: const EdgeInsets.symmetric(
+                  padding: EdgeInsets.symmetric(
                     horizontal: 28,
-                    vertical: 14,
+                    vertical: landscape ? 4 : 14,
                   ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -1731,7 +1766,7 @@ class _CallPanelState extends State<_CallPanel>
                         _callControl(
                           Icons.volume_up_rounded,
                           call.speaker ? '免提已开' : '免提已关',
-                          diameter: 56,
+                          diameter: landscape ? 48 : 56,
                           fill: call.speaker
                               ? _callInk
                               : const Color(0x1affffff),
@@ -1741,7 +1776,7 @@ class _CallPanelState extends State<_CallPanel>
                       _callControl(
                         Icons.call_end_rounded,
                         '挂断',
-                        diameter: 72,
+                        diameter: landscape ? 54 : 72,
                         fill: const Color(0xffce695d),
                         action: call.phase == _CallPhase.closing
                             ? null
@@ -1750,7 +1785,7 @@ class _CallPanelState extends State<_CallPanel>
                       _callControl(
                         Icons.closed_caption_rounded,
                         '字幕',
-                        diameter: 56,
+                        diameter: landscape ? 48 : 56,
                         fill: call.captions
                             ? _accent.withValues(alpha: .25)
                             : const Color(0x14ffffff),
@@ -1764,6 +1799,20 @@ class _CallPanelState extends State<_CallPanel>
           ),
         ),
       ),
+    );
+    if (!landscape) return panel;
+    // The keyboard can still be sliding out when the call is connected.
+    // Keep the hang-up control visible while the available height changes.
+    return LayoutBuilder(
+      builder: (_, box) {
+        final minimum = 180 + MediaQuery.textScalerOf(context).scale(36);
+        if (box.maxHeight >= minimum) return panel;
+        return SingleChildScrollView(
+          primary: false,
+          reverse: true,
+          child: SizedBox(height: minimum, child: panel),
+        );
+      },
     );
   }
 

@@ -40,6 +40,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   final _wallFocus = FocusNode(debugLabel: '推荐 CD 盒墙');
   final _homeStage = GlobalKey();
   final _caseAnchor = GlobalKey();
+  late final _sleeves = <int, GlobalKey>{};
   final _moreAnchor = GlobalKey();
   bool _showingMenu = false;
   final _wallPointers = <int>{};
@@ -49,6 +50,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     duration: const Duration(milliseconds: 405),
   );
   _ExtractedDisc? _extracted;
+  PhoneViewport? _viewport;
   int? _openingIndex;
   _WallGrid? _latestGrid;
   bool _phone = false;
@@ -84,6 +86,16 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _phone = phoneLayout(context);
+    if (_phone) {
+      final next = phoneViewportOf(context);
+      if (_extracted != null && _viewport != next) {
+        // Drop the old projected plane before this frame lays out the wall.
+        // Complete the wait without cancelling the selected track's push.
+        _extracted = null;
+        _extract.stop(canceled: false);
+      }
+      _viewport = next;
+    }
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
     _updateTicker();
   }
@@ -177,6 +189,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         _hasWall = _canFillWall(next);
         _liftOrder.clear();
         _caseFaces.clear();
+        if (_phone) _sleeves.clear();
         _hover.value = null;
         _focus = null;
         _hero = null;
@@ -311,48 +324,70 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     }
   }
 
-  Future<void> _pullFromCase(Track track) async {
+  Rect _wallViewport(Size size) {
+    if (!_phone || !phoneLandscape(context)) return Offset.zero & size;
+    final safe = MediaQuery.paddingOf(context);
+    return Rect.fromLTRB(
+      phoneRailInset(context),
+      safe.top,
+      size.width - safe.right,
+      size.height - phoneFooterHeight(context, app),
+    );
+  }
+
+  _ExtractedDisc? _discFromCase(Track track, Animation<double> motion) {
     final box = _caseAnchor.currentContext?.findRenderObject();
     final stage = _homeStage.currentContext?.findRenderObject();
     if (box is! RenderBox ||
         stage is! RenderBox ||
         !box.attached ||
         !stage.attached ||
+        !box.hasSize ||
+        !stage.hasSize ||
         box.size.isEmpty ||
         stage.size.isEmpty) {
-      return;
+      return null;
     }
     final plane = box.getTransformTo(stage);
     final size = box.size;
+    final view = _wallViewport(stage.size);
+    if (view.isEmpty) return null;
     final center = MatrixUtils.transformPoint(plane, size.center(Offset.zero));
-    final right = center.dx < stage.size.width * .58;
+    final right = center.dx < view.left + view.width * .58;
     final rim = MatrixUtils.transformPoint(
       plane,
       Offset(right ? size.width : 0, size.height / 2),
     );
-    final diameter = (rim - center).distance * 1.84;
-    if (!diameter.isFinite || diameter <= 0) return;
+    final printSize = (rim - center).distance * 1.84;
+    final diameter = _phone && phoneLandscape(context)
+        ? math.min(printSize, view.shortestSide)
+        : printSize;
+    if (!diameter.isFinite || diameter <= 0) return null;
     final exit = center + (rim - center) * 1.96;
-    final margin = math.min(diameter * .52, stage.size.shortestSide / 2);
+    final margin = math.min(diameter * .52, view.shortestSide / 2);
     final landing = Rect.fromCenter(
       center: Offset(
-        exit.dx.clamp(margin, stage.size.width - margin),
-        exit.dy.clamp(margin, stage.size.height - margin),
+        exit.dx.clamp(view.left + margin, view.right - margin),
+        exit.dy.clamp(view.top + margin, view.bottom - margin),
       ),
       width: diameter,
       height: diameter,
     );
+    return _ExtractedDisc(
+      track: track,
+      motion: motion,
+      plane: plane,
+      box: size,
+      right: right,
+      landing: landing,
+    );
+  }
+
+  Future<void> _pullFromCase(Track track) async {
+    final disc = _discFromCase(track, _extract);
+    if (disc == null) return;
     _extract.reset();
-    setState(() {
-      _extracted = _ExtractedDisc(
-        track: track,
-        motion: _extract,
-        plane: plane,
-        box: size,
-        right: right,
-        landing: landing,
-      );
-    });
+    setState(() => _extracted = disc);
     await _extract.forward().orCancel;
   }
 
@@ -375,6 +410,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     try {
       await SchedulerBinding.instance.endOfFrame;
       if (!mounted || app.page != oldPage) return;
+      final viewport = _viewport;
       final playback = app.playHome(queue);
       // Local playback publishes the selected track before resolving its
       // stream. Don't leave the extracted CD parked outside the case while
@@ -394,7 +430,15 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
           if (_cases && !_reduceMotion) _pullFromCase(track),
         ]);
       }
+      final remeasure =
+          mounted && _phone && viewport != _viewport && !_reduceMotion;
+      if (remeasure) await SchedulerBinding.instance.endOfFrame;
       if (mounted && app.page == oldPage && app.current?.key == track.key) {
+        if (remeasure) {
+          // A rotated wall may have no visible slot for this track. In that
+          // case let the player draw its own disc without a stale Hero.
+          _extracted = _discFromCase(track, kAlwaysCompleteAnimation);
+        }
         app.go(PageId.player);
         opened = true;
       }
@@ -429,14 +473,27 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     if (_phone) {
       if (_dragging || _selecting || _wallPointers.length > 1) return;
       // A list item already points at its next track during the sleeve flip.
-      if (sleeve != null && _flip.isAnimating) return;
+      if (_latestGrid == null && _flip.isAnimating) return;
       // The same track can occupy several slots. Measure exactly the pressed
       // case, including the wall's perspective, glide, lift or sleeve rotation.
-      final step = _step;
-      final anchor = cell == null
-          ? sleeve
-          : _caseFaces[(cell.$1 + step.$2, cell.$2 + step.$1)]?.$3;
-      phoneDisc = DiscMenuOrigin.cover(() => anchor?.currentContext);
+      final original = _latestGrid;
+      phoneDisc = DiscMenuOrigin.cover(() {
+        if (!mounted) return null;
+        final grid = _latestGrid;
+        if (grid == null) {
+          return (sleeve ?? _sleeves[_tracks.indexOf(track)])?.currentContext;
+        }
+        // Rotation re-ranks the slots. Return to the same song in the new
+        // projection rather than the song that inherited the previous slot.
+        final at = identical(original, grid) && cell != null
+            ? cell
+            : _wallCellFor(grid, track);
+        if (at == null) return null;
+        final step = _step;
+        return _caseFaces[(at.$1 + step.$2, at.$2 + step.$1)]
+            ?.$3
+            ?.currentContext;
+      });
     }
     final owner = _libraryOwner(app);
     final button = !_phone && _cases ? _moreAnchor.currentContext : null;
@@ -1016,7 +1073,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
 
   (int, int)? _wallCellFor(_WallGrid grid, Track track) {
     final step = _step;
-    final viewport = Offset.zero & grid.size;
+    final viewport = _wallViewport(grid.size);
     for (var row = grid.desktop ? grid.firstRow : 2; row <= grid.rows; row++) {
       for (
         var column = grid.desktop ? grid.firstColumn : 0;
@@ -1201,6 +1258,7 @@ class _WallGrid {
     this.size, {
     this.desktop = false,
     this.phone = false,
+    this.centre,
     this.origin = (0, 0),
     this.previousOrigin = (0, 0),
   }) : pitch = phone
@@ -1214,6 +1272,7 @@ class _WallGrid {
 
   final Size size;
   final bool desktop, phone;
+  final Offset? centre;
   final (int, int) origin, previousOrigin;
   final double pitch;
   final Matrix4 plane;
@@ -1305,15 +1364,17 @@ class _WallGrid {
   late final _oddOrder = _frontOrder(1);
 
   List<int> _frontOrder(int parity) {
-    final centre = phone
-        ? Offset(size.width / 2, size.height * .43)
-        : Offset(
-            (size.width + desktopRailWidth) / 2,
-            (size.height +
-                    desktopTitleInset -
-                    desktopDockExtent(size.width - desktopRailWidth)) /
-                2,
-          );
+    final centre =
+        this.centre ??
+        (phone
+            ? Offset(size.width / 2, size.height * .43)
+            : Offset(
+                (size.width + desktopRailWidth) / 2,
+                (size.height +
+                        desktopTitleInset -
+                        desktopDockExtent(size.width - desktopRailWidth)) /
+                    2,
+              ));
     final scores = <double>[];
     for (var row = firstRow; row <= rows; row++) {
       for (var col = firstColumn; col <= columns; col++) {

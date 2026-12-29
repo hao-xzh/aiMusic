@@ -8,6 +8,7 @@ import 'package:http/io_client.dart';
 import 'package:path/path.dart' as path;
 
 bool get isDesktop => Platform.isMacOS || Platform.isWindows;
+bool get isMobilePlatform => Platform.isIOS || Platform.isAndroid;
 bool isLocalPath(String value) => path.isAbsolute(value);
 
 const bg = Color(0xff070b12),
@@ -125,13 +126,26 @@ Color get appBackground => sharedDesktopStyle ? DesktopPalette.background : bg;
 // A landscape phone can exceed the tablet rail breakpoint. The physical
 // display stays stable across rotation, the keyboard and iPad split view.
 bool _isPhone(ui.FlutterView? view) {
-  if (view == null || !(Platform.isIOS || Platform.isAndroid)) return false;
+  if (view == null || !isMobilePlatform) return false;
   final display = view.display;
   return display.size.shortestSide / display.devicePixelRatio < 600;
 }
 
 bool phoneLayout(BuildContext context) =>
-    (Platform.isIOS || Platform.isAndroid) && _isPhone(View.of(context));
+    isMobilePlatform && _isPhone(View.of(context));
+
+// Use window orientation, never a child pane or the space above the keyboard.
+// In particular a short landscape window on an iPad is still a tablet.
+bool phoneLandscape(BuildContext context) =>
+    phoneLayout(context) &&
+    MediaQuery.orientationOf(context) == Orientation.landscape;
+
+// Both the window and its cutout matter. Switching landscape sides can
+// invalidate drag distances and overlay anchors without a size change.
+typedef PhoneViewport = (Size, EdgeInsets);
+
+PhoneViewport phoneViewportOf(BuildContext context) =>
+    (MediaQuery.sizeOf(context), MediaQuery.viewPaddingOf(context));
 
 // Settings builders and navigation policy also run outside the widget tree.
 // Use the same display breakpoint as the app's single root view.
@@ -139,17 +153,16 @@ bool get isPhoneDevice => _isPhone(ui.PlatformDispatcher.instance.implicitView);
 bool get sharedDesktopStyle => isDesktop || isPhoneDevice;
 
 double phoneBarHeight(BuildContext context) =>
-    MediaQuery.orientationOf(context) == Orientation.landscape ? 58 : 76;
+    phoneLandscape(context) ? 58 : 76;
+
 double phoneFooterHeight(
   BuildContext context,
   Pipo app, {
   bool detail = false,
 }) {
-  final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
   final dock = app.current != null ? phoneBarHeight(context) : 0.0;
-  final tabs = detail ? 0.0 : (landscape ? 52.0 : 58.0);
-  return MediaQuery.paddingOf(context).bottom +
-      (landscape && dock > 0 ? dock : dock + tabs);
+  final tabs = detail || phoneLandscape(context) ? 0.0 : 58.0;
+  return MediaQuery.paddingOf(context).bottom + dock + tabs;
 }
 
 const flipCurve = Cubic(.32, .72, 0, 1), closeCurve = Cubic(.6, .04, .22, 1);

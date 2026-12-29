@@ -6,6 +6,14 @@ const _visibleDisc = .445;
 const _focusedDisc = .275;
 const _spinPeriod = Duration(milliseconds: 44880);
 
+// The horizontal player uses the same print and lyric measure on a desktop
+// window and a landscape phone. The caller supplies its safe stage bounds.
+double _stageDiscDiameter(double width, double height) =>
+    math.min(width * .79, height * 1.035);
+
+double _stageLyricWidth(double width) =>
+    math.min(width * (width < 620 ? .83 : .685), 820.0);
+
 // The route supplies a normalized exit even when a push is reversed midway.
 // Scale around the transport's top edge, with a changing aperture rather
 // than a different layout constraint on every frame. Hero flies above it.
@@ -112,10 +120,9 @@ extension _DesktopPlayerLayout on _PlayerPageState {
   Widget _desktopStage(double width, double height) {
     final dock = _dockFrame(Size(width, height));
     final compact = stackedDesktopDock(width - desktopRailWidth);
-    final narrow = width < 620;
     final stageHeight = math.max(1.0, dock.top);
-    final diameter = math.min(width * .79, stageHeight * 1.035);
-    final lyricWidth = math.min(width * (narrow ? .83 : .685), 820.0);
+    final diameter = _stageDiscDiameter(width, stageHeight);
+    final lyricWidth = _stageLyricWidth(width);
     final lyricTop = math.max(36.0, stageHeight * .068);
     // Keep the active line above the record as its visible arc changes.
     final lyricBottom = _lyrics.isEmpty
@@ -373,39 +380,53 @@ extension _DesktopPlayerLayout on _PlayerPageState {
     );
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: inset),
-      child: compact
-          ? Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                progress,
-                Row(
-                  children: [
-                    Expanded(child: title),
-                    const SizedBox(width: 10),
-                    transport,
-                    const SizedBox(width: 6),
-                    actions,
-                  ],
-                ),
-              ],
-            )
-          : Row(
-              children: [
-                SizedBox(
-                  width: (width * .178).clamp(154.0, 344.0),
-                  child: title,
-                ),
-                const SizedBox(width: 14),
-                transport,
-                const SizedBox(width: 16),
-                Expanded(child: progress),
-                const SizedBox(width: 18),
-                actions,
-              ],
-            ),
+      child: _horizontalControls(
+        stacked: compact,
+        titleWidth: (width * .178).clamp(154.0, 344.0),
+        title: title,
+        transport: transport,
+        progress: progress,
+        actions: actions,
+      ),
     );
   }
 }
+
+// Keep the same visual order and seek target in both horizontal layouts.
+Widget _horizontalControls({
+  required bool stacked,
+  required double titleWidth,
+  required Widget title,
+  required Widget transport,
+  required Widget progress,
+  required Widget actions,
+}) => stacked
+    ? Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          progress,
+          Row(
+            children: [
+              Expanded(child: title),
+              const SizedBox(width: 10),
+              transport,
+              const SizedBox(width: 6),
+              actions,
+            ],
+          ),
+        ],
+      )
+    : Row(
+        children: [
+          SizedBox(width: titleWidth, child: title),
+          const SizedBox(width: 14),
+          transport,
+          const SizedBox(width: 16),
+          Expanded(child: progress),
+          const SizedBox(width: 18),
+          actions,
+        ],
+      );
 
 // The static wash only covers startup or a device without a Metal texture.
 class _ListeningRoom extends StatelessWidget {
@@ -527,6 +548,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
     final spin = DiscRotation.of(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
     final phone = phoneLayout(context);
+    final keepWholePrint = phone && !phoneLandscape(context);
     final video = track.extra['motionArtworkUrl'];
     final enhanced = track.cover.isEmpty
         ? _disc
@@ -579,7 +601,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
             return _DiscFlight(
               progress: progress,
               startAsDisc: fan || queue,
-              visible: phone && pushing && !queue ? 1 : visible,
+              visible: keepWholePrint && pushing && !queue ? 1 : visible,
               spin: turns * math.pi * 2 * (fan || queue ? progress : 1),
               child: image!,
             );

@@ -7,12 +7,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import 'core.dart' show PhoneViewport, phoneLayout, phoneViewportOf;
+
 const _hdrChannel = MethodChannel('pipo/hdr');
 
 bool get _appleHdr =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS);
+
+// The tablet renderer can highlight an untimed line on an EDR surface.
+bool get supportsStaticLyricHdr => _appleHdr;
 
 List<double> _rect(Rect value) => [
   value.left,
@@ -703,6 +708,8 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
   bool _enabled = false;
   bool _placing = false;
   bool _metricsPending = false;
+  bool _metricsScheduled = false;
+  PhoneViewport? _phoneViewport;
 
   bool get _androidLyrics =>
       !kIsWeb &&
@@ -726,9 +733,22 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
     final visible =
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.isCurrentOf(context) ?? true);
+    final viewport =
+        (widget.disc != null || widget.mode == 'lyrics') && phoneLayout(context)
+        ? phoneViewportOf(context)
+        : null;
+    final moved = _phoneViewport != null && _phoneViewport != viewport;
+    _phoneViewport = viewport;
     if (_lease == null || _visible != visible) {
       _visible = visible;
       _sync();
+    } else if (moved && _active) {
+      // The native layer otherwise redraws the old rows in its new frame
+      // while the reflowed glyph masks are still being encoded.
+      if (widget.mode == 'lyrics') _notify(false);
+      // The playing disc retains its pose across rotation. Its new frame
+      // cannot be inferred from the pose or the visible arc alone.
+      _placeAfterMetrics();
     }
   }
 
@@ -755,9 +775,17 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
 
   @override
   void didChangeMetrics() {
-    if (!_androidLyrics || !_active) return;
+    if (!_active || (_phoneViewport == null && !_androidLyrics)) return;
     // Insets, DPR or the global origin can change without changing either fade.
+    _placeAfterMetrics();
+  }
+
+  void _placeAfterMetrics() {
+    if (_metricsScheduled) return;
+    _metricsScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      _metricsScheduled = false;
+      if (!mounted || !_active) return;
       if (_placing) {
         _metricsPending = true;
       } else {
@@ -849,6 +877,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
           'exclude': widget.exclude.map(_rect).toList(growable: false),
       });
       if (!mounted || !identical(lease, _lease)) return;
+      if (_phoneViewport != null && _metricsPending) return;
       if (result == null ||
           (_androidLyrics && result is Map && result['potential'] == false)) {
         _stop();

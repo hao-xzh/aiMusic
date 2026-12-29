@@ -23,7 +23,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   String? _printKey;
   bool _motion = false;
   bool _visibleRoute = true;
-  Size? _viewport;
+  PhoneViewport? _viewport;
 
   @override
   void initState() {
@@ -40,11 +40,11 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
         !MediaQuery.disableAnimationsOf(context) &&
         TickerMode.valuesOf(context).enabled;
     if (!_macPlayer) {
-      final size = MediaQuery.sizeOf(context);
-      if ((_viewport != null && _viewport != size) || !_motion) {
+      final viewport = phoneViewportOf(context);
+      if ((_viewport != null && _viewport != viewport) || !_motion) {
         _progress.stop();
       }
-      _viewport = size;
+      _viewport = viewport;
     }
     _updateSpin();
   }
@@ -110,7 +110,10 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   }
 
   WeakReference<BuildContext>? _dockView;
-  Rect? phoneDock;
+  Rect? _phoneDock;
+  PhoneViewport? _dockViewport;
+
+  Rect? get phoneDock => _dockViewport == _viewport ? _phoneDock : null;
 
   void captureDock(BuildContext view) {
     _dockView = WeakReference(view);
@@ -120,7 +123,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   void measureDock() {
     final view = _dockView?.target;
     final frame = view != null && view.mounted ? _queueOrigin(view) : null;
-    phoneDock = frame == null ? null : _phoneGlassInset.deflateRect(frame);
+    _phoneDock = frame == null ? null : _phoneGlassInset.deflateRect(frame);
+    _dockViewport = _viewport;
   }
 
   final target = GlobalKey(debugLabel: 'player artwork');
@@ -237,7 +241,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       }
       _end = _queueOrigin(view);
       if (_end == null) return;
-      _visible = _macPlayer ? art.visible : 1;
+      _visible = _macPlayer || phoneLandscape(context) ? art.visible : 1;
       await _progress.forward().orCancel;
     } on TickerCanceled {
       // A newer selection or disposal took over the animation.

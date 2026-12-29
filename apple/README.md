@@ -36,7 +36,7 @@ flutter build ios --debug --simulator --no-pub --no-codesign
 ```sh
 flutter pub get
 bash tool/build_android_bridge.sh
-flutter build apk --release --target-platform android-arm64 --no-pub --build-number=68
+flutter build apk --release --target-platform android-arm64 --no-pub --build-number=69
 ```
 
 「设置 → 播放 → 允许与其他应用同时播放」默认关闭。Android [音频焦点插件](packages/pipo_playback_focus/android/src/main/kotlin/app/pipo/flutter/focus/PlaybackFocusPlugin.kt)跟随播放引擎注册。开启并播时不向其他媒体申请独占播放，仍处理系统报告的语音录制、来电、闹钟和耳机断开。iPhone 使用同一个开关控制音乐会话的混音选项。手动暂停或断开耳机后，音乐不会因中断结束而自行恢复。
@@ -56,14 +56,15 @@ flutter build apk --release --target-platform android-arm64 --no-pub --build-num
 
 ### 手机显示和播放
 
-- [手机导航](lib/phone_navigation.dart)与[播放器](lib/player/phone.dart)使用同一物理屏幕短边规则，横屏保留手机操作。封面背景延伸到系统栏，标题、索引和按钮按系统安全区内收。欢迎、登录、设置、空态和资料库共用桌面组件、矢量图和主题。
+- iPhone 和 Android 手机共用[横竖屏判断](lib/core.dart)。竖屏使用底部导航，横屏复用 [Mac 侧栏](lib/desktop_bar.dart)，顶部及两侧按系统安全区避让。迷你条在横屏支持拖动进度，窄屏优先保留滑动区域。欢迎、登录、设置、搜索、资料库、音乐口味和助手按剩余空间布局。
+- [横屏播放器](lib/player/phone.dart)和全屏队列将歌词或唱片架放在上方，底部复用[桌面横向控制布局](lib/player/desktop.dart)。手机转屏时保留歌曲、选中项和歌词状态，取消基于旧视口的进行中手势。横屏可点「返回竖屏」，手机握回竖向或离开播放器后释放临时锁定。
 - 首页与迷你条选歌后先完成唱片转场，再从下方展开控制区。自动跟唱时，当前句始终落在歌词区第一行。点歌词或唱片聚焦时，唱片下移，底部露出更多后续歌词和一小段可点的唱片上缘。迷你条上的队列从原位置展开，播放器内的队列在全屏封面上显示。浏览只改变焦点，点歌才切换，返回前对齐正在播放的唱片。
 - [系统媒体会话](lib/engine/media.dart)把封面、歌曲、进度和播放动作交给 iOS 正在播放与 Android 媒体通知。岛上是否展示、可用按钮和尺寸取决于设备、系统设置和后台策略。小米按[媒体通知接入规则](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=2131)由系统展示。
 
 ## 维护边界
 
 - `lib/core.dart` 定义共用数据及接口。账号、播放源、歌单和导航由 `lib/app_state.dart` 汇总。大歌单在 `lib/catalog_cache.dart` 分开存储，按需加载。
-- `lib/main.dart` 和 `lib/navigation.dart` 负责视口、路由与迷你播放条。iOS 宽度达到 760 逻辑像素显示侧栏，达到 1020 展开文字。横屏或宽度达到 680 时播放页分栏。Mac 使用固定左侧栏，窄窗口播放页将进度条移到控制区第一行。
+- `lib/main.dart` 和 `lib/navigation.dart` 负责视口、路由与迷你播放条。iPad 宽度达到 760 逻辑像素显示侧栏，达到 1020 展开文字。iPad 横屏或宽度达到 680 时播放页分栏。Mac 使用固定左侧栏，窄窗口播放页将进度条移到控制区第一行。
 - `lib/player/` 共用歌词时序解析、封面取色与唱片架渲染。播放时钟只通知需要更新的组件。Apple 平台 HDR 通过 `darwin/PipoHDR.swift` 合成，Android 逐字高光通过 [LyricHdrSurface.kt](android/app/src/main/kotlin/app/pipo/flutter/preview/LyricHdrSurface.kt) 合成。两端在亮度余量不足时保留 Flutter 图层。
 - `lib/engine/` 处理音频、缓存、推荐、衔接与 Studio。`lib/assistant/` 和 `lib/room/` 接入会话、工具、语音和一起听。原生接口位于 `darwin/PipoChannels.swift` 与 `native/src/lib.rs`。
 - iOS 实机需要对应的 Rust 切片、签名、应用标识及实际使用的能力配置。模拟器和本机调试结果不代表真机 HDR、受订阅约束的播放、后台恢复和发行签名已通过。

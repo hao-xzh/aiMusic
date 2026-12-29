@@ -104,7 +104,9 @@ class _Dictation extends ChangeNotifier {
         _state('未获得语音识别或麦克风权限，可以继续输入文字', listening: false);
         return;
       }
-      final token = Platform.isIOS && sharedDesktopStyle
+      // Only iOS speech recognition replaces the app's music session.
+      // Android's focus plugin observes the system recognizer directly.
+      final token = Platform.isIOS && isPhoneDevice
           ? (_capture = Completer<void>())
           : null;
       try {
@@ -193,7 +195,7 @@ typedef _VoiceFrame = ({List<double> waveform, double energy});
 
 enum _CallPhase { idle, connecting, connected, closing }
 
-class _LiveCall extends ChangeNotifier {
+class _LiveCall extends ChangeNotifier with WidgetsBindingObserver {
   _LiveCall(this.owner);
 
   final _Assistant owner;
@@ -218,7 +220,8 @@ class _LiveCall extends ChangeNotifier {
   int _nativeQueue = 0;
   final _elapsed = Stopwatch();
   bool captions = true;
-  bool speaker = false;
+  bool _phoneCall = false;
+  bool? _speaker;
   bool _speakerChanging = false;
   String? notice;
   String _spoken = '';
@@ -236,8 +239,17 @@ class _LiveCall extends ChangeNotifier {
 
   bool get active => phase != _CallPhase.idle;
   bool get connected => phase == _CallPhase.connected;
-  bool get canToggleSpeaker => Platform.isIOS;
+  bool get canToggleSpeaker => _speaker != null;
+  bool get speaker => _speaker == true;
   int get seconds => _elapsed.elapsed.inSeconds;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _interrupted(_generation, '语音连接已中断，请重新拨打');
+    }
+  }
 
   Future<void> begin() async {
     if (active) return;
@@ -257,7 +269,10 @@ class _LiveCall extends ChangeNotifier {
     _outputAt = 0;
     frame.value = (waveform: const [], energy: 0);
     _lastFrameAt = 0;
-    speaker = false;
+    _phoneCall = isPhoneDevice;
+    _speakerChanging = false;
+    _speaker = !_phoneCall && Platform.isIOS ? false : null;
+    if (_phoneCall) WidgetsBinding.instance.addObserver(this);
     notifyListeners();
     final recorder = AudioRecorder();
     _recorder = recorder;
@@ -337,31 +352,44 @@ class _LiveCall extends ChangeNotifier {
     final recorder = _recorder;
     if (recorder == null) return;
     try {
-      if ((Platform.isIOS || Platform.isAndroid) && sharedDesktopStyle) {
+      if (_phoneCall) {
         final token = _captureToken = Object();
         await owner.app.voiceCaptureChanged(token, active: true, live: true);
         if (session != _generation) return;
-        if (Platform.isIOS) {
-          // iOS pauses the recorder on interruptions without closing its PCM
-          // stream. Ignore the initial stop before this recording has started.
-          var started = false;
-          _micState = recorder.onStateChanged().listen((state) {
-            if (state == RecordState.record) {
-              started = true;
-            } else if (state == RecordState.pause ||
-                (started && state == RecordState.stop)) {
-              _interrupted(session, '麦克风连接已中断，请重新拨打');
-            }
-          }, onError: (Object _) => _interrupted(session, '麦克风连接已中断，请重新拨打'));
-        }
+        // A focus loss can pause the recorder without closing the PCM stream.
+        // Ignore the initial stop before this recording has started.
+        var started = false;
+        _micState = recorder.onStateChanged().listen((state) {
+          if (state == RecordState.record) {
+            started = true;
+          } else if (state == RecordState.pause ||
+              (started && state == RecordState.stop)) {
+            _interrupted(session, '麦克风连接已中断，请重新拨打');
+          }
+        }, onError: (Object _) => _interrupted(session, '麦克风连接已中断，请重新拨打'));
       }
       final stream = await recorder.startStream(
-        const RecordConfig(
+        RecordConfig(
           encoder: AudioEncoder.pcm16bits,
           sampleRate: _sampleRate,
           numChannels: 1,
           echoCancel: true,
           noiseSuppress: true,
+          androidConfig: _phoneCall
+              ? const AndroidRecordConfig(
+                  audioManagerMode: AudioManagerMode.modeInCommunication,
+                  audioSource: AndroidAudioSource.voiceCommunication,
+                )
+              : const AndroidRecordConfig(),
+          // Clearing a speaker override must be able to return to the receiver.
+          iosConfig: _phoneCall
+              ? const IosRecordConfig(
+                  categoryOptions: [
+                    IosAudioCategoryOption.allowBluetooth,
+                    IosAudioCategoryOption.allowBluetoothA2DP,
+                  ],
+                )
+              : const IosRecordConfig(),
         ),
       );
       if (session != _generation) return;
@@ -379,9 +407,36 @@ class _LiveCall extends ChangeNotifier {
           _visualize(bytes);
         }
       }, onError: (Object _) => _interrupted(session, '麦克风连接已中断，请重新拨打'));
+      if (_phoneCall) {
+        _pcm.setMethodCallHandler((call) async {
+          if (call.method == 'route') {
+            _routeChanged(session, call.arguments as bool?);
+          }
+        });
+        try {
+          _routeChanged(session, await _pcm.invokeMethod<bool>('route'));
+        } on PlatformException {
+          // An unavailable device selector must not end a working call.
+          _routeChanged(session, null);
+        }
+        if (session != _generation) return;
+        _markConnected();
+        if (session == _generation) _events?.resume();
+      }
     } on Exception {
       _interrupted(session, '无法启动麦克风，可以继续输入文字');
     }
+  }
+
+  void _markConnected() {
+    _deadline?.cancel();
+    _elapsed.start();
+    phase = _CallPhase.connected;
+    _seconds = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => notifyListeners(),
+    );
+    notifyListeners();
   }
 
   void _onEvent(Object? value, int session) {
@@ -390,14 +445,13 @@ class _LiveCall extends ChangeNotifier {
       final event = _json(jsonDecode(value));
       switch (event['type']) {
         case 'session.started' when phase == _CallPhase.connecting:
-          _deadline?.cancel();
-          _elapsed.start();
-          phase = _CallPhase.connected;
-          _seconds = Timer.periodic(
-            const Duration(seconds: 1),
-            (_) => notifyListeners(),
-          );
-          notifyListeners();
+          if (_phoneCall) {
+            // Apply backpressure to the socket until speech can be sent and
+            // played. Keep the connection deadline until the mic is ready.
+            _events?.pause();
+          } else {
+            _markConnected();
+          }
           _captureJob = _capture(session);
         case 'session.output_audio.delta' when connected:
           final encoded = _string(event['delta']);
@@ -595,6 +649,10 @@ class _LiveCall extends ChangeNotifier {
     if (!active || phase == _CallPhase.closing) return;
     _generation++;
     phase = _CallPhase.closing;
+    if (_phoneCall) {
+      WidgetsBinding.instance.removeObserver(this);
+      _pcm.setMethodCallHandler(null);
+    }
     owner.removeListener(_submitWaiting);
     _deadline?.cancel();
     _seconds?.cancel();
@@ -635,38 +693,49 @@ class _LiveCall extends ChangeNotifier {
     _waiting.clear();
     _submitting = null;
     notifyListeners();
-    final release = _releaseCapture(mic, captureJob, recorder);
     final silence = _pcm.invokeMethod<void>('stop').catchError((Object _) {});
-    await Future.wait<void>([
-      if (micState != null) micState.cancel().catchError((Object _) {}),
-      if (captureToken != null)
-        Future.wait<void>([release, silence])
-            .whenComplete(
-              () => owner.app.voiceCaptureChanged(
-                captureToken,
-                active: false,
-                live: true,
-              ),
-            )
-            .then<void>((_) {})
-      else ...[
-        release,
-        silence,
-      ],
-      if (events != null) events.cancel().catchError((Object _) {}),
-      if (socket != null)
-        socket
-            .close()
-            .timeout(const Duration(seconds: 2))
-            .then<void>((_) {})
-            .catchError((Object _) {}),
-    ]);
-    client?.close(force: true);
-    frame.value = (waveform: const [], energy: 0);
-    notice = noticeText;
-    phase = _CallPhase.idle;
-    activity.value = false;
-    notifyListeners();
+    Future<void> releaseAudio() async {
+      try {
+        if (_phoneCall) {
+          // The recorder restores the pre-call mode as it stops. Flush the
+          // final samples before that change can move them to another output.
+          await silence;
+          await _releaseCapture(mic, captureJob, recorder);
+        } else {
+          await Future.wait<void>([
+            _releaseCapture(mic, captureJob, recorder),
+            silence,
+          ]);
+        }
+      } finally {
+        if (captureToken != null) {
+          await owner.app.voiceCaptureChanged(
+            captureToken,
+            active: false,
+            live: true,
+          );
+        }
+      }
+    }
+
+    try {
+      await Future.wait<void>([
+        releaseAudio(),
+        if (micState != null) micState.cancel(),
+        if (events != null) events.cancel(),
+        if (socket != null)
+          socket.close().timeout(const Duration(seconds: 2)).then<void>((_) {}),
+      ]);
+    } on Exception {
+      // A disconnected recorder, socket or route can already be gone.
+    } finally {
+      client?.close(force: true);
+      frame.value = (waveform: const [], energy: 0);
+      notice = noticeText;
+      phase = _CallPhase.idle;
+      activity.value = false;
+      notifyListeners();
+    }
   }
 
   Future<void> _releaseCapture(
@@ -674,9 +743,12 @@ class _LiveCall extends ChangeNotifier {
     Future<void>? starting,
     AudioRecorder? recorder,
   ) async {
-    await starting;
     try {
+      await starting;
       await microphone?.cancel();
+      // Wait for native capture teardown before music resumes. In particular,
+      // Android dispose alone only requests an asynchronous stop.
+      if (_phoneCall && starting != null) await recorder?.stop();
     } on Exception {
       // The recording stream may have ended after an interruption.
     } finally {
@@ -684,18 +756,29 @@ class _LiveCall extends ChangeNotifier {
     }
   }
 
+  // Null means the current route has no built-in speaker/receiver choice.
+  void _routeChanged(int session, bool? value) {
+    if (session != _generation || _speaker == value) return;
+    _speaker = value;
+    if (connected) notifyListeners();
+  }
+
   Future<void> toggleSpeaker() async {
     if (!connected || !canToggleSpeaker || _speakerChanging) return;
+    final session = _generation;
     _speakerChanging = true;
     try {
-      speaker =
-          await _pcm.invokeMethod<bool>('speaker', {'enabled': !speaker}) ??
-          speaker;
+      final value = await _pcm.invokeMethod<bool>('speaker', {
+        'enabled': !speaker,
+      });
+      _routeChanged(session, value);
     } on Exception {
-      notice = '无法切换通话音频设备';
+      if (session == _generation) {
+        notice = '无法切换通话音频设备';
+        notifyListeners();
+      }
     } finally {
-      _speakerChanging = false;
-      notifyListeners();
+      if (session == _generation) _speakerChanging = false;
     }
   }
 

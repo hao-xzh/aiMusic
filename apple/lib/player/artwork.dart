@@ -552,10 +552,10 @@ class _MotionArtworkState extends State<_MotionArtwork> {
   Future<void> _prepare() async {
     final video = VideoPlayerController.networkUrl(
       widget.uri,
-      // On iPhone either explicit value would override the music session's
-      // mix setting globally, even though this artwork is muted.
+      // An explicit value on iPhone overrides the music session's global mix
+      // setting. Mixing on Android keeps the muted video from taking focus.
       videoPlayerOptions:
-          defaultTargetPlatform == TargetPlatform.iOS && sharedDesktopStyle
+          defaultTargetPlatform == TargetPlatform.iOS && isPhoneDevice
           ? null
           : VideoPlayerOptions(mixWithOthers: true),
     );

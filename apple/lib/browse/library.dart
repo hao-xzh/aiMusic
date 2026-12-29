@@ -93,6 +93,7 @@ class _LibraryPageState extends State<_LibraryPage>
   late final AnimationController _edge = AnimationController(vsync: this);
   double _edgeDistance = 0;
   double? _phoneEdgeStart;
+  bool _landscape = false;
   static final _sourceSelection = Expando<_LibrarySource>();
   late _LibrarySource _filter = _sourceSelection[app] ?? _LibrarySource.all;
   late String _account = _libraryOwner(app);
@@ -123,6 +124,12 @@ class _LibraryPageState extends State<_LibraryPage>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final landscape = phoneLandscape(context);
+    if (_landscape != landscape && _phoneEdgeStart != null) {
+      // A drag measured against the old pane width cannot dismiss the new one.
+      _releaseEdge(0, double.infinity);
+    }
+    _landscape = landscape;
     if (!_arrivalStarted && app.playlists.isNotEmpty) _startArrival();
   }
 
@@ -555,7 +562,13 @@ class _LibraryPageState extends State<_LibraryPage>
                   ? 0
                   : phoneFooterHeight(context, app),
             ),
-            child: _desktopLibrary(visible, width, connected: connected),
+            child: _desktopLibrary(
+              visible,
+              _landscape
+                  ? width - MediaQuery.paddingOf(context).horizontal
+                  : width,
+              connected: connected,
+            ),
           ),
         ),
       );
@@ -742,6 +755,12 @@ class _LibraryPageState extends State<_LibraryPage>
     final phone = phoneLayout(context);
     final small = MediaQuery.sizeOf(context).height < 620;
     final syncLabel = cloud ? '刷新云盘' : '同步资料库';
+    Widget header(Widget child) => _landscape && width < 264
+        ? SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(width: 240, child: child),
+          )
+        : child;
     return Material(
       color: desktopLibraryBackground,
       child: Column(
@@ -754,61 +773,63 @@ class _LibraryPageState extends State<_LibraryPage>
               phone ? 14 : 18,
               small ? 2 : 8,
             ),
-            child: Row(
-              children: [
-                for (final source in _LibrarySource.values)
-                  _sourceTab(source, width),
-                const Spacer(),
-                if (!cloud && groups.length > 1)
-                  DesktopHint(
-                    message: '歌单排序',
-                    excludeFromSemantics: true,
-                    child: PopupMenuButton<bool>(
-                      tooltip: '',
-                      icon: const Icon(
-                        Icons.sort_rounded,
-                        color: ink,
-                        semanticLabel: '歌单排序',
-                      ),
-                      position: PopupMenuPosition.under,
-                      color: _recordMenus ? null : const Color(0xff202024),
-                      onSelected: (value) {
-                        if (value == _sortByTitle) return;
-                        setState(() {
-                          if (selected != null) {
-                            _selections.putIfAbsent(filter, () => selected);
-                          }
-                          _sortByTitle = value;
-                        });
-                      },
-                      itemBuilder: (_) => [
-                        CheckedPopupMenuItem(
-                          value: false,
-                          checked: !_sortByTitle,
-                          child: const Text('默认顺序'),
+            child: header(
+              Row(
+                children: [
+                  for (final source in _LibrarySource.values)
+                    _sourceTab(source, width),
+                  const Spacer(),
+                  if (!cloud && groups.length > 1)
+                    DesktopHint(
+                      message: '歌单排序',
+                      excludeFromSemantics: true,
+                      child: PopupMenuButton<bool>(
+                        tooltip: '',
+                        icon: const Icon(
+                          Icons.sort_rounded,
+                          color: ink,
+                          semanticLabel: '歌单排序',
                         ),
-                        CheckedPopupMenuItem(
-                          value: true,
-                          checked: _sortByTitle,
-                          child: const Text('标题 A-Z'),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (connected)
-                  DesktopHint(
-                    message: syncLabel,
-                    excludeFromSemantics: true,
-                    child: IconButton(
-                      onPressed: _refresh,
-                      icon: Icon(
-                        Icons.sync_rounded,
-                        color: ink,
-                        semanticLabel: syncLabel,
+                        position: PopupMenuPosition.under,
+                        color: _recordMenus ? null : const Color(0xff202024),
+                        onSelected: (value) {
+                          if (value == _sortByTitle) return;
+                          setState(() {
+                            if (selected != null) {
+                              _selections.putIfAbsent(filter, () => selected);
+                            }
+                            _sortByTitle = value;
+                          });
+                        },
+                        itemBuilder: (_) => [
+                          CheckedPopupMenuItem(
+                            value: false,
+                            checked: !_sortByTitle,
+                            child: const Text('默认顺序'),
+                          ),
+                          CheckedPopupMenuItem(
+                            value: true,
+                            checked: _sortByTitle,
+                            child: const Text('标题 A-Z'),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-              ],
+                  if (connected)
+                    DesktopHint(
+                      message: syncLabel,
+                      excludeFromSemantics: true,
+                      child: IconButton(
+                        onPressed: _refresh,
+                        icon: Icon(
+                          Icons.sync_rounded,
+                          color: ink,
+                          semanticLabel: syncLabel,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
           if (!cloud && _failure != null && groups.isNotEmpty)
@@ -837,7 +858,7 @@ class _LibraryPageState extends State<_LibraryPage>
                         ] else if (_failure case final failed?)
                           _Notice(failed, action: '重试', onAction: _refresh)
                         else ...[
-                          const _EmptyArtwork('library', size: 148),
+                          _EmptyArtwork('library', size: _landscape ? 96 : 148),
                           Center(
                             child: connected
                                 ? const _Notice('暂无歌单')

@@ -767,16 +767,15 @@ class _LyricsViewState extends State<_LyricsView>
     _slots = replacement;
     // Centered static lines never emit HDR glyphs. Include timed backing
     // vocals and keep the separate iPad painter's static highlights.
-    final android = defaultTargetPlatform == TargetPlatform.android;
     _hdrEligible = widget.centered
         ? _slots.any(
             (slot) => slot.vocals.any(
               (vocal) => vocal.text.selections.any(
-                (span) => !android || span.word.end > span.word.start,
+                (span) => !phone || span.word.end > span.word.start,
               ),
             ),
           )
-        : !android;
+        : supportsStaticLyricHdr;
     if (widget.centered) {
       _timeline = _LyricTimeline(replacement);
       _macSeekSlot = -1;
@@ -809,7 +808,7 @@ class _LyricsViewState extends State<_LyricsView>
     _updateTicker();
   }
 
-  // Use the viewport's existing mask for Android's staggered row reveal.
+  // Use the viewport's existing mask for the staggered row reveal.
   // This keeps the measured text and its cached paint colors unchanged.
   ui.Shader _edgeMask(
     Rect rect,

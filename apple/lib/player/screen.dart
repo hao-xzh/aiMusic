@@ -312,11 +312,6 @@ class _PlayerPageState extends State<PlayerPage>
           }
           _startPlayerMode();
           if (phoneLayout(context)) {
-            final showReturnPortrait =
-                currentRoute &&
-                !kIsWeb &&
-                defaultTargetPlatform == TargetPlatform.iOS &&
-                MediaQuery.orientationOf(context) == Orientation.landscape;
             _reportListeningVisibility(
               currentRoute && _hdrRouteReady && !_immersive && width <= height,
             );
@@ -325,7 +320,7 @@ class _PlayerPageState extends State<PlayerPage>
               onPopInvokedWithResult: (didPop, _) {
                 if (!didPop && _immersive) _setLyrics(false);
               },
-              child: _phoneStage(width, height, showReturnPortrait),
+              child: _phoneStage(width, height),
             );
           }
           if (_macPlayer) {

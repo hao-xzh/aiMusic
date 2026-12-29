@@ -412,6 +412,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                     desktopTitleInset,
               );
               final phone = phoneLayout(context);
+              final landscape = phone && phoneLandscape(context);
               final safe = phone
                   ? MediaQuery.paddingOf(context)
                   : EdgeInsets.zero;
@@ -427,13 +428,24 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                 safe.right,
                 footer,
               );
+              // In a wide pane the controls flank the arc. Let the centre
+              // record use the space between them, as on the desktop.
               final stage = phone
                   ? EdgeInsets.fromLTRB(
                       safe.left,
                       safe.top +
-                          (short ? 44 : (box.maxHeight * .21).clamp(124, 180)),
+                          (landscape
+                              ? 8
+                              : short
+                              ? 44
+                              : (box.maxHeight * .21).clamp(124, 180)),
                       safe.right,
-                      footer + (short ? 40 : 106),
+                      footer +
+                          (landscape
+                              ? 36
+                              : short
+                              ? 40
+                              : 106),
                     )
                   : EdgeInsets.zero;
               return Stack(
@@ -511,6 +523,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                       child: ValueListenableBuilder<int>(
                         valueListenable: _rushing.selection,
                         builder: (_, index, _) => DiscCatalogOverlay(
+                          landscapeDetail: landscape,
                           track: list.elementAtOrNull(index),
                           motion: _rushing,
                           reveal: phone
@@ -646,6 +659,7 @@ class DiscCatalogOverlay extends StatelessWidget {
     required this.onIndex,
     required this.beforeIndex,
     required this.afterIndex,
+    this.landscapeDetail = false,
     this.reveal,
     this.emptyCount = '0 / 0',
     this.onMore,
@@ -653,6 +667,7 @@ class DiscCatalogOverlay extends StatelessWidget {
   });
   final Track? track;
   final String name, emptyCount;
+  final bool landscapeDetail;
   final Animation<double>? reveal;
   final DiscCatalogMotion motion;
   final int index, length;
@@ -669,12 +684,19 @@ class DiscCatalogOverlay extends StatelessWidget {
     builder: (context, box) {
       final track = this.track;
       final phone = phoneLayout(context);
-      final widePhone = phone && _wide(box.biggest);
-      final inlineInfo = phone && _inlineInfo(box.biggest);
+      final widePhone = phone && (landscapeDetail || _wide(box.biggest));
+      final inlineInfo = landscapeDetail
+          ? box.maxHeight < 230
+          : phone && _inlineInfo(box.biggest);
       final small = !phone && box.maxWidth < 665;
       final short = box.maxHeight < 520;
       final left = (box.maxWidth * .013).clamp(10.0, 22.0);
-      final infoWidth = widePhone
+      final infoWidth = landscapeDetail
+          ? math.min(
+              box.maxWidth * .36,
+              (box.maxWidth * .24).clamp(152.0, 285.0),
+            )
+          : widePhone
           ? math.max(box.maxWidth * .31, math.min(168.0, box.maxWidth * .44))
           : phone
           ? (inlineInfo ? box.maxWidth - 2 * left : box.maxWidth * .68)
@@ -690,6 +712,22 @@ class DiscCatalogOverlay extends StatelessWidget {
         return IgnorePointer(
           ignoring: animation.value < 1,
           child: FadeTransition(opacity: animation, child: child),
+        );
+      }
+
+      Widget trackInfo(Widget child) {
+        if (!landscapeDetail) return details(child);
+        return details(
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: math.max(0.0, box.maxHeight - 49 - 40),
+            ),
+            child: FittedBox(
+              alignment: Alignment.topLeft,
+              fit: BoxFit.scaleDown,
+              child: SizedBox(width: infoWidth, child: child),
+            ),
+          ),
         );
       }
 
@@ -770,7 +808,7 @@ class DiscCatalogOverlay extends StatelessWidget {
                   : 12,
               left: left,
               width: infoWidth,
-              child: details(
+              child: trackInfo(
                 AnimatedSwitcher(
                   duration:
                       motion.rapid ||

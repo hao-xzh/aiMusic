@@ -5,30 +5,63 @@ extension _DesktopHome on _HomePageState {
     final inset = (bounds.maxWidth * .025).clamp(12.0, 36.0);
     final lead = _tracks.firstOrNull;
     final safe = _phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
-    final left = _phone ? safe.left + inset : desktopRailWidth + inset;
+    final landscape = _phone && phoneLandscape(context);
+    final portraitPhone = _phone && !landscape;
+    final rail = landscape
+        ? phoneRailInset(context)
+        : _phone
+        ? safe.left
+        : desktopRailWidth;
+    final left = rail + inset;
     final right = safe.right + inset;
-    final top = _phone ? safe.top + 50 : 0.0;
+    final top = _phone ? safe.top + (landscape ? 8 : 50) : 0.0;
     final bottom = _phone
         ? phoneFooterHeight(context, app) + 9
         : app.current == null
         ? 14.0
         : desktopDockExtent(bounds.maxWidth - desktopRailWidth) + 7;
     final old = _latestGrid;
+    // Rank the fresh wall around the unobscured area. Keep its centre stable
+    // when starting a song introduces the transport during extraction.
+    final centre = landscape
+        ? Offset(
+            (bounds.maxWidth + rail - safe.right) / 2,
+            (bounds.maxHeight +
+                    safe.top -
+                    safe.bottom -
+                    phoneBarHeight(context)) /
+                2,
+          )
+        : null;
     final grid = !_hasWall
         ? null
         : old != null &&
               old.desktop &&
               old.size == bounds.biggest &&
+              old.phone == portraitPhone &&
+              old.centre == centre &&
               old.origin == _wallOrigin &&
               old.previousOrigin == _previousOrigin
         ? old
         : _WallGrid(
             bounds.biggest,
             desktop: true,
-            phone: _phone,
+            phone: portraitPhone,
+            centre: centre,
             origin: _wallOrigin,
             previousOrigin: _previousOrigin,
           );
+    if (_phone &&
+        grid != null &&
+        old != null &&
+        (old.size != grid.size || old.centre != grid.centre)) {
+      final active = _openingIndex;
+      final track = active == null
+          ? _hover.value
+          : _tracks.elementAtOrNull(active);
+      _focus = track == null ? null : _wallCellFor(grid, track);
+      if (_selecting) _hero = _focus;
+    }
     _latestGrid = grid;
     return MouseRegion(
       onExit: (_) {
@@ -105,29 +138,33 @@ extension _DesktopHome on _HomePageState {
                     ),
                   ),
                 ),
-                Positioned(
-                  left: left + 6,
-                  right: right,
-                  top: safe.top,
-                  child: Row(
-                    children: [
-                      SvgPicture.asset(
-                        'assets/pipo_vinyl_icon.svg',
-                        width: 29,
-                        height: 29,
-                        colorFilter: const ColorFilter.mode(
-                          DesktopPalette.paper,
-                          BlendMode.srcIn,
+                if (portraitPhone)
+                  Positioned(
+                    left: left + 6,
+                    right: right,
+                    top: safe.top,
+                    child: Row(
+                      children: [
+                        SvgPicture.asset(
+                          'assets/pipo_vinyl_icon.svg',
+                          width: 29,
+                          height: 29,
+                          colorFilter: const ColorFilter.mode(
+                            DesktopPalette.paper,
+                            BlendMode.srcIn,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text('Pipo', style: DesktopPalette.heading(31)),
-                      ),
-                      phoneSettingsButton(app),
-                    ],
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Pipo',
+                            style: DesktopPalette.heading(31),
+                          ),
+                        ),
+                        phoneSettingsButton(app),
+                      ],
+                    ),
                   ),
-                ),
               ],
               ?_extracted,
               if (_dismissed != null || _refreshError != null)
@@ -404,7 +441,8 @@ extension _DesktopHome on _HomePageState {
     builder: (context, bounds) {
       final count = _tracks.length;
       const gap = 14.0;
-      final visible = math.min(count, _phone ? 2 : 4);
+      final landscape = _phone && phoneLandscape(context);
+      final visible = math.min(count, _phone && !landscape ? 2 : 4);
       final side = math
           .min(
             bounds.maxHeight * .76,
@@ -426,7 +464,9 @@ extension _DesktopHome on _HomePageState {
             separatorBuilder: (_, _) => const SizedBox(width: gap),
             itemBuilder: (context, index) {
               final track = _tracks[index];
-              final sleeve = _phone ? GlobalKey() : null;
+              final sleeve = _phone
+                  ? _sleeves.putIfAbsent(index, GlobalKey.new)
+                  : null;
               return Center(
                 child: SizedBox.square(
                   dimension: side,
@@ -493,113 +533,123 @@ extension _DesktopHome on _HomePageState {
     },
   );
 
-  Widget _desktopWallActions(Track lead, _WallGrid? grid) =>
-      ValueListenableBuilder<Track?>(
-        valueListenable: _hover,
-        builder: (_, hovered, _) {
-          final focus = hovered ?? _preview ?? _selected;
-          final actionsTrack = focus ?? lead;
-          final VoidCallback? openMenu = _selecting
-              ? null
-              : () => _more(actionsTrack);
-          if (_phone) {
-            return Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              spacing: 10,
-              children: [
-                if (app.accounts.isEmpty)
-                  _toolbarButton(
-                    Icons.login_rounded,
-                    '登录',
-                    () => app.go(PageId.login),
-                    glass: true,
+  Widget _desktopWallActions(
+    Track lead,
+    _WallGrid? grid,
+  ) => ValueListenableBuilder<Track?>(
+    valueListenable: _hover,
+    builder: (_, hovered, _) {
+      final focus = hovered ?? _preview ?? _selected;
+      final actionsTrack = focus ?? lead;
+      final landscape = _phone && phoneLandscape(context);
+      final VoidCallback? openMenu = _selecting
+          ? null
+          : () => _more(actionsTrack, cell: landscape ? _focus : null);
+      if (_phone && !landscape) {
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          spacing: 10,
+          children: [
+            if (app.accounts.isEmpty)
+              _toolbarButton(
+                Icons.login_rounded,
+                '登录',
+                () => app.go(PageId.login),
+                glass: true,
+              ),
+            if (_refreshError == null)
+              DecoratedBox(
+                decoration: const ShapeDecoration(
+                  color: Color(0xda141a30),
+                  shape: StadiumBorder(
+                    side: BorderSide(color: DesktopPalette.line, width: .6),
                   ),
-                if (_refreshError == null)
-                  DecoratedBox(
-                    decoration: const ShapeDecoration(
-                      color: Color(0xda141a30),
-                      shape: StadiumBorder(
-                        side: BorderSide(color: DesktopPalette.line, width: .6),
-                      ),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 5),
-                      child: _refreshButton(),
-                    ),
-                  ),
-                _playButton(
-                  _selecting
-                      ? null
-                      : () => _playTile(
-                          lead,
-                          grid == null ? null : _wallCellFor(grid, lead),
-                        ),
-                  size: 44,
-                  label: '播放本批推荐',
                 ),
-              ],
-            );
-          }
-          return Row(
-            spacing: 6,
-            children: [
-              const Spacer(),
-              Semantics(
-                key: _moreAnchor,
-                label: '${actionsTrack.title}的歌曲操作',
-                excludeSemantics: true,
-                enabled: openMenu != null,
-                onTap: openMenu,
-                button: true,
-                child: _toolbarButton(
-                  Icons.more_horiz_rounded,
-                  '${actionsTrack.title}的歌曲操作',
-                  openMenu,
-                  glass: true,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  child: _refreshButton(),
                 ),
               ),
-              if (app.accounts.isEmpty)
-                _toolbarButton(
-                  Icons.login_rounded,
-                  '登录',
-                  () => app.go(PageId.login),
-                  glass: true,
-                ),
-              if (_refreshing)
-                const SizedBox.square(
-                  dimension: 40,
-                  child: Center(
-                    child: SizedBox.square(
-                      dimension: 15,
-                      child: CircularProgressIndicator(
-                        color: ink,
-                        strokeWidth: 1.6,
-                        semanticsLabel: '正在获取推荐',
-                      ),
+            _playButton(
+              _selecting
+                  ? null
+                  : () => _playTile(
+                      lead,
+                      grid == null ? null : _wallCellFor(grid, lead),
                     ),
-                  ),
-                )
-              else
-                _toolbarButton(
-                  Icons.refresh_rounded,
-                  '换一批',
-                  _refresh,
-                  glass: true,
+              size: 44,
+              label: '播放本批推荐',
+            ),
+          ],
+        );
+      }
+      return Row(
+        spacing: 6,
+        children: [
+          if (landscape)
+            Expanded(
+              child: Text(
+                focus?.title ?? _caption,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: DesktopPalette.heading(18).copyWith(
+                  shadows: const [Shadow(blurRadius: 4, color: Colors.black)],
                 ),
-              _playButton(
-                _selecting
-                    ? null
-                    : () => _playTile(
-                        lead,
-                        grid == null ? null : _wallCellFor(grid, lead),
-                      ),
-                size: 42,
-                label: '播放本批推荐',
               ),
-            ],
-          );
-        },
+            )
+          else
+            const Spacer(),
+          Semantics(
+            key: _moreAnchor,
+            label: '${actionsTrack.title}的歌曲操作',
+            excludeSemantics: true,
+            enabled: openMenu != null,
+            onTap: openMenu,
+            button: true,
+            child: _toolbarButton(
+              Icons.more_horiz_rounded,
+              '${actionsTrack.title}的歌曲操作',
+              openMenu,
+              glass: true,
+            ),
+          ),
+          if (app.accounts.isEmpty)
+            _toolbarButton(
+              Icons.login_rounded,
+              '登录',
+              () => app.go(PageId.login),
+              glass: true,
+            ),
+          if (_refreshing)
+            const SizedBox.square(
+              dimension: 40,
+              child: Center(
+                child: SizedBox.square(
+                  dimension: 15,
+                  child: CircularProgressIndicator(
+                    color: ink,
+                    strokeWidth: 1.6,
+                    semanticsLabel: '正在获取推荐',
+                  ),
+                ),
+              ),
+            )
+          else
+            _toolbarButton(Icons.refresh_rounded, '换一批', _refresh, glass: true),
+          _playButton(
+            _selecting
+                ? null
+                : () => _playTile(
+                    lead,
+                    grid == null ? null : _wallCellFor(grid, lead),
+                  ),
+            size: 42,
+            label: '播放本批推荐',
+          ),
+        ],
       );
+    },
+  );
 
   Widget _desktopNotices() => DecoratedBox(
     decoration: BoxDecoration(

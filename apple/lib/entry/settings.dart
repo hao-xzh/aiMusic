@@ -33,6 +33,7 @@ class _Settings extends StatefulWidget {
 }
 
 class _SettingsState extends State<_Settings> {
+  late final _aboutKey = GlobalKey();
   Json? _cache;
   int _cacheRequest = 0;
   String _aiStatus = '未配置';
@@ -252,9 +253,7 @@ class _SettingsState extends State<_Settings> {
       '允许与其他应用同时播放',
       'allowConcurrentPlayback',
       false,
-      subtitle: defaultTargetPlatform == TargetPlatform.android
-          ? '开启后，其他应用发声时 Pipo 不会主动暂停或降低音量。录音、来电、闹钟或断开耳机时仍会暂停'
-          : '开启后，其他应用发声时 Pipo 不会暂停或降低音量。来电、闹钟或断开耳机时仍会暂停',
+      subtitle: '开启后，Pipo 可与其他应用同时播放。遇到系统音频中断或耳机断开时，播放仍可能暂停',
     ),
     _preferenceToggle(
       '空间音频（杜比全景声）',
@@ -503,7 +502,14 @@ class _SettingsState extends State<_Settings> {
     onBack: app.back,
     body: LayoutBuilder(
       builder: (context, viewport) {
-        final wide = viewport.maxWidth >= (_desktopEntry ? 800 : 688);
+        final landscape = phoneLandscape(context);
+        final wide = landscape
+            ? _splitEntryColumns(context, viewport.maxWidth)
+            : viewport.maxWidth >= (_desktopEntry ? 800 : 688);
+        // Reparent the editor with its pending changes when the phone rotates.
+        final about = phoneLayout(context)
+            ? KeyedSubtree(key: _aboutKey, child: _about())
+            : _about();
         final status = [
           if (_reply case final text?) _entryNotice(text),
           if (_busy) _entryNotice('正在处理…'),
@@ -517,7 +523,7 @@ class _SettingsState extends State<_Settings> {
               _playback(),
               _preferences(),
               _mcp(),
-              _about(),
+              about,
               _storage(),
               ...status,
             ],
@@ -534,9 +540,15 @@ class _SettingsState extends State<_Settings> {
                     children: [_accounts(), _search(), _playback(), _storage()],
                   ),
                 ),
-                SizedBox(width: _desktopEntry ? 72 : 48),
+                SizedBox(
+                  width: landscape
+                      ? 24
+                      : _desktopEntry
+                      ? 72
+                      : 48,
+                ),
                 Expanded(
-                  child: Column(children: [_preferences(), _mcp(), _about()]),
+                  child: Column(children: [_preferences(), _mcp(), about]),
                 ),
               ],
             ),

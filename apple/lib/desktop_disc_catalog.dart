@@ -234,10 +234,12 @@ class DiscIndexHeader extends StatelessWidget {
     required this.title,
     required this.count,
     required this.actions,
+    this.compact = false,
   });
   final String title;
   final int count;
   final List<Widget> actions;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -264,7 +266,9 @@ class DiscIndexHeader extends StatelessWidget {
       ),
     );
     return Container(
-      constraints: phone
+      constraints: compact
+          ? const BoxConstraints(minHeight: 44)
+          : phone
           ? const BoxConstraints(minHeight: 54)
           : const BoxConstraints.tightFor(height: 54),
       margin: const EdgeInsets.fromLTRB(16, 0, 12, 4),
@@ -282,7 +286,7 @@ class DiscIndexHeader extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Expanded(
-            child: phone
+            child: phone && !compact
                 ? Wrap(
                     spacing: 9,
                     crossAxisAlignment: WrapCrossAlignment.center,

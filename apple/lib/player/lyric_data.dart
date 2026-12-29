@@ -36,7 +36,7 @@ class _Lyric {
   final int start, end;
   final List<_Word> words;
   final bool isTtml;
-  // Keep the source used by iOS and room exports separate from macOS TTML choices.
+  // Keep the source used by mobile and room exports separate from macOS TTML choices.
   final String? macText;
   final List<_Word>? macWords;
   final _MacTtmlVoice? macTtmlVoice;

@@ -1,16 +1,23 @@
 package app.pipo.flutter.preview
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Streams only the assistant's mono PCM. Music remains on the Flutter player. */
-internal class VoiceOutput(messenger: BinaryMessenger) {
+internal class VoiceOutput(messenger: BinaryMessenger, context: Context) {
     private val channel = MethodChannel(messenger, "pipo/voice")
+    private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var route: VoiceRoute? = null
+    private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val generation = AtomicInteger()
     private var track: AudioTrack? = null
@@ -18,13 +25,23 @@ internal class VoiceOutput(messenger: BinaryMessenger) {
     init {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
-                "stop" -> {
-                    generation.incrementAndGet()
-                    worker.execute {
-                        release()
-                        result.success(null)
+                "route", "speaker" -> {
+                    try {
+                        if (call.method == "route") {
+                            route?.close()
+                            val session = generation.get()
+                            route = VoiceRoute(audio) {
+                                if (generation.get() == session) channel.invokeMethod("route", it)
+                            }
+                            result.success(route?.start())
+                        } else {
+                            result.success(route?.select(call.argument<Boolean>("enabled") == true))
+                        }
+                    } catch (_: RuntimeException) {
+                        result.error("route", null, null)
                     }
                 }
+                "stop" -> stop(result)
                 "write" -> {
                     val bytes = call.argument<ByteArray>("pcm")
                     val rate = call.argument<Int>("sampleRate") ?: 0
@@ -32,9 +49,14 @@ internal class VoiceOutput(messenger: BinaryMessenger) {
                         result.error("invalid_audio", null, null)
                     } else {
                         val session = generation.get()
+                        val usage = if (route != null) {
+                            AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        } else {
+                            AudioAttributes.USAGE_MEDIA
+                        }
                         worker.execute {
                             try {
-                                write(bytes, rate, session)
+                                write(bytes, rate, session, usage)
                                 result.success(null)
                             } catch (_: RuntimeException) {
                                 release()
@@ -48,7 +70,7 @@ internal class VoiceOutput(messenger: BinaryMessenger) {
         }
     }
 
-    private fun write(bytes: ByteArray, rate: Int, session: Int) {
+    private fun write(bytes: ByteArray, rate: Int, session: Int, usage: Int) {
         if (generation.get() != session) return
         if (track?.sampleRate != rate) {
             release()
@@ -58,7 +80,7 @@ internal class VoiceOutput(messenger: BinaryMessenger) {
             require(minBytes > 0)
             track = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder()
                     .setSampleRate(rate).setChannelMask(channelMask).setEncoding(encoding).build())
@@ -77,21 +99,46 @@ internal class VoiceOutput(messenger: BinaryMessenger) {
         }
     }
 
-    private fun release() {
-        val output = track ?: return
+    private fun release(): Boolean {
+        val output = track ?: return true
         track = null
-        try {
-            if (output.playState == AudioTrack.PLAYSTATE_PLAYING) output.pause()
-            output.flush()
-        } finally {
-            output.release()
+        return try {
+            try {
+                if (output.playState == AudioTrack.PLAYSTATE_PLAYING) output.pause()
+                output.flush()
+            } finally {
+                output.release()
+            }
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    // Silence the old output before restoring the system route. A disconnected
+    // device must not prevent the Dart caller from reclaiming music focus.
+    private fun stop(result: MethodChannel.Result?) {
+        generation.incrementAndGet()
+        val ending = route
+        route = null
+        worker.execute {
+            val released = release()
+            main.post {
+                val restored = try {
+                    ending?.close()
+                    true
+                } catch (_: RuntimeException) {
+                    false
+                }
+                if (released && restored) result?.success(null)
+                else result?.error("audio", null, null)
+            }
         }
     }
 
     fun close() {
         channel.setMethodCallHandler(null)
-        generation.incrementAndGet()
-        worker.execute { release() }
+        stop(null)
         worker.shutdown()
     }
 }

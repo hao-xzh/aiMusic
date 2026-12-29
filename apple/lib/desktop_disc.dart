@@ -13,6 +13,12 @@ import 'desktop_film.dart';
 const desktopRailWidth = 62.0;
 const desktopTitleInset = 30.0;
 
+// Window-space inset for phone tabs only. Artwork can extend under the glass,
+// while the sidebar buttons stay clear of a landscape camera cutout.
+double phoneRailInset(BuildContext context) => phoneLandscape(context)
+    ? MediaQuery.viewPaddingOf(context).left + desktopRailWidth
+    : 0;
+
 // The home actions sit immediately above this floating surface.
 bool stackedDesktopDock(double width) => width < 700;
 double desktopDockExtent(double width) => stackedDesktopDock(width) ? 122 : 84;

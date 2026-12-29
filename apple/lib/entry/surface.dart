@@ -8,6 +8,12 @@ Color get _entryInk => _desktopEntry ? DesktopPalette.paper : ink;
 Color get _entryAccent => _desktopEntry ? DesktopPalette.gold : mint;
 Color get _entryMuted => _desktopEntry ? DesktopPalette.muted : muted;
 
+// Account actions and dropdowns need room for both the label and its value.
+bool _splitEntryColumns(BuildContext context, double width) {
+  final labelSize = MediaQuery.textScalerOf(context).scale(16);
+  return width >= 2 * math.max(256, 16 * labelSize) + 24;
+}
+
 class _EntrySurface extends StatelessWidget {
   const _EntrySurface({
     required this.onBack,
@@ -46,17 +52,22 @@ class _EntrySurface extends StatelessWidget {
           child: LayoutBuilder(
             builder: (context, size) {
               final phone = phoneLayout(context);
+              final landscape = phoneLandscape(context);
               final wide = size.maxWidth >= 860;
-              final inset = (size.maxWidth * 85 / 1258).clamp(
-                phone ? 16.0 : 24.0,
-                96.0,
-              );
+              final inset = landscape
+                  ? (size.maxWidth * .035).clamp(16.0, 32.0)
+                  : (size.maxWidth * 85 / 1258).clamp(
+                      phone ? 16.0 : 24.0,
+                      96.0,
+                    );
               final title = Semantics(
                 header: true,
                 child: Text(
                   heading,
                   style: DesktopPalette.heading(
-                    phone
+                    landscape
+                        ? 26
+                        : phone
                         ? (size.maxWidth * .075).clamp(24.0, 32.0)
                         : hasNavigation
                         ? (wide ? 58 : 38)
@@ -65,14 +76,21 @@ class _EntrySurface extends StatelessWidget {
                 ),
               );
               final poster = SizedBox(
-                width: size.maxWidth * (hasNavigation ? .45 : .36),
+                width: landscape
+                    ? (size.maxWidth * .26).clamp(136.0, 184.0)
+                    : size.maxWidth * (hasNavigation ? .45 : .36),
                 child: const AspectRatio(
                   aspectRatio: 564 / 194,
                   child: DesktopArtwork(DesktopScene.settings),
                 ),
               );
               return Padding(
-                padding: EdgeInsets.fromLTRB(inset, 12, inset, phone ? 24 : 64),
+                padding: EdgeInsets.fromLTRB(
+                  inset,
+                  landscape ? 4 : 12,
+                  inset,
+                  phone ? 24 : 64,
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

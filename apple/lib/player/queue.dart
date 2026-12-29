@@ -67,13 +67,13 @@ class QueuePage extends StatefulWidget {
 class _QueuePageState extends State<QueuePage> {
   final _indexVisible = ValueNotifier(false);
   Object? _queueLyrics;
-  Size? _viewport;
+  PhoneViewport? _viewport;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_overPlayer || !phoneLayout(context)) return;
-    final viewport = MediaQuery.sizeOf(context);
+    final viewport = phoneViewportOf(context);
     if (_viewport == viewport) return;
     _viewport = viewport;
     // Layout the underlying footer first after rotation. The library detail
@@ -449,9 +449,12 @@ class _QueuePageState extends State<QueuePage> {
   Widget _queueIndex(_QueueList list, double width, double available) {
     final count = _slots.tracks.length;
     final rows = count - widget.app.index.clamp(0, count);
+    final landscape = phoneLandscape(context);
+    final below = !landscape && width < 665;
+    final padding = landscape ? 6.0 : 10.0;
     final height = math.min(
-      (rows * discIndexRowHeight + 70).clamp(166.0, 422.0),
-      math.max(1.0, available - 20),
+      (rows * discIndexRowHeight + (landscape ? 54 : 70)).clamp(166.0, 422.0),
+      math.max(1.0, available - padding * 2),
     );
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -498,15 +501,15 @@ class _QueuePageState extends State<QueuePage> {
                   ),
                 ),
                 Align(
-                  alignment: width < 665
+                  alignment: below
                       ? Alignment.bottomCenter
                       : Alignment.topCenter,
                   child: Padding(
-                    padding: const EdgeInsets.all(10),
+                    padding: EdgeInsets.all(padding),
                     child: FractionalTranslation(
                       translation: Offset(
                         0,
-                        (1 - value) * (width < 665 ? .07 : -.07),
+                        (1 - value) * (below ? .07 : -.07),
                       ),
                       child: Opacity(opacity: value, child: menu),
                     ),
@@ -711,6 +714,7 @@ class _QueueListState extends State<_QueueList> {
           DiscIndexHeader(
             title: widget.roomPlayback ? '房间队列' : '播放队列',
             count: count + (app.current == null ? 0 : 1),
+            compact: phoneLandscape(context),
             actions: [
               if (!widget.roomPlayback) _PlaybackMode(app),
               _PlayerButton(

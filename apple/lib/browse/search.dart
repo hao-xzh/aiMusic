@@ -165,16 +165,22 @@ class _SearchPageState extends State<_SearchPage> {
       builder: (context, constraints) {
         final width = constraints.maxWidth;
         final height = constraints.maxHeight;
-        final wide = width >= 720;
         final phone = phoneLayout(context);
-        final short = phone && height < 280;
-        final inset = (width * 84 / 1258).clamp(18.0, 108.0);
+        final landscape = phoneLandscape(context);
+        final keyboard = landscape && View.of(context).viewInsets.bottom > 0;
+        final wide = width >= (landscape ? 480 : 720);
+        final short = landscape || (phone && height < 280);
+        final inset = landscape
+            ? (width * .035).clamp(14.0, 28.0)
+            : (width * 84 / 1258).clamp(18.0, 108.0);
         final innerWidth = width - 2 * inset;
         final submitted = _submitted.isNotEmpty;
         final query = _desktopQuery(
           submitted: submitted,
           compact: !wide || phone,
           short: short,
+          inlineCancel: keyboard,
+          landscape: landscape,
         );
         if (!submitted) {
           final artworkWidth = wide
@@ -186,7 +192,9 @@ class _SearchPageState extends State<_SearchPage> {
             width: artworkWidth,
             height: artworkHeight,
           );
-          final top = short
+          final top = landscape && !keyboard
+              ? (height * .10).clamp(8.0, 38.0)
+              : short
               ? 4.0
               : wide
               ? (height * 203 / 766).clamp(24.0, 242.0)
@@ -194,7 +202,7 @@ class _SearchPageState extends State<_SearchPage> {
           return Stack(
             fit: StackFit.expand,
             children: [
-              if (wide)
+              if (wide && !keyboard)
                 Positioned(
                   right: 0,
                   top: math.max(
@@ -213,13 +221,15 @@ class _SearchPageState extends State<_SearchPage> {
                     Padding(
                       padding: EdgeInsets.fromLTRB(inset, top, inset, 16),
                       child: SizedBox(
-                        width: wide
+                        width: landscape && wide && !keyboard
+                            ? innerWidth * .5
+                            : wide && !keyboard
                             ? math.min(500.0, width * 500 / 1258)
                             : innerWidth,
                         child: query,
                       ),
                     ),
-                    if (!wide) artwork,
+                    if (!wide && !keyboard) artwork,
                   ],
                 ),
               ),
@@ -236,18 +246,19 @@ class _SearchPageState extends State<_SearchPage> {
               children: [
                 query,
                 const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: _desktopResultsArtwork(
-                    math.min(innerWidth, (height * .24).clamp(64.0, 155.0)),
+                if (!landscape)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: _desktopResultsArtwork(
+                      math.min(innerWidth, (height * .24).clamp(64.0, 155.0)),
+                    ),
                   ),
-                ),
               ],
             ),
           );
         }
-        final queryWidth = innerWidth * .39;
-        final gap = (width * 96 / 1258).clamp(32.0, 112.0);
+        final queryWidth = landscape ? innerWidth * .42 : innerWidth * .39;
+        final gap = landscape ? inset : (width * 96 / 1258).clamp(32.0, 112.0);
         return Padding(
           padding: EdgeInsets.fromLTRB(inset, top, inset, 0),
           child: Row(
@@ -265,8 +276,15 @@ class _SearchPageState extends State<_SearchPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       query,
-                      const SizedBox(height: 48),
-                      _desktopResultsArtwork(math.min(queryWidth, 425.0)),
+                      if (!keyboard) ...[
+                        SizedBox(height: landscape ? 12 : 48),
+                        _desktopResultsArtwork(
+                          math.min(
+                            queryWidth,
+                            landscape ? height * .49 : 425.0,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -289,9 +307,19 @@ class _SearchPageState extends State<_SearchPage> {
     required bool submitted,
     required bool compact,
     required bool short,
+    required bool inlineCancel,
+    required bool landscape,
   }) {
     final sources = _configuredSources;
     final phone = phoneLayout(context);
+    final cancel = TextButton(
+      onPressed: () {
+        _focus.unfocus();
+        app.back();
+      },
+      style: TextButton.styleFrom(foregroundColor: DesktopPalette.muted),
+      child: const Text('取消'),
+    );
     final title = Text(
       '搜索',
       style: DesktopPalette.heading(
@@ -301,26 +329,18 @@ class _SearchPageState extends State<_SearchPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (phone)
+        if (phone && !inlineCancel)
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Flexible(child: title),
-              TextButton(
-                onPressed: () {
-                  _focus.unfocus();
-                  app.back();
-                },
-                style: TextButton.styleFrom(
-                  foregroundColor: DesktopPalette.muted,
-                ),
-                child: const Text('取消'),
-              ),
+              cancel,
             ],
           )
-        else
+        else if (!phone)
           title,
-        SizedBox(height: short ? 4 : (compact ? 16 : (submitted ? 25 : 33))),
+        if (!inlineCancel)
+          SizedBox(height: short ? 4 : (compact ? 16 : (submitted ? 25 : 33))),
         Container(
           constraints: BoxConstraints(minHeight: short ? 50 : 68),
           padding: EdgeInsets.only(bottom: short ? 2 : 13),
@@ -343,7 +363,11 @@ class _SearchPageState extends State<_SearchPage> {
                     textInputAction: TextInputAction.search,
                     style: TextStyle(
                       color: DesktopPalette.paper,
-                      fontSize: compact ? 21 : (submitted ? 29 : 25),
+                      fontSize: landscape
+                          ? 17
+                          : compact
+                          ? 21
+                          : (submitted ? 29 : 25),
                     ),
                     decoration: const InputDecoration(
                       isDense: true,
@@ -368,39 +392,60 @@ class _SearchPageState extends State<_SearchPage> {
                       if (phone) _focus.requestFocus();
                     },
                   ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: value.text.trim().isEmpty ? null : _submit,
-                  style: FilledButton.styleFrom(
-                    foregroundColor: DesktopPalette.background,
-                    backgroundColor: DesktopPalette.paper,
-                    disabledForegroundColor: DesktopPalette.background,
-                    disabledBackgroundColor: DesktopPalette.paper,
-                    minimumSize: const Size(95, 41),
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    textStyle: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
+                if (landscape && submitted)
+                  IconButton.filled(
+                    tooltip: '搜索',
+                    onPressed: value.text.trim().isEmpty ? null : _submit,
+                    style: IconButton.styleFrom(
+                      foregroundColor: DesktopPalette.background,
+                      backgroundColor: DesktopPalette.paper,
                     ),
+                    icon: const Icon(Icons.search_rounded, size: 18),
+                  )
+                else ...[
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: value.text.trim().isEmpty ? null : _submit,
+                    style: FilledButton.styleFrom(
+                      foregroundColor: DesktopPalette.background,
+                      backgroundColor: DesktopPalette.paper,
+                      disabledForegroundColor: DesktopPalette.background,
+                      disabledBackgroundColor: DesktopPalette.paper,
+                      minimumSize: const Size(95, 41),
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      visualDensity: VisualDensity.standard,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    icon: const Icon(Icons.search_rounded, size: 18),
+                    label: const Text('搜索'),
                   ),
-                  icon: const Icon(Icons.search_rounded, size: 18),
-                  label: const Text('搜索'),
-                ),
+                ],
+                if (inlineCancel && !submitted) cancel,
               ],
             ),
           ),
         ),
         if (sources.isNotEmpty) ...[
-          const SizedBox(height: 15),
+          SizedBox(height: landscape ? 8 : 15),
           Text(
             '搜索范围：${sources.map(_sourceName).join('、')}',
             style: const TextStyle(color: DesktopPalette.muted, fontSize: 13),
           ),
         ],
+        if (inlineCancel && submitted)
+          Align(alignment: Alignment.centerRight, child: cancel),
         if (!submitted) ...[
-          SizedBox(height: compact ? 22 : 31),
+          SizedBox(
+            height: landscape
+                ? 8
+                : compact
+                ? 22
+                : 31,
+          ),
           TextButton(
             onPressed: () {
               _focus.unfocus();
@@ -466,6 +511,7 @@ class _SearchPageState extends State<_SearchPage> {
     Widget? beforeResults,
   }) {
     final results = _results;
+    final landscape = phoneLandscape(context);
     final more = _offsets.keys.where((id) => !_failed.contains(id)).toList();
     final hasError = _failed.isNotEmpty;
     return CustomScrollView(
@@ -481,7 +527,7 @@ class _SearchPageState extends State<_SearchPage> {
               if (results.isNotEmpty) ...[
                 SliverToBoxAdapter(
                   child: Container(
-                    constraints: const BoxConstraints(minHeight: 63),
+                    constraints: BoxConstraints(minHeight: landscape ? 48 : 63),
                     decoration: const BoxDecoration(
                       border: Border(
                         bottom: BorderSide(color: Color(0x56ffffff)),
@@ -490,7 +536,10 @@ class _SearchPageState extends State<_SearchPage> {
                     child: Row(
                       children: [
                         Expanded(
-                          child: Text('歌曲', style: DesktopPalette.heading(28)),
+                          child: Text(
+                            '歌曲',
+                            style: DesktopPalette.heading(landscape ? 21 : 28),
+                          ),
                         ),
                         TextButton.icon(
                           onPressed: () => _play(app, results),
@@ -508,7 +557,7 @@ class _SearchPageState extends State<_SearchPage> {
                 SliverList.builder(
                   itemCount: results.length,
                   itemBuilder: (_, index) =>
-                      _desktopTrack(context, results[index], index),
+                      _desktopTrack(context, results[index], index, landscape),
                 ),
               ],
               SliverToBoxAdapter(
@@ -553,7 +602,12 @@ class _SearchPageState extends State<_SearchPage> {
     );
   }
 
-  Widget _desktopTrack(BuildContext context, Track track, int index) {
+  Widget _desktopTrack(
+    BuildContext context,
+    Track track,
+    int index,
+    bool landscape,
+  ) {
     final color = app.current?.key == track.key
         ? DesktopPalette.gold
         : DesktopPalette.paper;
@@ -569,11 +623,11 @@ class _SearchPageState extends State<_SearchPage> {
         onLongPress: showActions,
         onSecondaryTap: showActions,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 84),
+          constraints: BoxConstraints(minHeight: landscape ? 64 : 84),
           child: Row(
             children: [
               SizedBox(
-                width: 38,
+                width: landscape ? 26 : 38,
                 child: ExcludeSemantics(
                   child: Text(
                     (index + 1).toString().padLeft(2, '0'),
@@ -585,10 +639,14 @@ class _SearchPageState extends State<_SearchPage> {
                   ),
                 ),
               ),
-              _artwork(track.cover, size: 51, radius: 5),
+              _artwork(track.cover, size: landscape ? 40 : 51, radius: 5),
               Expanded(
                 child: Padding(
-                  padding: const EdgeInsets.only(left: 17, top: 10, bottom: 10),
+                  padding: EdgeInsets.only(
+                    left: landscape ? 10 : 17,
+                    top: landscape ? 7 : 10,
+                    bottom: landscape ? 7 : 10,
+                  ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [

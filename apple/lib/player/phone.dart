@@ -9,9 +9,11 @@ bool _hasPhoneTranslation(_Lyric line) =>
     line.companions.any(_hasPhoneTranslation);
 
 extension _PhonePlayerLayout on _PlayerPageState {
-  Widget _phoneStage(double width, double height, bool returnPortrait) {
+  Widget _phoneStage(double width, double height) {
     final app = _app;
-    final wide = width > height;
+    final wide = phoneLandscape(context);
+    final safe = MediaQuery.paddingOf(context);
+    final gutter = wide ? math.max(safe.left, safe.right) : 0.0;
     final transition = _queueTransition(context);
     final art = transition?.displayedTrack(app) ?? app.current;
     final palette = _sample?.roomPalette ?? _emptyRoom;
@@ -44,7 +46,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
             glyph: _Glyph.down,
             color: ink,
           ),
-          if (returnPortrait)
+          if (wide)
             _PlayerButton(
               '返回竖屏',
               () => unawaited(app.returnToPortrait()),
@@ -61,6 +63,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
               style: const TextStyle(color: Colors.white60, fontSize: 13),
             ),
           ),
+          if (wide) const SizedBox(width: 44),
           SizedBox.square(dimension: 44, child: phoneSettingsButton(app)),
         ],
       ),
@@ -74,14 +77,18 @@ extension _PhonePlayerLayout on _PlayerPageState {
             builder: (context, box) {
               final w = box.maxWidth, h = box.maxHeight;
               if (w <= 0 || h <= 0) return const SizedBox.shrink();
-              final diameter = math.min(w * 1.13, h * (wide ? 1.04 : 1.34));
+              final diameter = wide
+                  ? _stageDiscDiameter(w, h)
+                  : math.min(w * 1.13, h * 1.34);
               double arc() => ui.lerpDouble(
                 _visibleDisc,
                 _phoneFocusedArc,
                 _content.value,
               )!;
               final lyricInsets = wide
-                  ? const EdgeInsets.only(left: 26, right: 10)
+                  ? EdgeInsets.symmetric(
+                      horizontal: (w - _stageLyricWidth(w)) / 2,
+                    )
                   : EdgeInsets.zero;
               Rect discFrame(double visible) => Rect.fromLTWH(
                 (w - diameter) / 2,
@@ -89,113 +96,107 @@ extension _PhonePlayerLayout on _PlayerPageState {
                 diameter,
                 diameter,
               );
-              // The disc must extend under the real rounded transport. Clip
-              // only the landscape column, which has no panel below it.
-              return ClipRect(
+              // Match the horizontal Hero's final arc at the transport edge.
+              // In portrait the print extends under the two rounded corners.
+              // The lyric canvas always runs behind the foreground record.
+              return Stack(
+                fit: StackFit.expand,
                 clipBehavior: wide ? Clip.hardEdge : Clip.none,
-                child: Stack(
-                  fit: StackFit.expand,
-                  clipBehavior: Clip.none,
-                  children: [
-                    Padding(
-                      padding: lyricInsets,
-                      child: AnimatedBuilder(
-                        animation: turns,
-                        builder: (_, _) {
-                          final visible = arc();
-                          final settled = clear() && !_content.isAnimating;
-                          final lines = _lines(
-                            palette,
-                            wide,
-                            focus: _content.value,
-                            typeWindow: (1 - diameter * visible / h).clamp(
-                              0.0,
-                              1.0,
+                children: [
+                  Padding(
+                    padding: lyricInsets,
+                    child: AnimatedBuilder(
+                      animation: turns,
+                      builder: (_, _) {
+                        final visible = arc();
+                        final settled = clear() && !_content.isAnimating;
+                        final lines = _lines(
+                          palette,
+                          wide,
+                          focus: _content.value,
+                          typeWindow: (1 - diameter * visible / h).clamp(
+                            0.0,
+                            1.0,
+                          ),
+                          settled: settled,
+                          foregroundDisc: art == null || !settled
+                              ? null
+                              : discFrame(visible).shift(
+                                  Offset(-lyricInsets.left, -lyricInsets.top),
+                                ),
+                        );
+                        // Only center the empty state above the print. The lyrics
+                        // run all the way behind the projected disc below.
+                        if (_lyrics.isEmpty) {
+                          return FractionalTranslation(
+                            translation: Offset(
+                              0,
+                              -diameter * visible / (2 * h),
                             ),
-                            settled: settled,
-                            foregroundDisc: art == null || !settled
-                                ? null
-                                : discFrame(visible).shift(
-                                    Offset(-lyricInsets.left, -lyricInsets.top),
-                                  ),
+                            child: lines,
                           );
-                          // Only center the empty state above the print. The lyrics
-                          // run all the way behind the projected disc below.
-                          if (_lyrics.isEmpty) {
-                            return FractionalTranslation(
-                              translation: Offset(
-                                0,
-                                -diameter * visible / (2 * h),
-                              ),
-                              child: lines,
-                            );
-                          }
-                          return lines;
-                        },
-                      ),
+                        }
+                        return lines;
+                      },
                     ),
-                    if (art != null)
-                      AnimatedBuilder(
-                        animation: turns,
-                        builder: (context, _) {
-                          final visible = arc();
-                          final landed = clear();
-                          return Positioned.fromRect(
-                            rect: discFrame(visible),
-                            child: Opacity(
-                              opacity:
-                                  transition?.previewing.value == art.key ||
-                                      _menuTrackKey == art.key
-                                  ? 0
-                                  : 1,
-                              child: Semantics(
-                                label: _immersive ? '退出歌词聚焦' : '聚焦歌词',
-                                button: true,
+                  ),
+                  if (art != null)
+                    AnimatedBuilder(
+                      animation: turns,
+                      builder: (context, _) {
+                        final visible = arc();
+                        final landed = clear();
+                        return Positioned.fromRect(
+                          rect: discFrame(visible),
+                          child: Opacity(
+                            opacity:
+                                transition?.previewing.value == art.key ||
+                                    _menuTrackKey == art.key
+                                ? 0
+                                : 1,
+                            child: Semantics(
+                              label: _immersive ? '退出歌词聚焦' : '聚焦歌词',
+                              button: true,
+                              onTap: () => _setLyrics(!_immersive),
+                              onLongPress: () => _discActions(art),
+                              child: GestureDetector(
+                                key: ValueKey(art.key),
+                                excludeFromSemantics: true,
                                 onTap: () => _setLyrics(!_immersive),
+                                onDoubleTap: () => app.go(PageId.chat),
                                 onLongPress: () => _discActions(art),
-                                child: GestureDetector(
-                                  key: ValueKey(art.key),
-                                  excludeFromSemantics: true,
-                                  onTap: () => _setLyrics(!_immersive),
-                                  onDoubleTap: () => app.go(PageId.chat),
-                                  onLongPress: () => _discActions(art),
-                                  onSecondaryTap: () => _discActions(art),
-                                  child: _PlayingDisc(
-                                    key: transition?.target,
-                                    track: art,
-                                    tag: _discTag(art),
-                                    visible: visible,
-                                    playing: app.playing,
-                                    active: landed && !reduce,
-                                    hdrActive: landed && !_content.isAnimating,
-                                  ),
+                                onSecondaryTap: () => _discActions(art),
+                                child: _PlayingDisc(
+                                  key: transition?.target,
+                                  track: art,
+                                  tag: _discTag(art),
+                                  visible: visible,
+                                  playing: app.playing,
+                                  active: landed && !reduce,
+                                  hdrActive: landed && !_content.isAnimating,
                                 ),
                               ),
                             ),
-                          );
-                        },
-                      ),
-                    if (!_immersive && active) ...[
+                          ),
+                        );
+                      },
+                    ),
+                  if (!_immersive && active) ...[
+                    Positioned(
+                      left: 18,
+                      right: 18,
+                      bottom: 10,
+                      child: Center(child: AssistantCaption(app)),
+                    ),
+                    if (!app.pref('hideAiPetOrb', true) &&
+                        !assistantActive(app))
                       Positioned(
-                        left: 18,
-                        right: 18,
-                        bottom: wide
-                            ? MediaQuery.paddingOf(context).bottom + 10
-                            : 10,
-                        child: Center(child: AssistantCaption(app)),
+                        right: 12,
+                        bottom: 14,
+                        child: AssistantOrb(app, attached: true),
                       ),
-                      if (!app.pref('hideAiPetOrb', true) &&
-                          !assistantActive(app))
-                        Positioned(
-                          right: 12,
-                          bottom: wide
-                              ? MediaQuery.paddingOf(context).bottom + 14
-                              : 14,
-                          child: AssistantOrb(app, attached: true),
-                        ),
-                    ],
                   ],
-                ),
+                ],
               );
             },
           ),
@@ -222,25 +223,28 @@ extension _PhonePlayerLayout on _PlayerPageState {
           size: Size(width, height),
           active: active && !reduce,
           playing: app.playing && !reduce,
-          clearance: Offset(wide ? .27 : .49, .4),
+          clearance: Offset(
+            wide
+                ? (_stageLyricWidth(width - 2 * gutter) / 2 + 12) / width
+                : .49,
+            .4,
+          ),
         ),
         SafeArea(
           bottom: false,
-          child: wide
-              ? Row(
-                  children: [
-                    Expanded(child: stage),
-                    Expanded(
-                      child: Center(child: ClipRect(child: controls)),
-                    ),
-                  ],
-                )
-              : Column(
-                  children: [
-                    Expanded(child: stage),
-                    controls,
-                  ],
+          left: !wide,
+          right: !wide,
+          child: Column(
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: gutter),
+                  child: stage,
                 ),
+              ),
+              controls,
+            ],
+          ),
         ),
       ],
     );
@@ -333,6 +337,19 @@ class _PhoneDiscActionsState extends State<_PhoneDiscActions> {
   );
 }
 
+// A vertical pull on the progress cord belongs to its spring, not the sheet.
+Widget _phoneSeekTarget(Widget progress) => RawGestureDetector(
+  excludeFromSemantics: true,
+  gestures: {
+    EagerGestureRecognizer:
+        GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+          EagerGestureRecognizer.new,
+          (_) {},
+        ),
+  },
+  child: progress,
+);
+
 class _PhoneTransport extends StatelessWidget {
   const _PhoneTransport({
     required this.app,
@@ -363,15 +380,20 @@ class _PhoneTransport extends StatelessWidget {
   Widget build(BuildContext context) {
     final track = app.current;
     final liked = track != null && app.liked(track);
+    final wide = phoneLandscape(context);
     final compact = MediaQuery.sizeOf(context).height < 665;
-    final button = compact ? 49.0 : 57.0;
+    final button = wide
+        ? 44.0
+        : compact
+        ? 49.0
+        : 57.0;
     final timing = DesktopLyricClock.of(app)..sync();
     final caption = _TrackTitle(
       track: track,
       color: ink,
       dim: Colors.white60,
       titleSize: compact ? 16 : 19,
-      subSize: 13,
+      subSize: wide ? 12 : 13,
       playingDolby: app.playingDolby,
     );
     final identity = Row(
@@ -432,6 +454,7 @@ class _PhoneTransport extends StatelessWidget {
       ],
     );
     final transport = Row(
+      mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
         if (app.externalPlayback)
@@ -476,6 +499,7 @@ class _PhoneTransport extends StatelessWidget {
       ],
     );
     final actions = Row(
+      mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
         _lyricModeButton(
@@ -493,6 +517,92 @@ class _PhoneTransport extends StatelessWidget {
         ),
       ],
     );
+    final progress = _phoneSeekTarget(
+      _ElasticProgress(
+        key: ValueKey((track?.key, app.clock)),
+        app: app,
+        color: ink,
+        lyricAt: timing.lyricAt,
+      ),
+    );
+    if (wide) {
+      // Let the glass meet the window edges while keeping every tap target
+      // clear of cutouts. Only the glass is clipped, not the elastic cord.
+      return Stack(
+        clipBehavior: Clip.none,
+        children: [
+          const Positioned.fill(
+            child: ClipRRect(
+              borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+              child: DesktopGlass.transport(),
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: LayoutBuilder(
+                builder: (context, box) {
+                  // Allow for all five transport and three action buttons
+                  // even before translation metadata arrives. Keeping the
+                  // height stable also fixes the Hero's landing position.
+                  const controlsWidth = 8 * 44.0;
+                  const identityWidth = 184.0;
+                  final width = box.maxWidth;
+                  final stacked =
+                      width < controlsWidth + identityWidth + 48 + 176;
+                  final inset = stacked ? 3.0 : 10.0;
+                  return Padding(
+                    padding: EdgeInsets.symmetric(vertical: inset),
+                    child: width >= controlsWidth + identityWidth + 16
+                        ? _horizontalControls(
+                            stacked: stacked,
+                            titleWidth: (width * .24).clamp(
+                              identityWidth,
+                              278.0,
+                            ),
+                            title: identity,
+                            transport: transport,
+                            progress: progress,
+                            actions: actions,
+                          )
+                        : SingleChildScrollView(
+                            clipBehavior: Clip.none,
+                            scrollDirection: Axis.horizontal,
+                            primary: false,
+                            child: SizedBox(
+                              width: math.max(controlsWidth, width),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const SizedBox(width: 2),
+                                      SizedBox(
+                                        width: identityWidth,
+                                        child: identity,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(child: progress),
+                                    ],
+                                  ),
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [transport, actions],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     return DecoratedBox(
       decoration: BoxDecoration(
         color: DesktopPalette.rail,
@@ -510,22 +620,7 @@ class _PhoneTransport extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             identity,
-            // Reserve vertical pulls on the cord for its own elastic feedback.
-            RawGestureDetector(
-              excludeFromSemantics: true,
-              gestures: {
-                EagerGestureRecognizer:
-                    GestureRecognizerFactoryWithHandlers<
-                      EagerGestureRecognizer
-                    >(EagerGestureRecognizer.new, (_) {}),
-              },
-              child: _ElasticProgress(
-                key: ValueKey((track?.key, app.clock)),
-                app: app,
-                color: ink,
-                lyricAt: timing.lyricAt,
-              ),
-            ),
+            progress,
             transport,
             SizedBox(height: compact ? 2 : 7),
             actions,
@@ -570,11 +665,12 @@ extension _PhoneQueueLayout on _QueuePageState {
       return anchor;
     }
     final safe = MediaQuery.paddingOf(context);
+    final left = phoneLandscape(context) ? phoneRailInset(context) : safe.left;
     return _phoneGlassInset.deflateRect(
       Rect.fromLTWH(
-        safe.left,
+        left,
         size.height - phoneFooterHeight(context, widget.app),
-        size.width - safe.horizontal,
+        math.max(1.0, size.width - left - safe.right),
         phoneBarHeight(context),
       ),
     );
@@ -587,7 +683,7 @@ extension _PhoneQueueLayout on _QueuePageState {
     Animation<double> motion,
   ) {
     final app = widget.app;
-    final wide = box.maxWidth > box.maxHeight;
+    final wide = phoneLandscape(context);
     final timing = DesktopLyricClock.of(app)..sync();
     // A full-screen drawer suspends the dock and the player underneath it.
     // Keep the scrub preview on the current recording after a skip here.
@@ -676,37 +772,24 @@ extension _PhoneQueueLayout on _QueuePageState {
     );
     final transport = FadeTransition(
       opacity: opacity,
-      child: SafeArea(top: wide, bottom: false, child: controls),
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        left: !wide,
+        right: !wide,
+        child: controls,
+      ),
     );
     // The artwork owns the entire window including the camera cutout. Only
     // foreground controls and the index are inset by the system safe area.
     return Material(
       type: MaterialType.transparency,
-      child: wide
-          ? Row(
-              children: [
-                Expanded(
-                  child: MediaQuery.removePadding(
-                    context: context,
-                    removeRight: true,
-                    child: browser,
-                  ),
-                ),
-                Expanded(
-                  child: MediaQuery.removePadding(
-                    context: context,
-                    removeLeft: true,
-                    child: Center(child: transport),
-                  ),
-                ),
-              ],
-            )
-          : Column(
-              children: [
-                Expanded(child: browser),
-                transport,
-              ],
-            ),
+      child: Column(
+        children: [
+          Expanded(child: browser),
+          transport,
+        ],
+      ),
     );
   }
 }
@@ -753,12 +836,18 @@ class _QueueHandleState extends State<_QueueHandle>
   _DesktopQueueTransitionState? _host;
   double _travel = 1;
   bool _settling = false;
+  PhoneViewport? _startViewport;
+
+  bool get _moved => _startViewport != _host?._viewport;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final enabled = TickerMode.valuesOf(context).enabled;
-    if (_source != null && !enabled) {
+    // The dock lives inside a SafeArea. Its overlay host still sees the
+    // original insets even when rotating between the two landscape sides.
+    MediaQuery.sizeOf(context);
+    if (_source != null && (!enabled || _moved)) {
       _lift.stop();
       _remove();
     }
@@ -773,6 +862,7 @@ class _QueueHandleState extends State<_QueueHandle>
     _settling = false;
     final host = _host;
     _host = null;
+    _startViewport = null;
     if (host != null && host.mounted && host.previewing.value != null) {
       host.previewStart = null;
       if (SchedulerBinding.instance.schedulerPhase ==
@@ -791,7 +881,7 @@ class _QueueHandleState extends State<_QueueHandle>
   void _move(DragUpdateDetails event) {
     final app = widget.app;
     if (_settling || _source == null) return;
-    if (app.page != _source || app.page == PageId.queue) {
+    if (_moved || app.page != _source || app.page == PageId.queue) {
       _remove();
       return;
     }
@@ -822,6 +912,7 @@ class _QueueHandleState extends State<_QueueHandle>
     final app = widget.app;
     final open =
         !canceled &&
+        !_moved &&
         speed < 620 &&
         (_lift.value > .23 || (speed < -620 && _lift.value > .013));
     if (_overlay != null) {
@@ -846,6 +937,7 @@ class _QueueHandleState extends State<_QueueHandle>
     if (!mounted) return;
     final commit =
         open &&
+        !_moved &&
         app.page == _source &&
         _host?._visibleRoute == true &&
         ModalRoute.isCurrentOf(context) == true;
@@ -871,6 +963,7 @@ class _QueueHandleState extends State<_QueueHandle>
       _lift.reset();
       _source = widget.app.page;
       _host = _queueTransition(context);
+      _startViewport = _host?._viewport;
       if (widget.dock case final view?) _host?.captureDock(view);
       final dock = _host?.phoneDock;
       _travel = _source == PageId.player || dock == null

@@ -22,6 +22,8 @@ final class PipoChannels {
     private let lifecycle: FlutterMethodChannel
     private var tasks = [Int: UIBackgroundTaskIdentifier]()
     private var taskToken = 0
+    private var voiceRouteObserver: NSObjectProtocol?
+    private var voiceSpeakerOverride = false
 
     private func endTask(_ token: Int) {
         if let task = tasks.removeValue(forKey: token) {
@@ -81,17 +83,38 @@ final class PipoChannels {
         voice.setMethodCallHandler { [weak self] call, result in
             guard let self else { result(nil); return }
             #if os(iOS)
+            if call.method == "route" {
+                self.observeVoiceRoute()
+                result(self.voiceSpeaker())
+                return
+            }
             if call.method == "speaker" {
                 let session = AVAudioSession.sharedInstance()
                 let enabled = (call.arguments as? [String:Any])?["enabled"] as? Bool ?? false
                 do {
+                    if self.voiceRouteObserver != nil && self.voiceSpeaker() == nil {
+                        result(nil)
+                        return
+                    }
                     try session.overrideOutputAudioPort(enabled ? .speaker : .none)
-                    result(session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker })
+                    if self.voiceRouteObserver != nil {
+                        self.voiceSpeakerOverride = enabled
+                        result(self.voiceSpeaker())
+                    } else {
+                        result(session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker })
+                    }
                 } catch { result(FlutterError(code: "route", message: "无法切换音频输出", details: nil)) }
                 return
             }
             #endif
-            if call.method == "stop" { self.stopVoice(); result(nil); return }
+            if call.method == "stop" {
+                self.stopVoice()
+                #if os(iOS)
+                self.endVoiceRoute()
+                #endif
+                result(nil)
+                return
+            }
             guard call.method == "write", let args = call.arguments as? [String: Any],
                   let pcm = args["pcm"] as? FlutterStandardTypedData,
                   let rate = args["sampleRate"] as? Int, (8000...96000).contains(rate) else {
@@ -119,6 +142,52 @@ final class PipoChannels {
         }
     }
     #if os(iOS)
+    // Only phone calls opt into route observation. A headset owns the output
+    // until it disconnects; never replace it with a built-in port on a late tap.
+    private func voiceSpeaker() -> Bool? {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard outputs.count == 1 else { return nil }
+        switch outputs[0].portType {
+        case .builtInSpeaker: return true
+        case .builtInReceiver: return false
+        default: return nil
+        }
+    }
+
+    private func observeVoiceRoute() {
+        guard voiceRouteObserver == nil else { return }
+        voiceRouteObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let self, self.voiceRouteObserver != nil else { return }
+            let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
+                self.clearVoiceSpeaker()
+            }
+            let speaker = self.voiceSpeaker()
+            if speaker != true { self.voiceSpeakerOverride = false }
+            self.voice.invokeMethod("route", arguments: speaker)
+        }
+    }
+
+    private func clearVoiceSpeaker() {
+        guard voiceSpeakerOverride else { return }
+        voiceSpeakerOverride = false
+        if voiceSpeaker() == true {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+        }
+    }
+
+    private func endVoiceRoute() {
+        if let observer = voiceRouteObserver {
+            NotificationCenter.default.removeObserver(observer)
+            voiceRouteObserver = nil
+        }
+        clearVoiceSpeaker()
+    }
+
+    deinit { endVoiceRoute() }
+
     // Only the catalog identifier and transport state cross this channel.
     @MainActor
     @available(iOS 15.0, *)

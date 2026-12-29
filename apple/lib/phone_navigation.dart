@@ -20,8 +20,7 @@ class _PhoneFooter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final landscape =
-        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final landscape = phoneLandscape(context);
     final dock = app.current == null ? null : _MiniDock(app, phone: true);
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -64,19 +63,17 @@ class _PhoneFooter extends StatelessWidget {
                             )
                           : Icon(icon, size: 23, color: color),
                     ),
-                    if (!landscape) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: color,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                        ),
+                    const SizedBox(height: 3),
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: color,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
                       ),
-                    ],
+                    ),
                   ],
                 );
               },
@@ -86,59 +83,85 @@ class _PhoneFooter extends StatelessWidget {
       );
     }
 
-    final tabs = SizedBox(
-      height: landscape ? 52 : 58,
-      child: Row(
+    final tabs = landscape
+        ? null
+        : SizedBox(
+            height: 58,
+            child: Row(
+              children: [
+                for (final (id, label, icon) in _destinations.take(4))
+                  tab(id, label, icon),
+                tab(PageId.chat, '助手', Icons.auto_awesome_rounded),
+              ],
+            ),
+          );
+    // Keep the dock in the same slot on rotation, including while a queue
+    // popup is measuring it. Landscape navigation lives entirely on the rail.
+    final reveal = motion;
+    final swipe = edge;
+    return SafeArea(
+      top: false,
+      minimum: EdgeInsets.only(
+        left: page == PageId.home ? phoneRailInset(context) : 0,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          for (final (id, label, icon) in _destinations.take(4))
-            tab(id, label, icon),
-          tab(PageId.chat, '助手', Icons.auto_awesome_rounded),
+          ?dock,
+          if (tabs != null)
+            if (reveal == null || swipe == null)
+              tabs
+            else
+              AnimatedBuilder(
+                animation: Listenable.merge([reveal, swipe]),
+                child: tabs,
+                builder: (_, menu) {
+                  final progress =
+                      _pageCurve.transform(reveal.value) * (1 - swipe.value);
+                  return ClipRect(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      heightFactor: 1 - progress,
+                      child: IgnorePointer(
+                        ignoring: progress > 0,
+                        child: Opacity(opacity: 1 - progress, child: menu),
+                      ),
+                    ),
+                  );
+                },
+              ),
         ],
       ),
     );
-    Widget bar(double reveal) {
-      final menu = IgnorePointer(
-        ignoring: reveal > 0,
-        child: Opacity(opacity: 1 - reveal, child: tabs),
-      );
-      // The open queue remeasures this dock after rotation. Keep its element
-      // mounted while switching between natural height and remaining width.
-      final inline = landscape && dock != null;
-      return Flex(
-        direction: inline ? Axis.horizontal : Axis.vertical,
-        mainAxisSize: inline ? MainAxisSize.max : MainAxisSize.min,
-        children: [
-          if (dock != null) Expanded(flex: inline ? 1 : 0, child: dock),
-          ClipRect(
-            child: Align(
-              widthFactor: inline ? 1 - reveal : null,
-              heightFactor: inline ? null : 1 - reveal,
-              alignment: inline ? Alignment.center : Alignment.topCenter,
-              child: inline
-                  ? SizedBox(
-                      width: (MediaQuery.sizeOf(context).width * .35).clamp(
-                        186.0,
-                        310.0,
-                      ),
-                      child: menu,
-                    )
-                  : menu,
-            ),
-          ),
-        ],
-      );
-    }
+  }
+}
 
-    return SafeArea(
-      top: false,
-      child: motion == null
-          ? bar(0)
-          : AnimatedBuilder(
-              animation: Listenable.merge([motion!, edge!]),
-              builder: (_, _) =>
-                  bar(_pageCurve.transform(motion!.value) * (1 - edge!.value)),
-            ),
-    );
+// A drag measured against the previous window must not dismiss the
+// reflowed page when the original pointer is released after rotation.
+mixin _RouteDragViewport<T extends StatefulWidget> on State<T> {
+  PhoneViewport? _viewport;
+  _PipoRoute? _dragRoute;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!phoneLayout(context)) return;
+    final viewport = phoneViewportOf(context);
+    final route = _dragRoute;
+    if (route != null && _viewport != viewport) {
+      _dragRoute = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _dragRoute == null && route.navigator != null) {
+          route.release(false);
+        }
+      });
+    }
+    _viewport = viewport;
+  }
+
+  void _cancelDrag() {
+    _dragRoute?.release(false);
+    _dragRoute = null;
   }
 }
 
@@ -160,11 +183,10 @@ class _PhoneSheet extends StatefulWidget {
   State<_PhoneSheet> createState() => _PhoneSheetState();
 }
 
-class _PhoneSheetState extends State<_PhoneSheet> {
+class _PhoneSheetState extends State<_PhoneSheet> with _RouteDragViewport {
   double _distance = 0;
   late double _travel;
   bool _blocked = false;
-
   @override
   Widget build(BuildContext context) {
     final route = widget.route;
@@ -173,6 +195,7 @@ class _PhoneSheetState extends State<_PhoneSheet> {
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onVerticalDragStart: (_) {
+          _dragRoute = route;
           _distance = 0;
           // The queue measures the rotated dock after layout. Read the latest
           // travel at touch-down and keep it fixed through this gesture.
@@ -183,10 +206,13 @@ class _PhoneSheetState extends State<_PhoneSheet> {
           if (!_blocked) route.startDrag();
         },
         onVerticalDragUpdate: (event) {
+          if (_dragRoute != route) return;
           _distance = (_distance + event.delta.dy).clamp(0.0, _travel);
           if (!_blocked) route.drag(_distance / _travel);
         },
         onVerticalDragEnd: (event) {
+          if (_dragRoute != route) return;
+          _dragRoute = null;
           final speed = event.primaryVelocity ?? 0;
           final back =
               speed > -650 &&
@@ -197,7 +223,7 @@ class _PhoneSheetState extends State<_PhoneSheet> {
             route.release(back);
           }
         },
-        onVerticalDragCancel: () => route.release(false),
+        onVerticalDragCancel: _cancelDrag,
         child: widget.child,
       ),
       builder: (_, sheet) {

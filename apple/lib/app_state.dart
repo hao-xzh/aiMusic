@@ -241,21 +241,39 @@ class AppState extends PlaybackEngine {
 
   @override
   Future<void> returnToPortrait() async {
-    if (!Platform.isIOS || page != PageId.player || _portraitLocked) return;
+    if (!isPhoneDevice || page != PageId.player || _portraitLocked) return;
     _portraitLocked = true;
     _coverChannel.setMethodCallHandler((call) async {
       if (call.method == 'upright') _releasePortrait();
     });
-    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-    if (_portraitLocked) await _coverChannel.invokeMethod<void>('portrait');
+    try {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
+      if (_portraitLocked) await _coverChannel.invokeMethod<void>('portrait');
+    } on PlatformException {
+      _releasePortrait();
+    } on MissingPluginException {
+      _releasePortrait();
+    }
   }
 
   void _releasePortrait() {
     if (!_portraitLocked) return;
     _portraitLocked = false;
     _coverChannel.setMethodCallHandler(null);
-    unawaited(_coverChannel.invokeMethod<void>('stopOrientation'));
+    unawaited(_stopWatchingOrientation());
     unawaited(SystemChrome.setPreferredOrientations([]));
+  }
+
+  Future<void> _stopWatchingOrientation() async {
+    try {
+      await _coverChannel.invokeMethod<void>('stopOrientation');
+    } on MissingPluginException {
+      // The phone activity may already have detached its method channel.
+    } on PlatformException {
+      // Unlocking the system orientation is independent of observer cleanup.
+    }
   }
 
   // Persist only a relative file name. iOS can relocate the app container.
@@ -1842,6 +1860,7 @@ class AppState extends PlaybackEngine {
   @override
   void dispose() {
     _disposed = true;
+    _releasePortrait();
     _artworkRequest?.close();
     listening.correctionCaption.removeListener(_showCorrection);
     listening.dispose();

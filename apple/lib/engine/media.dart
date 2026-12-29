@@ -1431,8 +1431,7 @@ class _PlaybackCache {
 class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
   _PipoAudioHandler(this.engine);
   final PlaybackEngine engine;
-  final bool _mobile =
-      (Platform.isIOS || Platform.isAndroid) && sharedDesktopStyle;
+  final bool _mobile = isPhoneDevice;
   bool get _closed => _mobile && engine._disposed;
   Uri? _artSource;
 

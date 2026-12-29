@@ -9,6 +9,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.view.OrientationEventListener
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,19 +21,29 @@ class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
     private var voice: VoiceOutput? = null
     private var lyricHdr: LyricHdrSurface? = null
+    private var portraitObserver: OrientationEventListener? = null
+    private var resumed = false
     private var pending: MethodChannel.Result? = null
     private val images = Executors.newSingleThreadExecutor()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
-        voice = VoiceOutput(messenger)
+        voice = VoiceOutput(messenger, applicationContext)
         if (Build.VERSION.SDK_INT >= 34) {
             lyricHdr = LyricHdrSurface(this, messenger, images)
         }
         picker = MethodChannel(messenger, "app.pipo.flutter/cover").also { channel ->
             channel.setMethodCallHandler { call, result ->
                 when {
+                    call.method == "portrait" -> {
+                        watchPortrait()
+                        result.success(null)
+                    }
+                    call.method == "stopOrientation" -> {
+                        stopWatchingPortrait()
+                        result.success(null)
+                    }
                     call.method != "pick" -> result.notImplemented()
                     pending != null -> result.error("busy", null, null)
                     else -> pickCover(result)
@@ -43,12 +54,38 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        portraitObserver?.enable()
         lyricHdr?.setResumed(true)
     }
 
     override fun onPause() {
+        resumed = false
+        portraitObserver?.disable()
         lyricHdr?.setResumed(false)
         super.onPause()
+    }
+
+    // The Flutter window is temporarily locked upright. Wait for the phone
+    // itself to return to portrait before restoring automatic rotation.
+    private fun watchPortrait() {
+        if (portraitObserver != null) return
+        val observer = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(angle: Int) {
+                if (!resumed || portraitObserver !== this) return
+                if (angle !in 0..30 && angle !in 330..359) return
+                stopWatchingPortrait()
+                picker?.invokeMethod("upright", null)
+            }
+        }
+        if (!observer.canDetectOrientation()) return
+        portraitObserver = observer
+        if (resumed) observer.enable()
+    }
+
+    private fun stopWatchingPortrait() {
+        portraitObserver?.disable()
+        portraitObserver = null
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -143,6 +180,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        stopWatchingPortrait()
         lyricHdr?.close()
         lyricHdr = null
         picker?.setMethodCallHandler(null)
@@ -155,6 +193,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        stopWatchingPortrait()
         images.shutdown()
         super.onDestroy()
     }

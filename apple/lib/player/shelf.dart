@@ -88,7 +88,7 @@ class _QueueShelfState extends State<_QueueShelf>
   }
 
   void _bindMotion() {
-    final motion = widget.fullScreen
+    final motion = widget.fullScreen || phoneLandscape(context)
         ? widget.lift ?? ModalRoute.of(context)?.animation
         : null;
     if (_catalogueMotion == motion) return;
@@ -449,10 +449,16 @@ class _QueueShelfState extends State<_QueueShelf>
     final key = widget.slots.keyIfPresent(index);
     final identity = app.queueItemIdentity(index);
     if (key == null || identity == null) return;
+    final landscape = phoneLandscape(context);
     bool stillSelected() =>
         mounted &&
         widget.slots.keyIfPresent(index) == key &&
-        app.queueItemIdentity(index) == identity;
+        app.queueItemIdentity(index) == identity &&
+        (!landscape ||
+            (!_transitioning &&
+                !_position.isAnimating &&
+                (_position.value - index).abs() <= .001 &&
+                ModalRoute.isCurrentOf(context) == true));
     if (togglePlaying && index == app.index && app.playing) {
       await app.setPlaying(false);
       return;
@@ -646,7 +652,7 @@ class _QueueShelfState extends State<_QueueShelf>
     final catalog = _catalog!;
     final full = widget.fullScreen;
     final phone = phoneLayout(context);
-    final motion = _catalogueMotion;
+    final motion = full ? _catalogueMotion : null;
     final locked = _selecting || _transitioning;
     Widget reveal(Widget child, double start, double end) {
       if (motion == null) return child;
@@ -679,8 +685,7 @@ class _QueueShelfState extends State<_QueueShelf>
       );
     }
 
-    // A phone queue shares one background across the fan, camera cutout
-    // and transport corners, including the second column in landscape.
+    // The fan, camera cutout and transport corners share one background.
     Widget backdrop(Widget child) {
       if (!phone || !full) return child;
       final view = MediaQuery.sizeOf(context);

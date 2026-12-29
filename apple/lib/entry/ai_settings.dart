@@ -81,6 +81,8 @@ class _AiSettings extends StatefulWidget {
 
 class _AiSettingsState extends State<_AiSettings> {
   static const _catalogVersion = 2;
+  late final _providerPane = GlobalKey();
+  late final _connectionPane = GlobalKey();
   final _base = TextEditingController();
   final _key = TextEditingController();
   final _preferences = SharedPreferencesAsync();
@@ -280,6 +282,7 @@ class _AiSettingsState extends State<_AiSettings> {
   }
 
   Widget _providerSection() => Column(
+    key: isPhoneDevice ? _providerPane : null,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       const Padding(
@@ -493,10 +496,11 @@ class _AiSettingsState extends State<_AiSettings> {
     );
   }
 
-  Widget _connection() => Column(
+  Widget _connection({required bool landscape}) => Column(
+    key: isPhoneDevice ? _connectionPane : null,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const SizedBox(height: 22),
+      SizedBox(height: landscape ? 10 : 22),
       _entryTextField(
         _key,
         label: 'API Key',
@@ -598,16 +602,20 @@ class _AiSettingsState extends State<_AiSettings> {
     onBack: widget.app.back,
     body: LayoutBuilder(
       builder: (context, viewport) {
+        final landscape = phoneLandscape(context);
+        final wide = landscape
+            ? _splitEntryColumns(context, viewport.maxWidth)
+            : viewport.maxWidth >= 688;
         final provider = [
-          if (phoneLayout(context)) const SizedBox(height: 18),
+          if (phoneLayout(context)) SizedBox(height: landscape ? 10 : 18),
           _providerSection(),
           _modelSection(),
         ];
         final connection = [
-          _connection(),
+          _connection(landscape: landscape),
           if (_provider == 'openai' && _model.isNotEmpty) _liveVoice(),
         ];
-        if (viewport.maxWidth < 688) {
+        if (!wide) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [...provider, ...connection],
@@ -617,7 +625,7 @@ class _AiSettingsState extends State<_AiSettings> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(child: Column(children: provider)),
-            const SizedBox(width: 48),
+            SizedBox(width: landscape ? 24 : 48),
             Expanded(child: Column(children: connection)),
           ],
         );

@@ -10,6 +10,7 @@ class LoginQrPanel extends StatelessWidget {
     required this.onRefresh,
     this.desktop = false,
     this.imageWidth = 200,
+    this.sideHeader,
   });
 
   final Widget? image;
@@ -17,21 +18,54 @@ class LoginQrPanel extends StatelessWidget {
   final VoidCallback? onRefresh;
   final bool desktop;
   final double imageWidth;
+  final Widget? sideHeader;
 
   @override
   Widget build(BuildContext context) {
+    final compact = phoneLandscape(context);
+    final side = sideHeader != null;
+    final controls = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ?sideHeader,
+        SizedBox(height: compact && !side ? 4 : 14),
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            status,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: DesktopPalette.paper, fontSize: 14),
+          ),
+        ),
+        SizedBox(height: compact && !side ? 4 : 10),
+        OutlinedButton(
+          onPressed: onRefresh,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: DesktopPalette.paper,
+            shape: const StadiumBorder(),
+            side: const BorderSide(color: DesktopPalette.line),
+          ),
+          child: const Text('刷新二维码'),
+        ),
+      ],
+    );
     return Container(
-      width: 400,
+      width: side ? 544 : 400,
       padding: EdgeInsets.symmetric(
-        horizontal: 16,
-        vertical: desktop ? 26 : 16,
+        horizontal: compact ? 12 : 16,
+        vertical: compact
+            ? 8
+            : desktop
+            ? 26
+            : 16,
       ),
       decoration: BoxDecoration(
         color: DesktopPalette.rail,
         borderRadius: BorderRadius.circular(26),
         border: Border.all(color: DesktopPalette.line),
       ),
-      child: Column(
+      child: Flex(
+        direction: side ? Axis.horizontal : Axis.vertical,
         mainAxisSize: MainAxisSize.min,
         children: [
           if (desktop) Text('扫码登录', style: DesktopPalette.heading(28)),
@@ -46,25 +80,8 @@ class LoginQrPanel extends StatelessWidget {
                 ),
               ),
             ),
-          const SizedBox(height: 14),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              status,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: DesktopPalette.paper, fontSize: 14),
-            ),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton(
-            onPressed: onRefresh,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: DesktopPalette.paper,
-              shape: const StadiumBorder(),
-              side: const BorderSide(color: DesktopPalette.line),
-            ),
-            child: const Text('刷新二维码'),
-          ),
+          if (side && image != null) const SizedBox(width: 16),
+          if (side) Expanded(child: controls) else controls,
         ],
       ),
     );

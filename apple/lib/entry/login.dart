@@ -20,6 +20,7 @@ class _LoginState extends State<_Login> {
 
   final _phone = TextEditingController();
   final _captcha = TextEditingController();
+  late final _formKey = GlobalKey();
   _LoginProvider? _provider;
   bool _showQr = false;
   bool _sending = false;
@@ -327,32 +328,77 @@ class _LoginState extends State<_Login> {
       child: LayoutBuilder(
         builder: (context, viewport) {
           final phone = phoneLayout(context);
-          final wide = viewport.maxWidth >= (phone ? 600 : 800);
-          final inset = (viewport.maxWidth * .065).clamp(20.0, 88.0);
+          final landscape = phoneLandscape(context);
+          final wide =
+              viewport.maxWidth >=
+              (landscape
+                  ? 500
+                  : phone
+                  ? 600
+                  : 800);
+          final split = landscape && wide;
+          final inset = landscape
+              ? (viewport.maxWidth * .036).clamp(12.0, 32.0)
+              : (viewport.maxWidth * .065).clamp(20.0, 88.0);
           final compact = phone || viewport.maxHeight < 620;
-          final gutter = phone
+          final gutter = landscape
+              ? 8.0
+              : phone
               ? (wide ? 12.0 : 18.0)
               : compact
               ? 24.0
               : 40.0;
-          final headingSize = phone
+          final headingSize = landscape
+              ? (viewport.maxWidth * .04).clamp(24.0, 34.0)
+              : phone
               ? (viewport.maxWidth * (wide ? .053 : .096)).clamp(28.0, 42.0)
               : wide
               ? (viewport.maxWidth * .05).clamp(38.0, compact ? 48.0 : 60.0)
               : 42.0;
+          final header = Row(
+            children: [
+              IconButton(
+                tooltip: '返回',
+                onPressed: widget.app.back,
+                color: DesktopPalette.paper,
+                icon: const Icon(Icons.arrow_back_rounded),
+              ),
+              const SizedBox(width: 12),
+              const Flexible(
+                child: Text(
+                  'PIPO',
+                  style: TextStyle(
+                    color: DesktopPalette.paper,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 6,
+                  ),
+                ),
+              ),
+            ],
+          );
           final intro = _desktopIntro(
             headingSize: headingSize,
             compact: compact,
+            landscape: landscape,
           );
           final feature = _provider == _LoginProvider.netease
               ? phone
                     ? ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 400),
-                        child: _neteaseForm(),
+                        child: _neteaseForm(
+                          landscapeHeight: landscape
+                              ? viewport.maxHeight
+                              : null,
+                        ),
                       )
                     : _desktopQrPanel()
               : ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 640),
+                  constraints: BoxConstraints(
+                    maxWidth: split
+                        ? math.max(160, (viewport.maxHeight - 16) * 640 / 520)
+                        : 640,
+                  ),
                   child: const AspectRatio(
                     aspectRatio: 640 / 520,
                     child: DesktopArtwork(DesktopScene.login),
@@ -369,30 +415,12 @@ class _LoginState extends State<_Login> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Row(
-                      children: [
-                        IconButton(
-                          tooltip: '返回',
-                          onPressed: widget.app.back,
-                          color: DesktopPalette.paper,
-                          icon: const Icon(Icons.arrow_back_rounded),
-                        ),
-                        const SizedBox(width: 12),
-                        const Text(
-                          'PIPO',
-                          style: TextStyle(
-                            color: DesktopPalette.paper,
-                            fontSize: 17,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 6,
-                          ),
-                        ),
-                      ],
-                    ),
-                    SizedBox(height: gutter),
+                    if (!split) ...[header, SizedBox(height: gutter)],
                     ConstrainedBox(
                       constraints: BoxConstraints(
-                        minHeight: wide
+                        minHeight: split
+                            ? math.max(0, viewport.maxHeight - 2 * gutter)
+                            : wide
                             ? math.max(0, viewport.maxHeight - 56 - gutter * 2)
                             : 0,
                       ),
@@ -401,7 +429,20 @@ class _LoginState extends State<_Login> {
                         child: wide
                             ? Row(
                                 children: [
-                                  Expanded(flex: 5, child: intro),
+                                  Expanded(
+                                    flex: 5,
+                                    child: split
+                                        ? Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              header,
+                                              SizedBox(height: gutter),
+                                              intro,
+                                            ],
+                                          )
+                                        : intro,
+                                  ),
                                   SizedBox(width: phone ? 20 : 36),
                                   Expanded(
                                     flex: 7,
@@ -432,6 +473,7 @@ class _LoginState extends State<_Login> {
   Widget _desktopIntro({
     required double headingSize,
     required bool compact,
+    required bool landscape,
   }) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -439,18 +481,30 @@ class _LoginState extends State<_Login> {
         '把两份喜欢，\n放在一起。',
         style: DesktopPalette.heading(headingSize).copyWith(height: 1.25),
       ),
-      SizedBox(height: compact ? 14 : 22),
-      const Text(
+      SizedBox(
+        height: landscape
+            ? 8
+            : compact
+            ? 14
+            : 22,
+      ),
+      Text(
         '登录网易云音乐和 QQ 音乐，两边的歌单和喜欢的歌曲会合并到资料库',
         style: TextStyle(
           color: DesktopPalette.muted,
-          fontSize: 16,
-          height: 1.6,
+          fontSize: landscape ? 14 : 16,
+          height: landscape ? 1.4 : 1.6,
         ),
       ),
-      SizedBox(height: compact ? 18 : 32),
+      SizedBox(
+        height: landscape
+            ? 12
+            : compact
+            ? 18
+            : 32,
+      ),
       Wrap(
-        spacing: 12,
+        spacing: landscape ? 8 : 12,
         runSpacing: 10,
         children: [
           _desktopProvider(
@@ -468,7 +522,7 @@ class _LoginState extends State<_Login> {
       if (_provider == null ||
           (_status.isNotEmpty && (_desktop || _provider == _LoginProvider.qq)))
         Padding(
-          padding: const EdgeInsets.only(top: 14),
+          padding: EdgeInsets.only(top: landscape ? 6 : 14),
           child: Text(
             _provider == null ? '选择要登录的平台' : _status,
             style: const TextStyle(color: DesktopPalette.muted, fontSize: 14),
@@ -482,6 +536,7 @@ class _LoginState extends State<_Login> {
     required String title,
     required VoidCallback onTap,
   }) {
+    final landscape = phoneLandscape(context);
     final selected = _provider == provider;
     final filled =
         selected || (_provider == null && provider == _LoginProvider.netease);
@@ -498,10 +553,14 @@ class _LoginState extends State<_Login> {
           disabledBackgroundColor: filled
               ? DesktopPalette.paper
               : Colors.transparent,
-          minimumSize: const Size(0, 56),
+          minimumSize: Size(0, landscape ? 48 : 56),
           padding: EdgeInsets.symmetric(
-            horizontal: _desktop ? 22 : 14,
-            vertical: 8,
+            horizontal: landscape
+                ? 10
+                : _desktop
+                ? 22
+                : 14,
+            vertical: landscape ? 6 : 8,
           ),
           shape: const StadiumBorder(),
           side: BorderSide(
@@ -531,13 +590,16 @@ class _LoginState extends State<_Login> {
     );
   }
 
-  Widget _desktopQrPanel() {
+  Widget _desktopQrPanel({double? landscapeHeight}) {
     final qr = _qr;
     return LoginQrPanel(
       image: qr == null ? null : _qrImage(qr, size: null),
       status: _qrStatus == _qrAwaitingScan ? _qrInstruction : _qrStatus,
       onRefresh: _busy ? null : _qrFlow,
       desktop: _desktop,
+      imageWidth: landscapeHeight == null
+          ? 200
+          : (landscapeHeight - 166).clamp(168.0, 200.0),
     );
   }
 
@@ -656,10 +718,11 @@ class _LoginState extends State<_Login> {
     );
   }
 
-  Widget _neteaseForm() {
+  Widget _neteaseForm({double? landscapeHeight}) {
     final name = _entryAccountName(widget.app, 'netease');
     final active = _desktopEntry ? DesktopPalette.gold : ink;
     return Column(
+      key: isPhoneDevice ? _formKey : null,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (name != null) _entryNotice('已登录 · $name'),
@@ -684,7 +747,7 @@ class _LoginState extends State<_Login> {
           ],
         ),
         if (_showQr && _desktopEntry)
-          _desktopQrPanel()
+          _desktopQrPanel(landscapeHeight: landscapeHeight)
         else if (_showQr) ...[
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 24),
@@ -700,7 +763,7 @@ class _LoginState extends State<_Login> {
             child: _entryAction('刷新二维码', _busy ? null : _qrFlow),
           ),
         ] else
-          ..._phoneForm(),
+          ..._phoneForm(compact: landscapeHeight != null),
       ],
     );
   }
@@ -715,7 +778,7 @@ class _LoginState extends State<_Login> {
     ),
   );
 
-  List<Widget> _phoneForm() {
+  List<Widget> _phoneForm({bool compact = false}) {
     final resend = _remaining(_resendAt);
     final login = _remaining(_loginAt);
     final sendLabel = _sending
@@ -729,7 +792,7 @@ class _LoginState extends State<_Login> {
         ? '$login 秒后可重试'
         : '登录';
     return [
-      const SizedBox(height: 18),
+      SizedBox(height: compact ? 8 : 18),
       _outlinedField(
         controller: _phone,
         keyboardType: TextInputType.phone,
@@ -737,7 +800,7 @@ class _LoginState extends State<_Login> {
         length: 11,
         prefix: Text('+86  ', style: TextStyle(color: _entryInk)),
       ),
-      const SizedBox(height: 18),
+      SizedBox(height: compact ? 10 : 18),
       _outlinedField(
         controller: _captcha,
         keyboardType: TextInputType.number,
@@ -751,7 +814,7 @@ class _LoginState extends State<_Login> {
           child: Text(sendLabel, style: const TextStyle(fontSize: 12)),
         ),
       ),
-      const SizedBox(height: 22),
+      SizedBox(height: compact ? 12 : 22),
       _EntryPress(
         label: loginLabel,
         onTap: _phoneOk && _captchaOk && !_busy && login == 0
@@ -765,7 +828,7 @@ class _LoginState extends State<_Login> {
       ),
       if (_status.isNotEmpty) _entryNotice(_status),
       Padding(
-        padding: const EdgeInsets.only(top: 14),
+        padding: EdgeInsets.only(top: compact ? 8 : 14),
         child: Text(
           '仅支持已注册的网易云音乐账号',
           style: TextStyle(color: _entryMuted, fontSize: 13),

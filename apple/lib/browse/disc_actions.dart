@@ -3,7 +3,7 @@ part of '../browse.dart';
 // Reserve the icon and its label before sizing the phone disc. Moving
 // the entire orbit keeps adjacent actions apart near a screen edge.
 class _PhoneOrbit {
-  _PhoneOrbit(BuildContext context, DiscMenuOrigin origin) {
+  _PhoneOrbit(BuildContext context, DiscMenuOrigin origin, int count) {
     final size = MediaQuery.sizeOf(context);
     final safe = MediaQuery.viewPaddingOf(
       context,
@@ -17,7 +17,12 @@ class _PhoneOrbit {
     final extent = math.max(1.0, radius - math.min(34.0, radius * .34));
     final center = safe.center - const Offset(0, 13.5);
     final preferred = origin.frame?.center ?? center;
-    final rx = math.min(spanX, radius + 9);
+    // On short phones height limits the disc, but the two lower labels
+    // still need a full button width between their centres.
+    final labelReach = phoneLandscape(context) && count > 1
+        ? (buttonWidth + 8) / (2 * math.sin(math.pi / count))
+        : 0.0;
+    final rx = math.min(spanX, math.max(radius + 9, labelReach));
     final ry = math.min(spanY, radius + 18);
     final offset = preferred - center;
     final hub =
@@ -63,7 +68,9 @@ class _DiscActionOrbit extends StatelessWidget {
     final animation = ModalRoute.of(context)!.animation!;
     final size = MediaQuery.sizeOf(context);
     final origin = phoneDisc;
-    final phone = origin == null ? null : _PhoneOrbit(context, origin);
+    final phone = origin == null
+        ? null
+        : _PhoneOrbit(context, origin, actions.length);
     final plane = phone == null
         ? rim!.measure()
         : (edge: DiscMenuOrigin.edge(phone.disc), diameter: phone.disc.width);

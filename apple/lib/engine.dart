@@ -577,7 +577,7 @@ abstract class PlaybackEngine extends Pipo {
     required bool active,
     required bool live,
   }) async {
-    if (_disposed || !(Platform.isAndroid || Platform.isIOS)) return;
+    if (_disposed || !isMobilePlatform) return;
     if (active) {
       if (_voiceCaptures.containsKey(token)) return;
       _voiceCaptures[token] = live;
@@ -2195,7 +2195,7 @@ abstract class PlaybackEngine extends Pipo {
     _disposed = true;
     _androidFocus?.dispose();
     _voiceCaptures.clear();
-    if (Platform.isIOS || Platform.isAndroid) _media?._clearMobileSession();
+    _media?._clearMobileSession();
     _cancelPlaybackChecks();
     _cancelRender();
     for (final listener in _listeners) {

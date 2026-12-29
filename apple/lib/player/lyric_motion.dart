@@ -157,11 +157,9 @@ extension _DesktopLyricPainting on _LyricsPainter {
     final pivot = Offset(slot.width / 2, top + slot.height / 2);
     final shift = pivot * (1 - zoom);
     final blurred = blur > .05;
-    // The Android gainmap uses sharp atlas masks. Let Flutter alone draw the
-    // row until its offscreen blur has cleared.
-    final rowGlyphs = blurred && defaultTargetPlatform == TargetPlatform.android
-        ? null
-        : glyphs;
+    // Both phone compositors draw sharp glyph masks. During the transition
+    // let the blurred Flutter row finish before adding native highlights.
+    final rowGlyphs = blurred && !_macPlayer ? null : glyphs;
     final firstGlyph = glyphs?.length ?? 0;
     canvas.save();
     canvas.translate(shift.dx, shift.dy);
