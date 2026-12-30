@@ -240,11 +240,23 @@ class _PhoneSheetState extends State<_PhoneSheet>
   double _distance = 0;
   late double _travel;
   bool _blocked = false;
+  Widget? _gestures;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didUpdateWidget(_PhoneSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.route != widget.route ||
+        oldWidget.queue != widget.queue ||
+        oldWidget.dockQueue != widget.dockQueue ||
+        !identical(oldWidget.child, widget.child)) {
+      _gestures = null;
+    }
   }
 
   @override
@@ -271,9 +283,9 @@ class _PhoneSheetState extends State<_PhoneSheet>
   @override
   Widget build(BuildContext context) {
     final route = widget.route;
-    // ModalRoute already rebuilds its transitionsBuilder with every route
-    // tick. The sheet needs no second subscription to that same animation.
-    final sheet = GestureDetector(
+    // Both routes rebuild their transitions on each queue tick. The gesture
+    // recognizers only need an update if the route, hit area or child changes.
+    final sheet = _gestures ??= GestureDetector(
       behavior: widget.queue && !widget.dockQueue
           ? HitTestBehavior.deferToChild
           : HitTestBehavior.translucent,

@@ -13,6 +13,17 @@ class _QueueSlots {
   (String, int)? keyIfPresent(int index) =>
       index >= 0 && index < tracks.length ? keyAt(index) : null;
 
+  // An immutable queue can grow during a flight. Identical entries keep
+  // their occurrence numbers, including repeated songs in the prefix.
+  bool appendsTo(_QueueSlots previous) {
+    final before = previous.tracks;
+    if (before.isEmpty || tracks.length <= before.length) return false;
+    for (var i = 0; i < before.length; i++) {
+      if (!identical(tracks[i], before[i])) return false;
+    }
+    return true;
+  }
+
   // The index needs only visible rows. Keep occurrence numbering stable
   // across duplicates without scanning the entire tail on its first frame.
   (String, int) keyAt(int index) {
@@ -62,6 +73,21 @@ class QueuePage extends StatefulWidget {
 
   @override
   State<QueuePage> createState() => _QueuePageState();
+}
+
+// The catalogue fades continuously, but only its landing status changes
+// hit testing. Follow the new route animation when a drag preview commits.
+class _PhoneQueueGate extends StatusTransitionWidget {
+  const _PhoneQueueGate({required super.animation, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => PlayerHighRefresh.wrap(
+    AbsorbPointer(absorbing: !animation.isCompleted, child: child),
+    // The first route frame can precede the Hero, notably while paused.
+    enabled: !MediaQuery.disableAnimationsOf(context),
+    motion: animation,
+  );
 }
 
 class _QueuePageState extends State<QueuePage> {
@@ -333,13 +359,16 @@ class _QueuePageState extends State<QueuePage> {
       },
       child: CallbackShortcuts(
         bindings: {const SingleActivator(LogicalKeyboardKey.escape): close},
-        child: AnimatedBuilder(
-          animation: motion,
-          builder: (_, child) =>
-              AbsorbPointer(absorbing: !motion.isCompleted, child: child),
-          child: !_macPlayer
-              ? _phoneQueue(shelf, list, motion)
-              : FadeTransition(
+        child: !_macPlayer
+            ? _PhoneQueueGate(
+                animation: motion,
+                child: _phoneQueue(shelf, list, motion),
+              )
+            : AnimatedBuilder(
+                animation: motion,
+                builder: (_, child) =>
+                    AbsorbPointer(absorbing: !motion.isCompleted, child: child),
+                child: FadeTransition(
                   opacity: motion.drive(
                     CurveTween(
                       curve: const Interval(.04, .76, curve: Curves.easeInOut),
@@ -352,7 +381,7 @@ class _QueuePageState extends State<QueuePage> {
                     box.maxHeight,
                   ),
                 ),
-        ),
+              ),
       ),
     );
     return _macPlayer ? catalogue : _phoneQueueLayer(box, catalogue);

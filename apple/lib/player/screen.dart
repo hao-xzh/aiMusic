@@ -68,7 +68,7 @@ class _PlayerPageState extends State<PlayerPage>
         original.key != track.key ||
         _app.page != PageId.player ||
         host?._moving.value != null ||
-        host?.previewing.value != null ||
+        host?.previewMotion.value != null ||
         ModalRoute.isCurrentOf(context) == false) {
       return;
     }

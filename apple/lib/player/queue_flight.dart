@@ -8,9 +8,11 @@ class DesktopQueueTransition extends StatefulWidget {
     super.key,
     required this.app,
     required this.child,
+    this.onQueueDrag,
   });
   final Pipo app;
   final Widget child;
+  final VoidCallback Function()? onQueueDrag;
 
   @override
   State<DesktopQueueTransition> createState() => _DesktopQueueTransitionState();
@@ -66,6 +68,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     }
     final key = app.current?.key;
     if (previewing.value != null && previewing.value != key) {
+      // A track can end while the pointer still holds the catalogue open.
+      // Retire only the old print. The overlay still owns the lift.
       previewStart = null;
       previewing.value = null;
     }
@@ -100,9 +104,11 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   _QueuePageState? phoneCatalogue;
   final previewing = ValueNotifier<String?>(null);
   Rect? previewStart;
+  final previewMotion = ValueNotifier<Animation<double>?>(null);
   late _FlightTurns previewTurns;
 
-  void beginPreview() {
+  void beginPreview(Animation<double> motion) {
+    previewMotion.value = motion;
     final view = target.currentContext;
     final artwork = view?.widget;
     if (artwork is! _PlayingDisc) return;
@@ -313,6 +319,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     _cover.dispose();
     _spin.dispose();
     _progress.dispose();
+    previewMotion.dispose();
     previewing.dispose();
     _moving.dispose();
     super.dispose();

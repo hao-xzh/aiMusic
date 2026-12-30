@@ -25,8 +25,15 @@ import 'room.dart';
 
 class _PlayerFrameStats {
   int count = 0, over8 = 0, over16 = 0, maxBuild = 0, maxRaster = 0;
+  int _first = 0, _last = 0, _maxGap = 0;
 
-  void add(FrameTiming timing) {
+  void add(FrameTiming timing, int vsync) {
+    if (count == 0) {
+      _first = vsync;
+    } else if (vsync - _last > _maxGap) {
+      _maxGap = vsync - _last;
+    }
+    _last = vsync;
     final build = timing.buildDuration.inMicroseconds;
     final raster = timing.rasterDuration.inMicroseconds;
     count++;
@@ -39,8 +46,14 @@ class _PlayerFrameStats {
   }
 
   @override
-  String toString() =>
-      'n=$count buildMaxUs=$maxBuild rasterMaxUs=$maxRaster >8.33ms=$over8 >16.67ms=$over16';
+  String toString() {
+    // Flutter's frame cadence, not the physical panel's presentation rate.
+    final cadence = _last > _first
+        ? ((count - 1) * 1000000 / (_last - _first)).toStringAsFixed(1)
+        : '-';
+    return 'n=$count flutterFps=$cadence maxGapUs=$_maxGap '
+        'buildMaxUs=$maxBuild rasterMaxUs=$maxRaster >8.33ms=$over8 >16.67ms=$over16';
+  }
 }
 
 class AppState extends PlaybackEngine {
@@ -446,6 +459,7 @@ class AppState extends PlaybackEngine {
   void recordRecommendation(String event) => _record(event);
 
   final _playerSamples = <void Function(List<FrameTiming>), VoidCallback>{};
+  VoidCallback? _closeSample;
 
   void _collectPlayerFrames(List<FrameTiming> timings) {
     for (final collect in _playerSamples.keys) {
@@ -455,7 +469,8 @@ class AppState extends PlaybackEngine {
 
   // Release builds report timings in batches. A quick return can happen
   // before the last batch arrives. Keep one listener and disjoint windows.
-  void samplePlayerEntry(String source, Duration transition) {
+  VoidCallback samplePlayerEntry(String source, Duration transition) {
+    _closeSample?.call();
     final scheduler = SchedulerBinding.instance;
     final start = scheduler.currentSystemFrameTimeStamp.inMicroseconds;
     final flight = _PlayerFrameStats(), settled = _PlayerFrameStats();
@@ -463,6 +478,8 @@ class AppState extends PlaybackEngine {
     late Timer stop;
     late final VoidCallback finish;
     void leave() {
+      if (_closeSample != leave) return;
+      _closeSample = null;
       final now = scheduler.currentSystemFrameTimeStamp.inMicroseconds;
       if (now < end) {
         end = now + 1;
@@ -478,12 +495,14 @@ class AppState extends PlaybackEngine {
         if (vsync < start || vsync >= end) continue;
         (vsync - start < transition.inMicroseconds ? flight : settled).add(
           timing,
+          vsync,
         );
       }
     }
 
     finish = () {
       stop.cancel();
+      if (_closeSample == leave) _closeSample = null;
       _playerSamples.remove(collect);
       if (_playerSamples.isEmpty) {
         scheduler.removeTimingsCallback(_collectPlayerFrames);
@@ -500,8 +519,10 @@ class AppState extends PlaybackEngine {
       scheduler.addTimingsCallback(_collectPlayerFrames);
     }
     _playerSamples[collect] = finish;
+    _closeSample = leave;
     routeChanges.addListener(leave);
     stop = Timer(const Duration(milliseconds: 4200), finish);
+    return leave;
   }
 
   Future<String> _diagnosticVersion() async {

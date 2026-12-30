@@ -4,6 +4,56 @@ part of '../player.dart';
 const _phoneFocusedArc = .127;
 const _portraitPanelCorners = BorderRadius.vertical(top: Radius.circular(26));
 const _landscapePanelCorners = BorderRadius.vertical(top: Radius.circular(22));
+const _phoneQueueReveal = Interval(.04, .76, curve: Curves.easeInOut);
+
+// Only the solid part of the full catalogue hides the lyric viewport. The
+// disc, shared glass transport and translucent popups keep their own clocks.
+class _QueueLyricCover extends StatefulWidget {
+  const _QueueLyricCover({required this.motion, required this.child});
+  final Animation<double>? motion;
+  final Widget child;
+
+  @override
+  State<_QueueLyricCover> createState() => _QueueLyricCoverState();
+}
+
+class _QueueLyricCoverState extends State<_QueueLyricCover> {
+  bool get _opaque => (widget.motion?.value ?? 0) >= _phoneQueueReveal.end;
+  late bool _covered;
+
+  @override
+  void initState() {
+    super.initState();
+    _covered = _opaque;
+    widget.motion?.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_QueueLyricCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.motion == widget.motion) return;
+    oldWidget.motion?.removeListener(_changed);
+    _covered = _opaque;
+    widget.motion?.addListener(_changed);
+  }
+
+  void _changed() {
+    final next = _opaque;
+    if (_covered != next) setState(() => _covered = next);
+  }
+
+  @override
+  void dispose() {
+    widget.motion?.removeListener(_changed);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Visibility.maintain(
+    visible: !_covered,
+    child: TickerMode(enabled: !_covered, child: widget.child),
+  );
+}
 
 bool _hasPhoneTranslation(_Lyric line) =>
     line.translation.isNotEmpty ||
@@ -54,14 +104,19 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final turns = Listenable.merge([
       ?focus,
       transition._moving,
+      transition.previewMotion,
       transition.previewing,
       assistantActivity(app),
     ]);
     bool clear() =>
         active &&
         transition._moving.value == null &&
-        transition.previewing.value == null &&
+        transition.previewMotion.value == null &&
         !assistantActive(app);
+    bool inQueue() =>
+        app.page == PageId.queue ||
+        (transition.phoneCatalogue != null &&
+            (_coveringRoute?.isAnimating ?? false));
     final title = playlistQueueTitles[app.queue] ?? app.current?.album ?? '';
     final header = Padding(
       padding: EdgeInsets.only(left: headerLeft, right: headerRight),
@@ -161,19 +216,27 @@ extension _PhonePlayerLayout on _PlayerPageState {
                           translation: !wide && _lyrics.isEmpty
                               ? Offset(0, -diameter * visible / (2 * h))
                               : Offset.zero,
-                          child: _lines(
-                            palette,
-                            wide,
-                            visible: stageVisible,
-                            focus: focus?.value ?? 0,
-                            typeWindow: wide
-                                ? h / (h + lyricLift)
-                                : (1 - diameter * visible / h).clamp(0.0, 1.0),
-                            settled: settled,
-                            foregroundDisc:
-                                art != null && settled && clip.right > 0
-                                ? clip
-                                : null,
+                          child: _QueueLyricCover(
+                            motion:
+                                transition.previewMotion.value ??
+                                (inQueue() ? _coveringRoute : null),
+                            child: _lines(
+                              palette,
+                              wide,
+                              visible: stageVisible,
+                              focus: focus?.value ?? 0,
+                              typeWindow: wide
+                                  ? h / (h + lyricLift)
+                                  : (1 - diameter * visible / h).clamp(
+                                      0.0,
+                                      1.0,
+                                    ),
+                              settled: settled,
+                              foregroundDisc:
+                                  art != null && settled && clip.right > 0
+                                  ? clip
+                                  : null,
+                            ),
                           ),
                         ),
                       );
@@ -186,10 +249,6 @@ extension _PhonePlayerLayout on _PlayerPageState {
                         final visible = arc();
                         final landed = clear();
                         final preview = transition.previewing.value == art.key;
-                        final inQueue =
-                            app.page == PageId.queue ||
-                            (transition.phoneCatalogue != null &&
-                                (_coveringRoute?.isAnimating ?? false));
                         return Positioned.fromRect(
                           rect: discFrame(visible),
                           child: _phoneDiscVisibility(
@@ -215,7 +274,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                   tag: _discTag(art),
                                   visible: visible,
                                   underTransportOnly:
-                                      wide && (preview || inQueue),
+                                      wide && (preview || inQueue()),
                                   playing: app.playing,
                                   active:
                                       animateArt &&
@@ -854,9 +913,7 @@ extension _PhoneQueueLayout on _QueuePageState {
     _QueueList list,
     Animation<double> motion,
   ) {
-    final opacity = motion.drive(
-      CurveTween(curve: const Interval(.04, .76, curve: Curves.easeInOut)),
-    );
+    final opacity = motion.drive(CurveTween(curve: _phoneQueueReveal));
     return LayoutBuilder(
       builder: (context, space) => FadeTransition(
         opacity: opacity,
@@ -900,17 +957,26 @@ extension _PhoneQueueLayout on _QueuePageState {
       children: [
         panel,
         AnimatedBuilder(
-          animation: Listenable.merge([motion, turns]),
-          child: DiscFace(current, flight: motion),
+          // Holding the gesture fixes the projection, but not the live spin.
+          // Keep one print and sample its angle once per frame in both cases.
+          animation: motion,
+          child: AnimatedBuilder(
+            animation: Listenable.merge([motion, turns]),
+            child: DiscFace(current, flight: motion),
+            builder: (_, print) => Transform.rotate(
+              angle: angle.sample(turns.value, 1 - motion.value) * 2 * math.pi,
+              child: print,
+            ),
+          ),
           builder: (_, print) {
             final t = motion.value;
             return Positioned.fromRect(
               rect: Rect.lerp(start, target, t)!,
               child: IgnorePointer(
-                child: _DiscFlight(
-                  startAsDisc: true,
+                child: DiscPlane.flight(
+                  fromDisc: true,
                   progress: 1 - t,
-                  spin: angle.sample(turns.value, 1 - t) * 2 * math.pi,
+                  movingRim: true,
                   child: print!,
                 ),
               ),
@@ -962,6 +1028,7 @@ class _QueueHandleState extends State<_QueueHandle>
   GlobalKey? _shelf;
   PageId? _source;
   _DesktopQueueTransitionState? _host;
+  VoidCallback? _endSample;
   double _travel = 1;
   bool _settling = false;
   PhoneViewport? _startViewport;
@@ -993,6 +1060,8 @@ class _QueueHandleState extends State<_QueueHandle>
   }
 
   void _remove() {
+    _endSample?.call();
+    _endSample = null;
     _overlay?.remove();
     _overlay?.dispose();
     _overlay = null;
@@ -1002,17 +1071,23 @@ class _QueueHandleState extends State<_QueueHandle>
     final host = _host;
     _host = null;
     _startViewport = null;
-    if (host != null && host.mounted && host.previewing.value != null) {
-      host.previewStart = null;
+    if (host != null &&
+        host.mounted &&
+        identical(host.previewMotion.value, _lift)) {
+      void clearPreview() {
+        if (!host.mounted || !identical(host.previewMotion.value, _lift)) {
+          return;
+        }
+        host.previewStart = null;
+        host.previewing.value = null;
+        host.previewMotion.value = null;
+      }
+
       if (SchedulerBinding.instance.schedulerPhase ==
           SchedulerPhase.persistentCallbacks) {
-        scheduleMicrotask(() {
-          if (host.mounted && host.previewStart == null) {
-            host.previewing.value = null;
-          }
-        });
+        scheduleMicrotask(clearPreview);
       } else {
-        host.previewing.value = null;
+        clearPreview();
       }
     }
   }
@@ -1029,7 +1104,9 @@ class _QueueHandleState extends State<_QueueHandle>
     _lift.value = next;
     if (_overlay != null || MediaQuery.disableAnimationsOf(context)) return;
     _shelf = GlobalKey();
-    if (_source == PageId.player) _host?.beginPreview();
+    if (_source == PageId.player) {
+      _host?.beginPreview(_lift);
+    }
     final panel = QueuePage(
       app,
       key: _shelf,
@@ -1038,9 +1115,16 @@ class _QueueHandleState extends State<_QueueHandle>
       lift: _lift,
     );
     _overlay = OverlayEntry(
-      builder: (_) => Positioned.fill(
-        child: ExcludeSemantics(child: IgnorePointer(child: panel)),
-      ),
+      builder: (_) {
+        // A pointer update can arrive long after the last vsync when paused.
+        // Start the sample in the first frame that actually builds the shelf.
+        if (_source == PageId.player) {
+          _endSample ??= _host?.widget.onQueueDrag?.call();
+        }
+        return Positioned.fill(
+          child: ExcludeSemantics(child: IgnorePointer(child: panel)),
+        );
+      },
     );
     Overlay.of(context).insert(_overlay!);
   }

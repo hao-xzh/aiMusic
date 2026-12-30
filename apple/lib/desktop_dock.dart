@@ -195,7 +195,18 @@ class DesktopDock extends StatelessWidget {
   );
 
   Widget _identity(BuildContext context) {
-    final print = DiscFace(track, resolution: 128);
+    final phone = phoneLayout(context);
+    // Pop removes the destination Image while the shuttle is in the overlay.
+    // Borrow its matching live print until the dock's own 128px frame arrives.
+    // A public cover may belong only to the player's display copy.
+    final artwork = phone && track.cover.trim().isEmpty
+        ? app.artworkTrack
+        : null;
+    final print = DiscFace(
+      artwork != null && artwork.key == track.key ? artwork : track,
+      resolution: 128,
+      borrowPrint: phone,
+    );
     final disc = SizedBox.square(
       dimension: 44,
       child: DiscPlane.flight(
@@ -210,8 +221,7 @@ class DesktopDock extends StatelessWidget {
         ),
       ),
     );
-    final phone = phoneLayout(context);
-    final artwork = Hero(
+    final hero = Hero(
       tag: 'mini:${track.key}',
       transitionOnUserGestures: phone,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
@@ -219,7 +229,7 @@ class DesktopDock extends StatelessWidget {
     );
     final info = Row(
       children: [
-        if (phone) _PhoneDiscActions(app, track, child: artwork) else artwork,
+        if (phone) _PhoneDiscActions(app, track, child: hero) else hero,
         const SizedBox(width: 11),
         Expanded(
           child: phone

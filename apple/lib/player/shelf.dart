@@ -123,6 +123,10 @@ class _QueueShelfState extends State<_QueueShelf>
       return;
     }
     _textureWindow = null;
+    if (_previousPlayingIndex == _app.index &&
+        widget.slots.appendsTo(oldWidget.slots)) {
+      return;
+    }
     final previous = oldWidget.slots.keys;
     final wasEmpty = previous.isEmpty;
     final previousFocus = wasEmpty
@@ -770,12 +774,12 @@ class _QueueShelfState extends State<_QueueShelf>
                   menu: _menu,
                   rushing: catalog,
                   tracks: queue,
-                  // A portrait dock stays interactive while sliding. Defer
-                  // only speculative blur work until the live route settles.
-                  paletteMotion: phone && !full && !phoneLandscape(context)
-                      ? (widget.lift != null
-                            ? kAlwaysDismissedAnimation
-                            : ModalRoute.of(context)?.animation)
+                  // Even at full lift, the preview cannot scroll until the
+                  // route takes over. A portrait dock can scroll as it opens.
+                  paletteMotion: phone && widget.lift != null
+                      ? kAlwaysDismissedAnimation
+                      : phone && !full && !phoneLandscape(context)
+                      ? ModalRoute.of(context)?.animation
                       : null,
                   focusKey: full ? null : _rackKey,
                   focusHeroTag: full ? (track) => 'mini:${track.key}' : null,

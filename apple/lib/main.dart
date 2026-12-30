@@ -289,7 +289,16 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     if (!phoneLayout(context)) return navigator;
     return TickerMode(
       enabled: _windowVisible,
-      child: DesktopQueueTransition(app: app, child: navigator),
+      child: DesktopQueueTransition(
+        app: app,
+        onQueueDrag: Platform.isAndroid
+            ? () => app.samplePlayerEntry(
+                'player.queue.drag',
+                const Duration(seconds: 3),
+              )
+            : null,
+        child: navigator,
+      ),
     );
   }
 }
@@ -461,6 +470,7 @@ class _PipoRoutePage extends Page<void> {
     final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
     final playerDuration = disabled ? 0 : (sharedMotion ? 700 : 460);
+    const queueFlight = Duration(milliseconds: 740);
     if (phone && player && Platform.isAndroid && previous != null) {
       final source = switch (entryHero?.split(':').first) {
         'mini' => 'mini',
@@ -473,6 +483,12 @@ class _PipoRoutePage extends Page<void> {
         '${previous.name}.$source',
         Duration(milliseconds: playerDuration),
       );
+    } else if (phone &&
+        Platform.isAndroid &&
+        playerQueue &&
+        lifted == null &&
+        !disabled) {
+      app.samplePlayerEntry('player.queue.tap', queueFlight);
     }
     double? closingFrom;
     return _PipoRoute(
@@ -487,7 +503,7 @@ class _PipoRoutePage extends Page<void> {
             : player
             ? playerDuration
             : playerQueue
-            ? 740
+            ? queueFlight.inMilliseconds
             : queue && sharedMotion
             ? 420
             : sharedTab || entering
