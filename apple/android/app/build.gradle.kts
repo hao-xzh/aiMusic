@@ -80,7 +80,7 @@ justAudio.pluginManager.withPlugin("com.android.library") {
             val patched = playerFile.readText()
                 .patchOnce(method, """
                     $method
-                            if ("pipoSetEnd".equals(call.method)) {
+                            if ("pipoSetEnd".equals(call.method) || "pipoCanSetEnd".equals(call.method)) {
                                 if (useLazyPreparation || player == null) result.success(false);
                                 else PipoClippingMediaSource.setEnd(player, mediaSources, call, result);
                                 return;

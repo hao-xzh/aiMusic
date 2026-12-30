@@ -9,7 +9,6 @@ import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.source.ClippingMediaPeriod;
 import androidx.media3.exoplayer.source.ForwardingTimeline;
 import androidx.media3.exoplayer.source.MediaPeriod;
 import androidx.media3.exoplayer.source.MediaSource;
@@ -30,7 +29,7 @@ final class PipoClippingMediaSource extends WrappingMediaSource {
     private final MediaItem item;
     private final long startUs;
     // The following state belongs to ExoPlayer's playback looper.
-    private final ArrayList<ClippingMediaPeriod> periods = new ArrayList<>();
+    private final ArrayList<PipoReadAheadPeriod> periods = new ArrayList<>();
     private Timeline childTimeline;
     private long endUs = C.TIME_END_OF_SOURCE;
 
@@ -56,31 +55,36 @@ final class PipoClippingMediaSource extends WrappingMediaSource {
     }
 
     static void setEnd(ExoPlayer player, Map<String, MediaSource> sources, MethodCall call, Result result) {
+        boolean checkOnly = "pipoCanSetEnd".equals(call.method);
         Object id = call.argument("source");
         MediaSource source = sources.get(id);
-        if (!(source instanceof PipoClippingMediaSource)) {
+        int index = player.getCurrentMediaItemIndex();
+        if (!(source instanceof PipoClippingMediaSource) || index < 0 ||
+                index >= player.getMediaItemCount() || !id.equals(player.getMediaItemAt(index).mediaId)) {
             result.success(false);
             return;
         }
         PipoClippingMediaSource current = (PipoClippingMediaSource) source;
         long targetUs = C.TIME_END_OF_SOURCE;
         long leadUs = 0;
-        if (call.hasArgument("cutUs")) {
+        if (checkOnly || call.hasArgument("cutUs")) {
             Object cut = call.argument("cutUs");
-            Object bridge = call.argument("bridge");
+            Object next = call.argument(checkOnly ? "next" : "bridge");
             Object tail = call.argument("tail");
-            int index = player.getCurrentMediaItemIndex();
             if (!(cut instanceof Long || cut instanceof Integer) ||
-                    !(bridge instanceof String) || !(tail instanceof String) ||
-                    id.equals(bridge) || id.equals(tail) || bridge.equals(tail) ||
-                    index < 0 || index + 2 >= player.getMediaItemCount() ||
+                    !(next instanceof String) || id.equals(next) ||
+                    index + 1 >= player.getMediaItemCount() || !player.isPlaying() ||
                     player.getRepeatMode() == Player.REPEAT_MODE_ONE ||
                     player.getShuffleModeEnabled() || player.isPlayingAd() ||
                     player.getPlaybackParameters().speed != 1f ||
                     player.getNextMediaItemIndex() != index + 1 ||
-                    !id.equals(player.getMediaItemAt(index).mediaId) ||
-                    !bridge.equals(player.getMediaItemAt(index + 1).mediaId) ||
-                    !tail.equals(player.getMediaItemAt(index + 2).mediaId)) {
+                    !next.equals(player.getMediaItemAt(index + 1).mediaId)) {
+                result.success(false);
+                return;
+            }
+            if (!checkOnly && (!(tail instanceof String) || id.equals(tail) || next.equals(tail) ||
+                    index + 2 >= player.getMediaItemCount() ||
+                    !tail.equals(player.getMediaItemAt(index + 2).mediaId))) {
                 result.success(false);
                 return;
             }
@@ -103,13 +107,13 @@ final class PipoClippingMediaSource extends WrappingMediaSource {
         // playback looper orders this edit after the preceding addMediaSources.
         if (!new Handler(player.getPlaybackLooper()).post(() -> {
             long waitedUs = (SystemClock.elapsedRealtime() - requestedAt) * 1000;
-            result.success(current.changeEnd(endUs, remainingUs - waitedUs));
+            result.success(current.changeEnd(endUs, remainingUs - waitedUs, checkOnly));
         })) {
             result.success(false);
         }
     }
 
-    private boolean changeEnd(long targetUs, long remainingUs) {
+    private boolean changeEnd(long targetUs, long remainingUs, boolean checkOnly) {
         if (targetUs != C.TIME_END_OF_SOURCE) {
             if (remainingUs < MIN_LEAD_US || periods.isEmpty() || childTimeline == null ||
                     childTimeline.getWindowCount() != 1 || childTimeline.getPeriodCount() != 1) {
@@ -119,6 +123,20 @@ final class PipoClippingMediaSource extends WrappingMediaSource {
             if (window.isDynamic || window.durationUs == C.TIME_UNSET ||
                     targetUs <= 0 || targetUs >= window.durationUs) {
                 return false;
+            }
+            // Check twice on the playback looper: before touching B, then
+            // again after insertion, immediately before changing A's timeline.
+            long boundaryUs = targetUs + window.positionInFirstPeriodUs;
+            for (PipoReadAheadPeriod period : periods) {
+                if (!period.canEndAt(boundaryUs, MIN_LEAD_US)) return false;
+            }
+            if (checkOnly) return endUs == C.TIME_END_OF_SOURCE;
+        } else if (endUs != C.TIME_END_OF_SOURCE) {
+            // Clearing the time limit cannot undo an EOS already delivered.
+            // Let the owner reconcile the real playhead instead of losing B.
+            if (periods.isEmpty()) return false;
+            for (PipoReadAheadPeriod period : periods) {
+                if (period.readToEnd()) return false;
             }
         }
         if (targetUs != endUs) {
@@ -154,23 +172,23 @@ final class PipoClippingMediaSource extends WrappingMediaSource {
 
     private void publishTimeline() {
         long limit = periodEndUs();
-        for (ClippingMediaPeriod period : periods) period.updateClipping(0, limit);
+        for (PipoReadAheadPeriod period : periods) period.clip.updateClipping(0, limit);
         refreshSourceInfo(new EndTimeline(childTimeline, item, endUs));
     }
 
     @Override
     public MediaPeriod createPeriod(MediaSource.MediaPeriodId id, Allocator allocator, long startPositionUs) {
         MediaPeriod child = mediaSource.createPeriod(id, allocator, startPositionUs);
-        ClippingMediaPeriod period = new ClippingMediaPeriod(child, false, 0, periodEndUs());
+        PipoReadAheadPeriod period = new PipoReadAheadPeriod(child, periodEndUs());
         periods.add(period);
         return period;
     }
 
     @Override
     public void releasePeriod(MediaPeriod period) {
-        ClippingMediaPeriod clipping = (ClippingMediaPeriod) period;
+        PipoReadAheadPeriod clipping = (PipoReadAheadPeriod) period;
         periods.remove(clipping);
-        mediaSource.releasePeriod(clipping.mediaPeriod);
+        mediaSource.releasePeriod(clipping.clip.mediaPeriod);
     }
 
     @Override

@@ -91,6 +91,11 @@ extension _NormalSeamless on PlaybackEngine {
       ? _player.playing && _player.processingState == ProcessingState.ready
       : _pcm?.playing == true;
 
+  // Mobile players may already have queued the end of A and started reading
+  // B by the last 20 seconds. Install a verified bridge as soon as it is
+  // ready, before that read-ahead. Keep the desktop commit window intact.
+  bool _waitToArmBridge(int leadMs) => !isMobilePlatform && leadMs > 20000;
+
   // Share the player's writer. No parallel HTTP fetch and no decode from a
   // .part file. A slow download of A must never be starved by preparing B.
   Future<void> _warmNextForTransition(
@@ -155,7 +160,7 @@ extension _NormalSeamless on PlaybackEngine {
       return;
     }
     if (job.ready != null) {
-      if (remaining > 20000) return;
+      if (_waitToArmBridge(remaining)) return;
     } else {
       if (positionMs < job.nextCheck ||
           durationMs < 35000 ||
@@ -234,7 +239,7 @@ extension _NormalSeamless on PlaybackEngine {
         }
       }
       final bridge = job.ready!;
-      if (bridge.cut - positionMs > 20000 ||
+      if (_waitToArmBridge(bridge.cut - positionMs) ||
           !_intentToPlay ||
           !_transitionPlaying) {
         return;

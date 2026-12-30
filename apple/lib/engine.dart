@@ -1024,10 +1024,8 @@ abstract class PlaybackEngine extends Pipo {
         final at = _segments.indexWhere(
           (segment) => segment.entry == entry && segment.covers(target),
         );
-        final cut = _activeSegment?.queueCut;
         if (at < 0 ||
             _finished ||
-            (cut != null && target >= cut - (isMobilePlatform ? 3000 : 1000)) ||
             ((mac || isMobilePlatform) &&
                 !_mixing &&
                 _segments[at].bridge != null) ||
@@ -1036,8 +1034,21 @@ abstract class PlaybackEngine extends Pipo {
           reload = true;
           return;
         }
-        _player.resetHandoff();
         try {
+          final cut = _activeSegment?.queueCut;
+          if (cut != null && target >= cut - (isMobilePlatform ? 3000 : 1000)) {
+            if (!isMobilePlatform ||
+                _mixing ||
+                at != 0 ||
+                native is! _Segment ||
+                cut - positionMs < 4000 ||
+                !await _restoreBeforeTailSeek(native, owner)) {
+              reload = true;
+              return;
+            }
+            if (!currentSeek()) return;
+          }
+          _player.resetHandoff();
           final before = _player.playbackEvent;
           final seeking = _player.seek(
             Duration(milliseconds: _segments[at].itemPosition(target)),

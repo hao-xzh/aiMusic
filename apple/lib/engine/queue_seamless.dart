@@ -9,6 +9,31 @@ class _QueueAudioPlatform extends ja.MethodChannelJustAudio {
     return request.useLazyPreparation ? player : _NativeSession(request.id);
   }
 
+  // Editing a playlist that Media3 has already read into the next item
+  // can itself cause a seek, even if we subsequently decline the cut.
+  static Future<bool> canInsert(
+    _NormalTransition job,
+    _RenderedBridge bridge,
+  ) async {
+    final current = job.active.nativeSource;
+    final next = job.next.nativeSource;
+    if (current == null ||
+        next == null ||
+        current.player != next.player ||
+        bridge.cutUs == null) {
+      return false;
+    }
+    final channel = MethodChannel(
+      'com.ryanheise.just_audio.methods.${current.player}',
+    );
+    return await channel.invokeMethod<bool>('pipoCanSetEnd', {
+          'source': current.source,
+          'next': next.source,
+          'cutUs': bridge.cutUs,
+        }) ==
+        true;
+  }
+
   static Future<bool> setEnd(
     _Segment active, {
     List<_Segment>? replacement,
@@ -39,6 +64,33 @@ class _QueueAudioPlatform extends ja.MethodChannelJustAudio {
 }
 
 extension _QueueSeamless on PlaybackEngine {
+  // A user can jump to the original ending long after an early commit.
+  // Restore the full next track from the verified local input and keep the
+  // current decoder alive for the seek. Never dismantle an ongoing handoff.
+  Future<bool> _restoreBeforeTailSeek(_Segment active, int owner) async {
+    final next = _segments.elementAtOrNull(1);
+    bool onActive() =>
+        _valid(owner) &&
+        _activeSegment == active &&
+        _segments.firstOrNull == active &&
+        _player.sequenceState.currentSource?.tag == active;
+    if (next == null ||
+        next.bridge == null ||
+        next.bridge!.takeId != null ||
+        _segments.length != 3 ||
+        _segments.last.entry != next.entry ||
+        _nextEntry() != next.entry ||
+        _committedRevision != _timelineRevision ||
+        !onActive()) {
+      return false;
+    }
+    if (!await _QueueAudioPlatform.setEnd(active) || !onActive()) return false;
+    active.queueCut = null;
+    _committedRevision = null;
+    await _replaceFollowing(0, [_Segment(next.entry, next.input)]);
+    return onActive();
+  }
+
   Future<void> _commitQueueTransition(
     _NormalTransition job,
     _RenderedBridge bridge,
@@ -65,6 +117,15 @@ extension _QueueSeamless on PlaybackEngine {
         );
         final replacement = await _bridgeSegments(job.next.entry, tail, bridge);
         if (!canCommit()) return;
+        if (Platform.isAndroid) {
+          final safe = await _QueueAudioPlatform.canInsert(job, bridge);
+          if (!safe ||
+              !canCommit() ||
+              _segments.elementAtOrNull(1) != job.next) {
+            if (!safe) Timeline.instantSync('Pipo.audio.seam.keptOriginal');
+            return;
+          }
+        }
         // Keep the uncut current item and the original next item recoverable
         // until the native queue confirms both new sources and the real cut.
         await _insertSegments(1, replacement);
