@@ -844,7 +844,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
   bool _placing = false;
   bool _metricsPending = false;
   bool _metricsScheduled = false;
-  PhoneViewport? _phoneViewport;
+  (PhoneViewport, double)? _viewport;
 
   bool get _androidLyrics => _androidHdr && widget.mode == 'lyrics';
 
@@ -865,12 +865,17 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
     final visible =
         TickerMode.valuesOf(context).enabled &&
         PhoneRouteFocus.isCurrent(context);
-    final viewport =
-        (widget.disc != null || widget.mode == 'lyrics') && phoneLayout(context)
-        ? phoneViewportOf(context)
+    // iPad lyrics also reflow when the window rotates or enters split view.
+    final trackViewport =
+        (widget.mode == 'lyrics' &&
+            defaultTargetPlatform == TargetPlatform.iOS) ||
+        ((widget.disc != null || widget.mode == 'lyrics') &&
+            phoneLayout(context));
+    final viewport = trackViewport
+        ? (phoneViewportOf(context), MediaQuery.devicePixelRatioOf(context))
         : null;
-    final moved = _phoneViewport != null && _phoneViewport != viewport;
-    _phoneViewport = viewport;
+    final moved = _viewport != null && _viewport != viewport;
+    _viewport = viewport;
     if (_lease == null || _visible != visible) {
       _visible = visible;
       _sync();
@@ -907,7 +912,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
 
   @override
   void didChangeMetrics() {
-    if (!_active || (_phoneViewport == null && !_androidLyrics)) return;
+    if (!_active || (_viewport == null && !_androidLyrics)) return;
     // Insets, DPR or the global origin can change without changing either fade.
     _placeAfterMetrics();
   }
@@ -1009,7 +1014,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
           'exclude': widget.exclude.map(_rect).toList(growable: false),
       });
       if (!mounted || !identical(lease, _lease)) return;
-      if (_phoneViewport != null && _metricsPending) return;
+      if (_viewport != null && _metricsPending) return;
       if (result == null ||
           (_androidLyrics && result is Map && result['potential'] == false)) {
         _stop();

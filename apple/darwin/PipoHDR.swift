@@ -312,11 +312,12 @@ private final class EDRRenderer {
         }
         """
 
-    // The phone reuses a line atlas for independently moving syllables.
+    // iPhone and iPad reuse a line atlas for independently moving syllables.
     // Enforce the glyph's destination inside the kernel as well as its
     // extent, even when Core Image fuses successive source-over operations.
     #if os(iOS)
         static let clipLyricAtlas = UIDevice.current.userInterfaceIdiom == .phone
+            || UIDevice.current.userInterfaceIdiom == .pad
     #else
         static let clipLyricAtlas = false
     #endif
