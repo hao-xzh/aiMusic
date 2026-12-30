@@ -89,14 +89,14 @@ extension _PhonePlayerLayout on _PlayerPageState {
             builder: (context, box) {
               final w = box.maxWidth, h = box.maxHeight;
               if (w <= 0 || h <= 0) return const SizedBox.shrink();
-              // Rest the hub centre on the transport edge in landscape.
-              // Cap the lift at the header in short windows.
               final gap = wide ? (w * .034).clamp(12.0, 34.0) : 0.0;
               final diameter = wide
                   ? math.min(w * .56, h * .96 / _visibleDisc)
                   : math.min(w * 1.13, h * 1.34);
+              // Expose the extra strip below the hub instead of moving the
+              // disc down with the slimmer transport. Keep the header clear.
               final restingArc = wide
-                  ? math.min(.5, h / diameter)
+                  ? math.min(.5 + 16 / diameter, h / diameter)
                   : _visibleDisc;
               final lyricWidth = wide
                   ? math.max(1.0, w - columnLeft - headerRight)
@@ -538,6 +538,8 @@ class _PhoneTransport extends StatelessWidget {
           ),
           SafeArea(
             top: false,
+            // The gesture inset already provides the space below the row.
+            minimum: const EdgeInsets.only(bottom: 3),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14),
               child: LayoutBuilder(
@@ -549,9 +551,8 @@ class _PhoneTransport extends StatelessWidget {
                   final width = box.maxWidth;
                   final stacked =
                       width < controlsWidth + identityWidth + 48 + 164;
-                  final inset = stacked ? 3.0 : 10.0;
                   return Padding(
-                    padding: EdgeInsets.symmetric(vertical: inset),
+                    padding: EdgeInsets.only(top: stacked ? 3 : 4),
                     child: width >= controlsWidth + identityWidth + 16
                         ? _horizontalControls(
                             stacked: stacked,
