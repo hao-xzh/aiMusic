@@ -355,7 +355,7 @@ class _QueuePageState extends State<QueuePage> {
         ),
       ),
     );
-    return _macPlayer ? catalogue : _aboveTransport(box, catalogue);
+    return _macPlayer ? catalogue : _phoneQueueLayer(box, catalogue);
   }
 
   Widget _expandedBar(

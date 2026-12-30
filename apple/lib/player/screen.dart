@@ -72,13 +72,11 @@ class _PlayerPageState extends State<PlayerPage>
         ModalRoute.isCurrentOf(context) == false) {
       return;
     }
-    final disc = host?.target.currentContext?.widget;
     final origin = DiscMenuOrigin.player(
       () => mounted && _app.current?.key == track.key
           ? host?.target.currentContext
           : null,
       DiscRotation.of(context),
-      disc is _PlayingDisc ? disc.visible : _visibleDisc,
     );
     setState(() => _menuTrackKey = track.key);
     try {

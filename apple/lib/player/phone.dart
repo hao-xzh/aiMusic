@@ -637,8 +637,8 @@ class _PhoneTransport extends StatelessWidget {
   }
 }
 
-// The shuttle owns the area above the seam. Keep the rest of the same
-// print under the glass, including during a drag that may be cancelled.
+// Retain only the stationary under-glass strip when the queue covers the
+// player. The moving disc has its own layer and never inherits this mask.
 class _UnderPhoneTransport extends CustomClipper<Rect> {
   const _UnderPhoneTransport(this.visible);
   final double visible;
@@ -764,67 +764,70 @@ extension _PhoneQueueLayout on _QueuePageState {
     _QueueList list,
     Animation<double> motion,
   ) {
-    final current = widget.app.artworkTrack;
-    final transfer = _phoneHost!;
     final opacity = motion.drive(
       CurveTween(curve: const Interval(.04, .76, curve: Curves.easeInOut)),
     );
     return LayoutBuilder(
-      builder: (context, space) {
-        final panel = FadeTransition(
-          opacity: opacity,
-          child: _catalogueContents(
-            shelf,
-            list,
-            space.maxWidth,
-            space.maxHeight,
-            background: const ColoredBox(color: DesktopPalette.background),
-          ),
-        );
-        // During touch-down the source route still owns the pointer. Project
-        // one temporary shuttle on the same camera, then hand off to Hero.
-        final start = transfer.previewStart;
-        if (widget.lift == null ||
-            start == null ||
-            current == null ||
-            transfer.previewing.value != current.key) {
-          return panel;
-        }
-        final inset = _phoneRackInsets(context, space.biggest, full: true);
-        final target = DiscFan.focusBounds(
-          inset.deflateSize(space.biggest),
-          phone: true,
-        ).shift(inset.topLeft);
-        final turns = DiscRotation.of(context);
-        return Stack(
-          fit: StackFit.expand,
-          clipBehavior: Clip.none,
-          children: [
-            panel,
-            AnimatedBuilder(
-              animation: Listenable.merge([motion, turns]),
-              child: DiscFace(current, inFlight: true),
-              builder: (_, print) {
-                final t = motion.value;
-                return Positioned.fromRect(
-                  rect: Rect.lerp(start, target, t)!,
-                  child: _DiscFlight(
-                    startAsDisc: true,
-                    progress: 1 - t,
-                    visible: transfer.previewArc,
-                    spin:
-                        (turns.value - turns.value.round()) *
-                        2 *
-                        math.pi *
-                        (1 - t),
-                    child: print!,
-                  ),
-                );
-              },
-            ),
-          ],
-        );
-      },
+      builder: (context, space) => FadeTransition(
+        opacity: opacity,
+        child: _catalogueContents(
+          shelf,
+          list,
+          space.maxWidth,
+          space.maxHeight,
+          background: const ColoredBox(color: DesktopPalette.background),
+        ),
+      ),
+    );
+  }
+
+  Widget _phoneQueueLayer(BoxConstraints box, Widget catalogue) {
+    final panel = _aboveTransport(box, catalogue);
+    final current = widget.app.artworkTrack;
+    final transfer = _phoneHost!;
+    final start = transfer.previewStart;
+    final motion = widget.lift;
+    if (motion == null ||
+        start == null ||
+        current == null ||
+        transfer.previewing.value != current.key) {
+      return panel;
+    }
+    // Only the catalogue is cut around the controls. Project the shuttle
+    // above that mask using the very same padded rack dimensions.
+    final height = transfer.phoneTransport.leaderSize?.height ?? 0.0;
+    final size = box.deflate(EdgeInsets.only(bottom: height)).biggest;
+    final inset = _phoneRackInsets(context, size, full: true);
+    final target = DiscFan.focusBounds(
+      inset.deflateSize(size),
+      phone: true,
+    ).shift(inset.topLeft);
+    final turns = DiscRotation.of(context);
+    final angle = transfer.previewTurns;
+    return Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        panel,
+        AnimatedBuilder(
+          animation: Listenable.merge([motion, turns]),
+          child: DiscFace(current, inFlight: true),
+          builder: (_, print) {
+            final t = motion.value;
+            return Positioned.fromRect(
+              rect: Rect.lerp(start, target, t)!,
+              child: IgnorePointer(
+                child: _DiscFlight(
+                  startAsDisc: true,
+                  progress: 1 - t,
+                  spin: angle.sample(turns.value, 1 - t) * 2 * math.pi,
+                  child: print!,
+                ),
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 }

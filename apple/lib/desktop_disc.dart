@@ -664,33 +664,17 @@ class DiscMenuLayer extends ValueNotifier<String?> {
   }
 }
 
-class DiscArcClip extends CustomClipper<Rect> {
-  const DiscArcClip(this.amount);
-  final double amount;
-  @override
-  Rect getClip(Size size) => Rect.fromLTRB(
-    -size.width * .22,
-    -size.height * .22,
-    size.width * 1.22,
-    size.height * amount,
-  );
-  @override
-  bool shouldReclip(DiscArcClip oldClipper) => oldClipper.amount != amount;
-}
-
 /// Mobile sources can be a cropped player, a small sleeve or an inset fan.
 /// Lift the same print and finish into the room available for touch targets.
 class DiscMenuOrigin {
   DiscMenuOrigin.cover(this._anchor, {this.turns})
     : _view = _View.flat,
-      _visible = null,
       _resolution = DiscFace.gallerySize;
-  DiscMenuOrigin.player(this._anchor, this.turns, this._visible)
+  DiscMenuOrigin.player(this._anchor, this.turns)
     : _view = _View.player,
       _resolution = DiscFace.gallerySize;
   DiscMenuOrigin.fan(DiscMenuLayer layer)
     : _anchor = (() => layer._phoneFan.currentContext),
-      _visible = null,
       turns = null,
       _view = _View.focused,
       _resolution = layer.queue ? DiscFace.rackSize : DiscFace.gallerySize;
@@ -699,7 +683,6 @@ class DiscMenuOrigin {
   final Animation<double>? turns;
   final _View _view;
   final int _resolution;
-  final double? _visible;
   Rect? _frame;
   Rect? get frame => _frame;
 
@@ -773,12 +756,7 @@ class DiscMenuOrigin {
               alignment: Alignment.center,
               transform: Matrix4.translationValues(delta.dx, delta.dy, 0)
                 ..multiply(Matrix4.diagonal3Values(scale, scale, 1)),
-              child: _visible == null
-                  ? plane
-                  : ClipRect(
-                      clipper: DiscArcClip(ui.lerpDouble(_visible, 1.22, t)!),
-                      child: plane,
-                    ),
+              child: plane,
             );
           },
         ),

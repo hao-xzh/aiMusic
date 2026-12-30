@@ -101,7 +101,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   _QueuePageState? phoneCatalogue;
   final previewing = ValueNotifier<String?>(null);
   Rect? previewStart;
-  double previewArc = _visibleDisc;
+  late _FlightTurns previewTurns;
 
   void beginPreview() {
     final view = target.currentContext;
@@ -109,7 +109,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     if (artwork is! _PlayingDisc) return;
     previewStart = _queueOrigin(view);
     if (previewStart == null) return;
-    previewArc = artwork.visible;
+    previewTurns = _FlightTurns(_spin.value, 1);
     previewing.value = artwork.track.key;
   }
 
@@ -140,7 +140,6 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   Rect _start = Rect.zero;
   Rect? _end;
   bool _fromDisc = false;
-  double _visible = _visibleDisc;
   Track? _incoming;
   int _operation = 0;
   bool _awaitingJump = false;
@@ -245,7 +244,6 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       }
       _end = _queueOrigin(view);
       if (_end == null) return;
-      _visible = _macPlayer || phoneLandscape(context) ? art.visible : 1;
       await _progress.forward().orCancel;
     } on TickerCanceled {
       // A newer selection or disposal took over the animation.
@@ -365,7 +363,6 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
                         child: _DiscFlight(
                           progress: t,
                           startAsDisc: _fromDisc,
-                          visible: _visible,
                           child: disc!,
                         ),
                       ),

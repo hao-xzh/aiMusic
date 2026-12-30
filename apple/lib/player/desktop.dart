@@ -565,7 +565,6 @@ class _PlayingDiscState extends State<_PlayingDisc> {
     final spin = DiscRotation.of(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
     final phone = phoneLayout(context);
-    final keepWholePrint = phone && !phoneLandscape(context);
     final video = track.extra['motionArtworkUrl'];
     final enhanced = track.cover.isEmpty
         ? _disc
@@ -606,28 +605,28 @@ class _PlayingDiscState extends State<_PlayingDisc> {
         final peer = pushing ? from : to;
         final fan = peer.findAncestorWidgetOfExactType<DiscFan>() != null;
         // The player is the lower route for its own full-window queue.
-        // Its angle and clipping therefore run opposite to the usual
+        // Its angle therefore runs opposite to the usual
         // playlist -> player flight. Keep the nearest turn across wraparound.
         final queue =
             (pushing ? to : from)
                 .findAncestorWidgetOfExactType<DiscFan>()
                 ?.focusHeroTag !=
             null;
-        final initial = spin.value;
+        final turns = queue
+            ? _FlightTurns(spin.value, 1 - animation.value)
+            : null;
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
           child: DiscFace(track, inFlight: phone),
           builder: (_, image) {
             final progress = queue ? 1 - animation.value : animation.value;
-            final delta = spin.value - initial;
-            final turns = queue
-                ? initial - initial.round() + delta - delta.round()
-                : spin.value;
+            final rotation =
+                turns?.sample(spin.value, progress) ??
+                spin.value * (fan ? progress : 1);
             return _DiscFlight(
               progress: progress,
               startAsDisc: fan || queue,
-              visible: keepWholePrint && pushing && !queue ? 1 : visible,
-              spin: turns * math.pi * 2 * (fan || queue ? progress : 1),
+              spin: rotation * math.pi * 2,
               child: image!,
             );
           },
@@ -638,31 +637,48 @@ class _PlayingDiscState extends State<_PlayingDisc> {
   }
 }
 
-// Hero supplies axis-aligned layout bounds. Rotate inside them, then clip the
-// same fraction that disappears behind the full-width bottom controls.
+// Follow the live spin while held. On release or reversal, ease from the
+// visible angle to the nearest equivalent endpoint, even after a long hold.
+class _FlightTurns {
+  _FlightTurns(double initial, this._progress)
+    : _last = initial,
+      _turns = (initial - initial.round()) * _progress;
+
+  double _last, _turns, _progress;
+
+  double sample(double current, double progress) {
+    if (progress != _progress) {
+      final towardPlayer = progress > _progress;
+      final remaining = towardPlayer ? 1 - _progress : _progress;
+      final gap = (towardPlayer ? _last : 0.0) - _turns;
+      _turns += (gap - gap.round()) * (progress - _progress).abs() / remaining;
+    }
+    final delta = current - _last;
+    _turns += (delta - delta.round()) * progress;
+    _turns -= _turns.round();
+    _last = current;
+    _progress = progress;
+    return _turns;
+  }
+}
+
+// The player and its controls own the resting arc. Perspective can project
+// the moving rim beyond even a full-height, axis-aligned Hero rectangle.
 class _DiscFlight extends StatelessWidget {
   const _DiscFlight({
     required this.progress,
     required this.startAsDisc,
-    required this.visible,
     required this.child,
     this.spin = 0,
   });
-  final double progress, visible, spin;
+  final double progress, spin;
   final bool startAsDisc;
   final Widget child;
   @override
-  Widget build(BuildContext context) {
-    return ClipRect(
-      clipper: DiscArcClip(
-        ui.lerpDouble(1, visible, _lyricReveal(progress, .18, 1))!,
-      ),
-      child: DiscPlane.flight(
-        fromDisc: startAsDisc,
-        progress: progress,
-        movingRim: phoneLayout(context),
-        child: Transform.rotate(angle: spin, child: child),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => DiscPlane.flight(
+    fromDisc: startAsDisc,
+    progress: progress,
+    movingRim: phoneLayout(context),
+    child: Transform.rotate(angle: spin, child: child),
+  );
 }
