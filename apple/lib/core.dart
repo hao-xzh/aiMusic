@@ -3,12 +3,14 @@ import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path/path.dart' as path;
 
 bool get isDesktop => Platform.isMacOS || Platform.isWindows;
 bool get isMobilePlatform => Platform.isIOS || Platform.isAndroid;
+const phoneSystemUi = MethodChannel('app.pipo.flutter/system_ui');
 bool isLocalPath(String value) => path.isAbsolute(value);
 
 const bg = Color(0xff070b12),
@@ -151,6 +153,33 @@ PhoneViewport phoneViewportOf(BuildContext context) =>
 // Use the same display breakpoint as the app's single root view.
 bool get isPhoneDevice => _isPhone(ui.PlatformDispatcher.instance.implicitView);
 bool get sharedDesktopStyle => isDesktop || isPhoneDevice;
+
+// A system sheet can take input focus without hiding the phone window.
+// Background work and audio focus still use their own lifecycle policies.
+bool playerWindowVisible(AppLifecycleState? state) =>
+    state == null ||
+    state == AppLifecycleState.resumed ||
+    (state == AppLifecycleState.inactive && isPhoneDevice);
+
+// The phone has two navigators. A dialog in either one must cover native
+// highlights, but a non-opaque route must not mute the Flutter scene below.
+class PhoneRouteFocus extends InheritedWidget {
+  const PhoneRouteFocus({
+    super.key,
+    required this.current,
+    required super.child,
+  });
+  final bool current;
+
+  static bool isCurrent(BuildContext context) =>
+      (context.dependOnInheritedWidgetOfExactType<PhoneRouteFocus>()?.current ??
+          true) &&
+      (ModalRoute.isCurrentOf(context) ?? true);
+
+  @override
+  bool updateShouldNotify(PhoneRouteFocus oldWidget) =>
+      current != oldWidget.current;
+}
 
 double phoneBarHeight(BuildContext context) =>
     phoneLandscape(context) ? 58 : 76;

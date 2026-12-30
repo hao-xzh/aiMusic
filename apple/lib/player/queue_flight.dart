@@ -22,7 +22,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   final _cover = ValueNotifier<String>('');
   String? _printKey;
   bool _motion = false;
-  bool _visibleRoute = true;
+  bool _currentRoute = true;
   PhoneViewport? _viewport;
 
   @override
@@ -34,9 +34,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _visibleRoute = _macPlayer || (ModalRoute.isCurrentOf(context) ?? true);
+    _currentRoute = _macPlayer || (ModalRoute.isCurrentOf(context) ?? true);
     _motion =
-        _visibleRoute &&
         !MediaQuery.disableAnimationsOf(context) &&
         TickerMode.valuesOf(context).enabled;
     if (!_macPlayer) {
@@ -327,7 +326,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
           turns: _spin,
           child: _macPlayer
               ? widget.child
-              : TickerMode(enabled: _visibleRoute, child: widget.child),
+              : PhoneRouteFocus(current: _currentRoute, child: widget.child),
         ),
         builder: (_, cover, navigator) => _ArtworkTone(
           cover: cover,
@@ -348,7 +347,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
                 animation: _progress,
                 child: DiscFace(
                   incoming,
-                  inFlight: !_macPlayer,
+                  flight: _macPlayer ? null : _progress,
                   resolution: _fromDisc
                       ? DiscFace.rackSize
                       : DiscFace.gallerySize,

@@ -104,6 +104,7 @@ class _QueueEntry {
   bool automatic;
   int? shuffleOrder;
   ({String account, bool dolby, Future<ResolvedAudio> result})? resolving;
+  WeakReference<_PlaybackCachingSource>? failedPreloadWriter;
 }
 
 // One automatic search for a playable neighbour. A successful load ends the
@@ -195,6 +196,8 @@ class _PlaybackCachingSource extends LockCachingAudioSource {
   final bool _flac;
   bool _reported = false, _servedRange = false;
   bool _requested = false;
+  WeakReference<_PlaybackCachingSource>? _delegatedWriter;
+  ({int length, String type})? _rangeInfo;
   int _opening = 0;
   StreamSubscription<double>? _clearProgress;
   void Function()? _clearReady;
@@ -268,18 +271,103 @@ class _PlaybackCachingSource extends LockCachingAudioSource {
     }
   }
 
+  Stream<List<int>> _readWritten(File part, int start, int end) async* {
+    // openRead owns the descriptor and closes it on cancellation. A rename
+    // after opening keeps the same descriptor valid on iOS.
+    try {
+      // Receive asynchronous open errors here before forwarding the stream.
+      await for (final bytes in part.openRead(start, end)) {
+        yield bytes;
+      }
+    } on PathNotFoundException {
+      // The writer finished between stat and the first listen.
+      yield* _target.openRead(start, end);
+    }
+  }
+
   @override
   // ignore: experimental_member_use
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     _requested = true;
     final writer = _Segment._writerFor(_target.path);
-    if (writer != null && writer != this) return writer.request(start, end);
+    if (writer != null && writer != this) {
+      if (Platform.isIOS && !identical(_delegatedWriter?.target, writer)) {
+        _delegatedWriter = WeakReference(writer);
+      }
+      return writer.request(start, end);
+    }
+    _delegatedWriter = null;
+    if (writer == null) _rangeInfo = null;
     _Segment._writers[_target.path] = WeakReference(this);
     _opening++;
     // ignore: experimental_member_use
     final StreamAudioResponse response;
     try {
-      response = await super.request(start, end);
+      // just_audio queues even fully cached ranges until the next network
+      // chunk. Its writer appends sequentially, but progress precedes flush.
+      final info = _rangeInfo;
+      final stop = end ?? info?.length;
+      if (info != null &&
+          start != null &&
+          start >= 0 &&
+          stop != null &&
+          stop > start &&
+          stop <= info.length &&
+          _clearReady == null) {
+        // ignore: experimental_member_use
+        StreamAudioResponse written(Stream<List<int>> bytes) =>
+            // ignore: experimental_member_use
+            StreamAudioResponse(
+              sourceLength: info.length,
+              contentLength: stop - start,
+              offset: start,
+              stream: bytes,
+              contentType: info.type,
+            );
+        final part = File('${_target.path}.part');
+        final stat = await part.stat();
+        if (stat.type == FileSystemEntityType.file &&
+            stat.size >= stop &&
+            stat.size <= info.length) {
+          return written(_readWritten(part, start, stop));
+        }
+        // The last chunk can arrive between stat and just_audio queuing the
+        // request. Its EOF handler renames the file but does not drain late
+        // requests. Race the live response against verified completion only.
+        final pending = super.request(start, end);
+        // ignore: experimental_member_use
+        final finished = Completer<StreamAudioResponse>();
+        var waiting = true;
+        final progress = downloadProgressStream.listen((value) async {
+          if (value < 1 || !waiting || finished.isCompleted) return;
+          // 100% precedes flush and rename. No disk checks during buffering.
+          for (var ms = 1; ms <= 4096; ms *= 2) {
+            await Future<void>.delayed(Duration(milliseconds: ms));
+            if (!waiting || _clearReady != null || finished.isCompleted) return;
+            final file = await _target.stat();
+            if (!waiting || _clearReady != null || finished.isCompleted) return;
+            if (file.type == FileSystemEntityType.file &&
+                file.size == info.length) {
+              finished.complete(written(_target.openRead(start, stop)));
+              return;
+            }
+          }
+          // The origin reported EOF but the file never committed. Let the
+          // normal source recovery handle it, without signalling track end.
+          finished.completeError(
+            const FileSystemException('Incomplete audio cache'),
+          );
+        });
+        try {
+          response = await Future.any([pending, finished.future]);
+        } finally {
+          waiting = false;
+          // A delivered broadcast stream must reach the proxy immediately.
+          unawaited(progress.cancel());
+        }
+      } else {
+        response = await super.request(start, end);
+      }
     } finally {
       _opening--;
       // An HTTP failure before .part creation has no progress notification.
@@ -304,6 +392,15 @@ class _PlaybackCachingSource extends LockCachingAudioSource {
     }
     final type = correctType ? 'audio/flac' : response.contentType;
     final length = response.contentLength;
+    if (Platform.isIOS && isPhoneDevice && _rangeInfo == null) {
+      final whole =
+          response.offset == null &&
+          (!response.rangeRequestsSupported || end == null);
+      final total = response.sourceLength ?? (whole ? length : null);
+      if (total != null && total > 0 && (correctType || mime.contains('/'))) {
+        _rangeInfo = (length: total, type: type);
+      }
+    }
     if (start != null &&
         response.offset == null &&
         length != null &&
@@ -397,6 +494,8 @@ class _Segment {
   ({String player, String source})? nativeSource;
   int? queueCut;
   int? stageAfter;
+  bool invalidPreload = false;
+  int? retriedNext;
   _UnavailableRun? pendingRun;
   bool resumedFromBuffer = false;
 
@@ -685,6 +784,59 @@ extension _EngineMedia on PlaybackEngine {
       part.entry.track.url.isEmpty &&
       part.input.requestedDolby != pref('dolbyAtmos', false);
 
+  Future<void> _onIosQueueMessage(MethodCall call) async {
+    if (call.method != 'preloadFailed') throw MissingPluginException();
+    final args = call.arguments;
+    if (args is! Map || _disposed || _mixing || externalPlayback) return;
+    final owner = _generation;
+    final active = _activeSegment;
+    if (active == null || active.bridge != null) return;
+    // An insert can still be publishing indices. Never remove a source from
+    // a half-edited queue or replace one that has since become current.
+    await _platformTail;
+    final id = active.nativeSource;
+    final next = _nextEntry();
+    if (!_valid(owner) ||
+        _activeSegment != active ||
+        _playingEntry != active.entry ||
+        externalPlayback ||
+        _initializingSource ||
+        _finished ||
+        id == null ||
+        id.player != args['id'] ||
+        id.source != args['playing'] ||
+        next == null ||
+        next == active.entry ||
+        _player.sequenceState.currentSource?.tag != active) {
+      return;
+    }
+    final failed = _segments
+        .where(
+          (part) =>
+              part.entry == next &&
+              part.nativeSource?.player == id.player &&
+              part.nativeSource?.source == args['failed'],
+        )
+        .firstOrNull;
+    if (failed == null || failed.invalidPreload) return;
+    // The segment may be removed before a manual or automatic handoff.
+    // Remember only its live writer, never a later download at the same path.
+    final cacheSource = switch (failed.audio) {
+      _PlaybackCachingSource source => source,
+      _PlaybackCacheReader reader => reader.writer,
+      _ => null,
+    };
+    if (cacheSource != null) {
+      final writer = cacheSource._delegatedWriter?.target ?? cacheSource;
+      if (identical(_Segment._writerFor(cacheSource._target.path), writer)) {
+        failed.entry.failedPreloadWriter = WeakReference(writer);
+      }
+    }
+    if ((active.queueCut ?? durationMs) - positionMs < 4000) return;
+    failed.invalidPreload = true;
+    _invalidateStage();
+  }
+
   void _requestStage() {
     if (_failedStageToken != null &&
         _playingEntry?.token == _failedStageToken) {
@@ -728,6 +880,9 @@ extension _EngineMedia on PlaybackEngine {
     final active = _activeSegment;
     final next = _nextEntry();
     if (active == null) return;
+    final failedPreload =
+        Platform.isIOS &&
+        _segments.any((part) => part.entry == next && part.invalidPreload);
     final mac = Platform.isMacOS;
     bool live() =>
         _valid(owner) &&
@@ -745,11 +900,22 @@ extension _EngineMedia on PlaybackEngine {
       if (!live() || next == null || next == active.entry) {
         return;
       }
+      if (failedPreload) {
+        // Only one fresh resolve per failed neighbour. If it fails again,
+        // leave A intact and let normal completion select the next song.
+        if (active.retriedNext == next.token) return;
+        active.retriedNext = next.token;
+      }
       final staged = _segments.where((part) => part.entry == next).firstOrNull;
       if (staged?.bridge != null) return;
       final incoming =
           staged?.input ??
-          await _source(next.track, entry: next, isCurrent: live);
+          await _source(
+            next.track,
+            entry: next,
+            isCurrent: live,
+            retryPreload: failedPreload,
+          );
       if (!live()) return;
       final anchor = _segments
           .where((part) => part.entry == active.entry && part.take != null)
@@ -815,8 +981,20 @@ extension _EngineMedia on PlaybackEngine {
           }
         }
       }
-    } catch (_) {
-      // A failed preload leaves the current audio and any fallback tail intact.
+    } catch (error) {
+      // A transient URL failure must not abandon preloading for the entire
+      // track. Retry on playback progress, without a timer or paused traffic.
+      if (Platform.isIOS &&
+          !_mixing &&
+          error is! SongUnavailable &&
+          next != null &&
+          active.retriedNext != next.token &&
+          live() &&
+          durationMs - positionMs > 6000 &&
+          !_segments.any((part) => part.entry == next)) {
+        active.retriedNext = next.token;
+        active.stageAfter = positionMs + 1500;
+      }
     } finally {
       _onPlayerEvent();
     }
@@ -855,6 +1033,7 @@ extension _EngineMedia on PlaybackEngine {
         .any(
           (part) =>
               part.entry != next ||
+              part.invalidPreload ||
               _outdatedQuality(part) ||
               (part.bridge != null &&
                   (part.bridge!.takeId == null

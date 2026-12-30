@@ -60,6 +60,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     if (isPhoneDevice) {
       _statusBarHidden = app.pref('hideStatusBar', true);
       app.addListener(_syncStatusBar);
+      _syncStatusBar();
     }
     _shortcuts.setMethodCallHandler((call) async {
       if (call.method == 'search') _search();
@@ -67,13 +68,27 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   }
 
   bool? _statusBarHidden;
+  bool _landscapePlayer = false;
   bool _keyboardVisible = false;
   Timer? _restoreStatusBar;
 
   void _syncStatusBar({bool force = false}) {
     if (_statusBarHidden == null) return;
-    final hidden = app.pref('hideStatusBar', true);
-    if (!force && hidden == _statusBarHidden) return;
+    final size =
+        WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize;
+    // The queue borrows the player's controls. Keep the window in the same
+    // mode while it is moving above the player, including a cancelled drag.
+    final player =
+        app.page == PageId.player ||
+        (app.page == PageId.queue &&
+            app.stack.length > 1 &&
+            app.stack[app.stack.length - 2] == PageId.player);
+    final landscape =
+        player && size != null && !size.isEmpty && size.width > size.height;
+    final entering = landscape && !_landscapePlayer;
+    _landscapePlayer = landscape;
+    final hidden = landscape || app.pref('hideStatusBar', true);
+    if (!force && !entering && hidden == _statusBarHidden) return;
     _statusBarHidden = hidden;
     if (!hidden) _restoreStatusBar?.cancel();
     unawaited(_setPhoneStatusBar(hidden));
@@ -81,7 +96,9 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
 
   @override
   void didChangeMetrics() {
-    if (!Platform.isAndroid || _statusBarHidden == null) return;
+    if (_statusBarHidden == null) return;
+    _syncStatusBar();
+    if (!Platform.isAndroid) return;
     final view = WidgetsBinding.instance.platformDispatcher.implicitView;
     final visible = (view?.viewInsets.bottom ?? 0) > 0;
     if (visible == _keyboardVisible) return;
@@ -99,14 +116,22 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     app.setForeground(state == AppLifecycleState.resumed);
     final active = state == AppLifecycleState.resumed;
-    if (mounted && _active != active && phoneLayout(context)) {
-      setState(() => _active = active);
-      if (_landscapeLyricsOwner != null) unawaited(_syncLyricsScreen());
-      if (active) _syncStatusBar(force: true);
+    if (!mounted || !phoneLayout(context)) return;
+    final visible = playerWindowVisible(state);
+    if (_playerScreenOwner != null && (_windowVisible != visible || active)) {
+      unawaited(_syncPlayerScreen());
+    }
+    if (_windowVisible != visible) setState(() => _windowVisible = visible);
+    if (_active != active) {
+      _active = active;
+      if (_active) _syncStatusBar(force: true);
     }
   }
 
   bool _active = true;
+  bool _windowVisible = playerWindowVisible(
+    WidgetsBinding.instance.lifecycleState,
+  );
   late final _hero = MaterialApp.createMaterialHeroController();
   final _retained = <PageId, _PipoRoutePage>{};
 
@@ -263,7 +288,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     }
     if (!phoneLayout(context)) return navigator;
     return TickerMode(
-      enabled: _active,
+      enabled: _windowVisible,
       child: DesktopQueueTransition(app: app, child: navigator),
     );
   }
@@ -749,7 +774,7 @@ class _Scene extends StatelessWidget {
             heroTag: hero,
             initialLyrics: app.playerStartsWithLyrics,
             onListeningVisible: app.setPlayerVisible,
-            onLandscapeLyrics: phone ? _showLandscapeLyrics : null,
+            onKeepScreenOn: phone ? _keepPlayerScreenOn : null,
           ),
           _ => BrowsePage(
             app,

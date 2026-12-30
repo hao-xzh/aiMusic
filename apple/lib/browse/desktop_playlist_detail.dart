@@ -40,6 +40,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   late final _launch = AnimationController(vsync: this, value: 1);
   late final _menu = DiscMenuLayer(context);
   late final _rushing = DiscCatalogMotion(_position, () => _last);
+  ReverseAnimation? _paletteMotion;
   int get _index => _rushing.index;
   int? _target;
   String? _request;
@@ -87,6 +88,14 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // Preparing fast-scroll prints can wait until the player has flown back.
+    // Keep the same animation across rebuilds so the idle delay isn't reset.
+    final covering = phoneLayout(context)
+        ? ModalRoute.of(context)?.secondaryAnimation
+        : null;
+    if (_paletteMotion?.parent != covering) {
+      _paletteMotion = covering == null ? null : ReverseAnimation(covering);
+    }
     _reduce = MediaQuery.disableAnimationsOf(context);
     if (_reduce) _rushing.stop();
     if (!_started || _reduce) {
@@ -492,6 +501,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                         menu: _menu,
                         tracks: discs,
                         rushing: _rushing,
+                        paletteMotion: _paletteMotion,
                         surface:
                             _ArtworkTintState._cached[track?.cover] ??
                             widget.surface,

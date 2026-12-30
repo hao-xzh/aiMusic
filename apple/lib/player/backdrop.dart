@@ -1,9 +1,7 @@
 part of '../hdr.dart';
 
-bool get _backdropForeground {
-  final state = WidgetsBinding.instance.lifecycleState;
-  return state == null || state == AppLifecycleState.resumed;
-}
+bool get _backdropForeground =>
+    playerWindowVisible(WidgetsBinding.instance.lifecycleState);
 
 // Keep the two programs shared, but never mutate another player's uniforms.
 final _backdropPrograms = (

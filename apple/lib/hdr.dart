@@ -7,7 +7,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
-import 'core.dart' show PhoneViewport, phoneLayout, phoneViewportOf;
+import 'core.dart'
+    show
+        PhoneRouteFocus,
+        PhoneViewport,
+        phoneLayout,
+        phoneViewportOf,
+        playerWindowVisible;
 
 part 'player/backdrop.dart';
 
@@ -642,7 +648,7 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
     _reduce = MediaQuery.disableAnimationsOf(context);
     _inView =
         TickerMode.valuesOf(context).enabled &&
-        (ModalRoute.isCurrentOf(context) ?? true);
+        (phoneLayout(context) || (ModalRoute.isCurrentOf(context) ?? true));
     unawaited(_sync());
   }
 
@@ -800,7 +806,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     final state = WidgetsBinding.instance.lifecycleState;
-    _foreground = state == null || state == AppLifecycleState.resumed;
+    _foreground = playerWindowVisible(state);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -809,7 +815,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
     super.didChangeDependencies();
     final visible =
         TickerMode.valuesOf(context).enabled &&
-        (ModalRoute.isCurrentOf(context) ?? true);
+        PhoneRouteFocus.isCurrent(context);
     final viewport =
         (widget.disc != null || widget.mode == 'lyrics') && phoneLayout(context)
         ? phoneViewportOf(context)
@@ -873,7 +879,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final foreground = state == AppLifecycleState.resumed;
+    final foreground = playerWindowVisible(state);
     if (foreground != _foreground && mounted) {
       setState(() => _foreground = foreground);
       _sync();

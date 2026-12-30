@@ -124,11 +124,11 @@ final class PipoChannels {
         let app = UIApplication.shared
         if enabled {
             // Only own the change if the idle timer was enabled when we arrived.
-            guard app.applicationState == .active, idleTimerObserver == nil,
+            guard app.applicationState != .background, idleTimerObserver == nil,
                   !app.isIdleTimerDisabled else { return }
             app.isIdleTimerDisabled = true
             idleTimerObserver = NotificationCenter.default.addObserver(
-                forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+                forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 self?.setKeepScreenOn(false)
             }

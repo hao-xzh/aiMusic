@@ -409,6 +409,9 @@ class _PlayerPicture extends StatelessWidget {
                 excludeFromSemantics: true,
                 image: coverProvider(source),
                 fit: BoxFit.cover,
+                frameBuilder: phoneLayout(context)
+                    ? DiscFace.pendingPrint(source)
+                    : null,
                 errorBuilder: (_, _, _) =>
                     Image.asset(defaultCover, fit: BoxFit.cover),
               ),

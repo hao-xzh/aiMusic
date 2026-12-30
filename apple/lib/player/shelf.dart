@@ -675,7 +675,7 @@ class _QueueShelfState extends State<_QueueShelf>
     }
 
     final cover = _app.artworkTrack?.cover ?? '';
-    final surface =
+    Color surfaceOf(BuildContext context) =>
         context
             .dependOnInheritedWidgetOfExactType<_AlbumGlassTone>()
             ?.tone
@@ -685,8 +685,16 @@ class _QueueShelfState extends State<_QueueShelf>
       if (!locked) unawaited(_center(target));
     }
 
-    Widget fitRack(Widget fan) {
-      if (!phone) return fan;
+    Widget fitRack(WidgetBuilder buildFan) {
+      if (!phone) return buildFan(context);
+      // Only the fast-scroll prints use the glass colour inside DiscFan.
+      // While locked they cannot be baked or shown. Keep the rack across
+      // tint ticks, then read the live colour again as soon as it unlocks.
+      Widget? lockedFan;
+      final fan = Builder(
+        builder: (context) =>
+            locked ? lockedFan ??= buildFan(context) : buildFan(context),
+      );
       return LayoutBuilder(
         builder: (context, bounds) {
           final inset = _phoneRackInsets(context, bounds.biggest, full: full);
@@ -721,7 +729,7 @@ class _QueueShelfState extends State<_QueueShelf>
         else ...[
           ValueListenableBuilder<int>(
             valueListenable: catalog.artwork,
-            builder: (_, index, _) {
+            builder: (background, index, _) {
               final track = queue.elementAtOrNull(index);
               return backdrop(
                 DiscCatalogBackground(
@@ -729,7 +737,7 @@ class _QueueShelfState extends State<_QueueShelf>
                       ? track?.cover ?? cover
                       : cover,
                   track: track,
-                  surface: surface,
+                  surface: surfaceOf(phone ? background : context),
                   stock: full ? discStock : Colors.transparent,
                 ),
               );
@@ -755,7 +763,7 @@ class _QueueShelfState extends State<_QueueShelf>
                 child: child,
               ),
               child: fitRack(
-                DiscFan(
+                (context) => DiscFan(
                   menu: _menu,
                   rushing: catalog,
                   tracks: queue,
@@ -768,7 +776,7 @@ class _QueueShelfState extends State<_QueueShelf>
                       : null,
                   focusKey: full ? null : _rackKey,
                   focusHeroTag: full ? (track) => 'mini:${track.key}' : null,
-                  surface: surface,
+                  surface: surfaceOf(context),
                   busy: locked,
                   departure: full
                       ? (widget.lift != null

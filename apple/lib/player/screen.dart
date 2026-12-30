@@ -11,14 +11,14 @@ class PlayerPage extends StatefulWidget {
     super.key,
     this.heroTag,
     this.onListeningVisible,
-    this.onLandscapeLyrics,
+    this.onKeepScreenOn,
     this.initialLyrics = false,
   });
 
   final Pipo app;
   final String? heroTag;
   final ValueChanged<bool>? onListeningVisible;
-  final void Function(Object owner, bool visible)? onLandscapeLyrics;
+  final void Function(Object owner, bool visible)? onKeepScreenOn;
   final bool initialLyrics;
 
   @override
@@ -129,8 +129,8 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void didUpdateWidget(covariant PlayerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.onLandscapeLyrics != widget.onLandscapeLyrics) {
-      oldWidget.onLandscapeLyrics?.call(this, false);
+    if (oldWidget.onKeepScreenOn != widget.onKeepScreenOn) {
+      oldWidget.onKeepScreenOn?.call(this, false);
     }
     if (oldWidget.app != _app) {
       _reportedListeningVisible = null;
@@ -299,7 +299,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   @override
   void dispose() {
-    widget.onLandscapeLyrics?.call(this, false);
+    widget.onKeepScreenOn?.call(this, false);
     _removeImageListener();
     _lyricEntrance?.cancel();
     _routeAnimation?.removeStatusListener(_refreshSurface);
@@ -314,14 +314,14 @@ class _PlayerPageState extends State<PlayerPage>
 
   @override
   Widget build(BuildContext context) {
-    final currentRoute = ModalRoute.isCurrentOf(context) ?? true;
+    final currentRoute = PhoneRouteFocus.isCurrent(context);
     return Material(
       color: _coverBase,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth, height = constraints.maxHeight;
           if (width <= 0 || height <= 0) {
-            widget.onLandscapeLyrics?.call(this, false);
+            widget.onKeepScreenOn?.call(this, false);
             _reportListeningVisibility(false);
             return const SizedBox.shrink();
           }
@@ -890,6 +890,7 @@ class _PlayerPageState extends State<PlayerPage>
     bool settled = true,
     double focus = 0,
     double typeWindow = 1,
+    bool? visible,
     Rect? foregroundDisc,
   }) => _LyricsView(
     key: ValueKey(_lyricTrackKey),
@@ -904,7 +905,7 @@ class _PlayerPageState extends State<PlayerPage>
     typeWindow: typeWindow,
     foregroundDisc: foregroundDisc,
     loading: _loadingLyrics || _lyricVersion != _app.lyricVersion,
-    visible: _app.page == PageId.player,
+    visible: visible ?? _app.page == PageId.player,
     hdrActive:
         settled &&
         reveal >= .999 &&

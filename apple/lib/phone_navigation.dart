@@ -9,33 +9,31 @@ const _phoneOverlayStyle = SystemUiOverlayStyle(
   systemNavigationBarIconBrightness: Brightness.light,
 );
 
-const _phoneSystemUi = MethodChannel('app.pipo.flutter/system_ui');
-
 // The previous player route can finish disposing after its replacement.
-// Only the page currently showing landscape lyrics may release the screen.
-Object? _landscapeLyricsOwner;
+// Only the current playing page may release its screen request.
+Object? _playerScreenOwner;
 
-void _showLandscapeLyrics(Object owner, bool visible) {
+void _keepPlayerScreenOn(Object owner, bool visible) {
   if (visible) {
-    if (identical(_landscapeLyricsOwner, owner)) return;
-    _landscapeLyricsOwner = owner;
+    if (identical(_playerScreenOwner, owner)) return;
+    _playerScreenOwner = owner;
   } else {
-    if (!identical(_landscapeLyricsOwner, owner)) return;
-    _landscapeLyricsOwner = null;
+    if (!identical(_playerScreenOwner, owner)) return;
+    _playerScreenOwner = null;
   }
-  unawaited(_syncLyricsScreen());
+  unawaited(_syncPlayerScreen());
 }
 
-Future<void> _syncLyricsScreen() async {
+Future<void> _syncPlayerScreen() async {
   final awake =
-      _landscapeLyricsOwner != null &&
-      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+      _playerScreenOwner != null &&
+      playerWindowVisible(WidgetsBinding.instance.lifecycleState);
   try {
-    await _phoneSystemUi.invokeMethod<void>('setKeepScreenOn', awake);
+    await phoneSystemUi.invokeMethod<void>('setKeepScreenOn', awake);
   } on MissingPluginException {
     // The audio engine may outlive the Activity. Reapply on resume.
   } on PlatformException catch (error) {
-    debugPrint('Pipo lyrics screen: ${error.code}');
+    debugPrint('Pipo player screen: ${error.code}');
   }
 }
 
@@ -43,7 +41,7 @@ Future<void> _setPhoneStatusBar(bool hidden) async {
   try {
     if (Platform.isAndroid) {
       // Keep edge-to-edge and the navigation bar. Only change status insets.
-      await _phoneSystemUi.invokeMethod<void>('setStatusBarHidden', hidden);
+      await phoneSystemUi.invokeMethod<void>('setStatusBarHidden', hidden);
     } else if (Platform.isIOS) {
       await SystemChrome.setEnabledSystemUIMode(
         SystemUiMode.manual,

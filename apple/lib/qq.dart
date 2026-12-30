@@ -33,6 +33,9 @@ abstract final class Qq {
       ..maxConnectionsPerHost = 3
       ..connectionTimeout = const Duration(seconds: 12),
   );
+  // Share only the transport. Each quality request supplies its own session.
+  static final _playbackClient = IOClient();
+  static bool get _usePlaybackClient => io.Platform.isIOS && isPhoneDevice;
   static Future<List<Playlist>>? _directoryRequest;
   static (int, Json?)? _directoryOwner;
 
@@ -185,12 +188,15 @@ abstract final class Qq {
     int? type,
   }) async {
     final account = type == null ? (auth ?? _session) : null;
-    final catalog = const {
-      'GetPlaylistByUin',
-      'CgiGetPlaylistFavInfo',
-      'CgiGetDiss',
-      'DoSearchForQQMusicMobile',
-    }.contains(method);
+    final client = switch (method) {
+      'GetPlaylistByUin' ||
+      'CgiGetPlaylistFavInfo' ||
+      'CgiGetDiss' ||
+      'DoSearchForQQMusicMobile' => _catalogClient,
+      'UrlGetVkey' when module == 'music.vkey.GetVkey' && _usePlaybackClient =>
+        _playbackClient,
+      _ => null,
+    };
     final abort = Completer<void>();
     final req =
         http.AbortableRequest(
@@ -220,8 +226,7 @@ abstract final class Qq {
     const timeout = Duration(seconds: 12);
     final http.Response response;
     try {
-      final stream = await (catalog ? _catalogClient.send(req) : req.send())
-          .timeout(timeout);
+      final stream = await (client?.send(req) ?? req.send()).timeout(timeout);
       response = await http.Response.fromStream(stream).timeout(timeout);
     } on TimeoutException {
       abort.complete();
@@ -290,6 +295,7 @@ abstract final class Qq {
     bool allowTrial = false,
   }) async {
     if (_id.isEmpty) throw StateError('请先登录 QQ 音乐');
+    final owner = _usePlaybackClient ? _owner : null;
     final mid = t.extra['mediaFileId'] ?? t.id;
     ResolvedAudio? preview;
     var matched = false;
@@ -307,6 +313,7 @@ abstract final class Qq {
         'uin': _id,
         'ctx': 0,
       });
+      if (owner != null) _checkOwner(owner);
       final urls = (response['midurlinfo'] as List?) ?? [];
       final row = urls.where((r) => r['songmid'] == t.id).firstOrNull;
       if (row is! Json) continue;

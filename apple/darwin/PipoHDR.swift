@@ -53,8 +53,12 @@ final class PipoHDR {
 
     private var screen: Screen {
         #if os(iOS)
-            if #available(iOS 16, *), let scene = view?.window?.windowScene,
-                scene.activationState == .foregroundActive
+            let phone = UIDevice.current.userInterfaceIdiom == .phone
+            if #available(iOS 16, *), let view, let window = view.window,
+                let scene = window.windowScene,
+                !phone || (!window.isHidden && !view.isHidden),
+                scene.activationState == .foregroundActive ||
+                    (phone && scene.activationState == .foregroundInactive)
             {
                 let display = scene.screen
                 return Screen(

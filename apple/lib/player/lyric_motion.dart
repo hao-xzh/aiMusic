@@ -38,15 +38,21 @@ class _LyricFade {
 }
 
 class _VocalLayout {
-  _VocalLayout(this.text, this.roman, this.translation)
-    : start = _LyricTimeline.voiceStart(text.voice!),
-      end = _LyricTimeline.voiceEnd(text.voice!);
+  _VocalLayout(
+    this.text,
+    this.roman,
+    this.translation, {
+    double minTextHeight = 0,
+  }) : textHeight = math.max(minTextHeight, text.painter.height),
+       start = _LyricTimeline.voiceStart(text.voice!),
+       end = _LyricTimeline.voiceEnd(text.voice!);
   final _LyricFragment text;
   final _LyricFragment? roman, translation;
+  final double textHeight;
   final int start, end;
   final color = _LyricFade(), past = _LyricFade();
   double top = 0, height = 0, margin = 0, reveal = 1, sub = 0;
-  double get subTop => margin + text.painter.height;
+  double get subTop => margin + textHeight;
   bool get background => text.role == 1;
 
   double place(double y, int position, double translationProgress, double gap) {
@@ -259,7 +265,7 @@ extension _DesktopLyricPainting on _LyricsPainter {
       }
       if (block.sub > 0 && (block.roman != null || block.translation != null)) {
         canvas.save();
-        final subY = origin.dy + fragment.painter.height;
+        final subY = origin.dy + block.textHeight;
         canvas.clipRect(
           Rect.fromLTRB(0, subY, slot.width, base + block.height),
         );

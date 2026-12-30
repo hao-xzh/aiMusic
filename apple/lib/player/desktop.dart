@@ -617,7 +617,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
             : null;
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
-          child: DiscFace(track, inFlight: phone),
+          child: DiscFace(track, flight: phone ? animation : null),
           builder: (_, image) {
             final progress = queue ? 1 - animation.value : animation.value;
             final rotation =

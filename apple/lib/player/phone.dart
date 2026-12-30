@@ -34,13 +34,23 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final art = transition.displayedTrack(app) ?? app.artworkTrack;
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final reduce = MediaQuery.disableAnimationsOf(context);
+    // Opaque routes disable the inherited ticker. The full queue is an
+    // exception: it keeps the transport live but covers the stage once open.
+    final queue = app.page == PageId.queue;
+    final stageVisible =
+        TickerMode.valuesOf(context).enabled &&
+        !(queue && (_coveringRoute?.isCompleted ?? true));
     final active =
+        stageVisible &&
         _menuTrackKey == null &&
         _hdrRouteReady &&
-        TickerMode.valuesOf(context).enabled &&
-        (ModalRoute.isCurrentOf(context) ?? true);
-    widget.onLandscapeLyrics?.call(this, active && wide && _lyrics.isNotEmpty);
+        PhoneRouteFocus.isCurrent(context);
+    widget.onKeepScreenOn?.call(
+      this,
+      stageVisible && app.page == PageId.player && app.playing,
+    );
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
+    final animateArt = stageVisible && (_enteredPlayer || route.isCompleted);
     final turns = Listenable.merge([
       ?focus,
       transition._moving,
@@ -148,6 +158,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                           child: _lines(
                             palette,
                             wide,
+                            visible: stageVisible,
                             focus: focus?.value ?? 0,
                             typeWindow: wide
                                 ? 1
@@ -202,7 +213,12 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                   underTransportOnly:
                                       wide && (preview || inQueue),
                                   playing: app.playing,
-                                  active: landed && !reduce,
+                                  active:
+                                      animateArt &&
+                                      !reduce &&
+                                      !preview &&
+                                      _menuTrackKey != art.key &&
+                                      transition._moving.value == null,
                                   hdrActive:
                                       landed && focus?.isAnimating != true,
                                 ),
@@ -234,7 +250,6 @@ extension _PhonePlayerLayout on _PlayerPageState {
         ),
       ],
     );
-    final queue = app.page == PageId.queue;
     final controls = CompositedTransformTarget(
       link: transition.phoneTransport,
       child: _TransportEntrance(
@@ -264,18 +279,28 @@ extension _PhonePlayerLayout on _PlayerPageState {
         ),
       ),
     );
-    return Stack(
+    final player = Stack(
       fit: StackFit.expand,
       children: [
         _ListeningRoom(
           palette: palette,
           sample: _sample,
           size: Size(width, height),
-          active: active,
+          active: animateArt,
           playing: app.playing,
           clearance: Offset(wide ? columnLeft / width : .49, .4),
         ),
         SafeArea(
+          // The landscape status bar is hidden. Ignore a stale status inset
+          // while rotating, but keep any real cutout along the top edge.
+          top:
+              !wide ||
+              MediaQuery.displayFeaturesOf(context).any(
+                (feature) =>
+                    feature.type == ui.DisplayFeatureType.cutout &&
+                    feature.bounds.top <= 0 &&
+                    feature.bounds.bottom > 0,
+              ),
           bottom: false,
           left: !wide,
           right: !wide,
@@ -289,6 +314,14 @@ extension _PhonePlayerLayout on _PlayerPageState {
           ),
         ),
       ],
+    );
+    return PlayerHighRefresh.wrap(
+      player,
+      enabled:
+          stageVisible &&
+          !reduce &&
+          app.playing &&
+          (art != null || _lyrics.isNotEmpty),
     );
   }
 }
@@ -513,6 +546,16 @@ class _PhoneTransport extends StatelessWidget {
               queueButton,
             ],
           );
+    final hasTranslation = lyrics?.any(_hasPhoneTranslation) == true;
+    final persistentActions = <Widget>[
+      if (wide) queueButton,
+      _PlayerButton(
+        '音乐口味',
+        () => app.go(PageId.taste),
+        color: ink,
+        glyph: _Glyph.taste,
+      ),
+    ];
     final actions = Row(
       mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -523,15 +566,9 @@ class _PhoneTransport extends StatelessWidget {
             track == null ? null : onLyrics,
             activeColor: DesktopPalette.gold,
           ),
-        if (lyrics?.any(_hasPhoneTranslation) == true)
+        if (hasTranslation)
           _translationToggle(app, activeColor: DesktopPalette.gold),
-        if (wide) queueButton,
-        _PlayerButton(
-          '音乐口味',
-          () => app.go(PageId.taste),
-          color: ink,
-          glyph: _Glyph.taste,
-        ),
+        ...persistentActions,
       ],
     );
     final progress = _phoneSeekTarget(
@@ -552,34 +589,56 @@ class _PhoneTransport extends StatelessWidget {
       ),
     );
     if (wide) {
+      final safe = MediaQuery.paddingOf(context);
+      // Only protect exposed bottom corners. A cutout side already has its
+      // own SafeArea, and lifting the row above the gesture bar helps too.
+      final corner = math.max(0.0, 22.0 - safe.bottom);
       return Stack(
         clipBehavior: Clip.none,
         children: [
           glass,
           SafeArea(
             top: false,
-            // The gesture inset already provides the space below the row.
-            minimum: const EdgeInsets.only(bottom: 3),
+            minimum: EdgeInsets.only(
+              left: safe.left == 0 ? corner : 0,
+              right: safe.right == 0 ? corner : 0,
+              bottom: 3,
+            ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14),
               child: LayoutBuilder(
                 builder: (context, box) {
-                  // Reserve the full action row before translations load,
-                  // so the record and open queue share a stable bottom edge.
-                  const controlsWidth = 6 * 44.0;
+                  // Optional actions take their actual width from the seek
+                  // bar. Late lyrics must not move the disc's landing slot.
+                  const button = 44.0;
+                  final controlsWidth = (3 + persistentActions.length) * button;
                   const identityWidth = 124.0;
                   final width = box.maxWidth;
-                  final stacked =
-                      width < controlsWidth + identityWidth + 48 + 164;
+                  // Allow for both time labels and a draggable track even
+                  // with long recordings or enlarged system text.
+                  final timeSize = MediaQuery.textScalerOf(context).scale(12);
+                  final digits = _playTime(app.durationMs).length;
+                  final minSeek = math.max(132.0, 64 + digits * 1.4 * timeSize);
+                  final rowWidth =
+                      controlsWidth + (hasTranslation ? button : 0);
+                  final room = width - controlsWidth - 48 - minSeek;
+                  final stacked = room < identityWidth;
+                  // On short phones compress the title once, not the whole
+                  // layout when a translation arrives. Expanded gets the
+                  // entire freed button width whenever that button is absent.
+                  final titleWidth = math.min(
+                    (width * .205).clamp(identityWidth, 240.0),
+                    math.max(identityWidth - button, room - button),
+                  );
+                  final fits =
+                      width >=
+                      math.max(controlsWidth + identityWidth + 16, minSeek);
                   return Padding(
                     padding: EdgeInsets.only(top: stacked ? 3 : 4),
-                    child: width >= controlsWidth + identityWidth + 16
+                    child: fits
                         ? _horizontalControls(
                             stacked: stacked,
-                            titleWidth: (width * .205).clamp(
-                              identityWidth,
-                              240.0,
-                            ),
+                            titleWidth: titleWidth,
                             title: identity,
                             transport: transport,
                             progress: progress,
@@ -590,7 +649,10 @@ class _PhoneTransport extends StatelessWidget {
                             scrollDirection: Axis.horizontal,
                             primary: false,
                             child: SizedBox(
-                              width: math.max(controlsWidth, width),
+                              width: math.max(
+                                math.max(rowWidth, identityWidth + 8 + minSeek),
+                                width,
+                              ),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -823,7 +885,7 @@ extension _PhoneQueueLayout on _QueuePageState {
         panel,
         AnimatedBuilder(
           animation: Listenable.merge([motion, turns]),
-          child: DiscFace(current, inFlight: true),
+          child: DiscFace(current, flight: motion),
           builder: (_, print) {
             final t = motion.value;
             return Positioned.fromRect(
@@ -889,6 +951,17 @@ class _QueueHandleState extends State<_QueueHandle>
   PhoneViewport? _startViewport;
 
   bool get _moved => _startViewport != _host?._viewport;
+
+  @override
+  void didUpdateWidget(_QueueHandle oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A SafeArea can consume a swapped cutout without changing this
+    // handle's own MediaQuery. Cancel the old preview before it settles.
+    if (_source != null && _moved) {
+      _lift.stop();
+      _remove();
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -989,7 +1062,7 @@ class _QueueHandleState extends State<_QueueHandle>
         open &&
         !_moved &&
         app.page == _source &&
-        _host?._visibleRoute == true &&
+        _host?._currentRoute == true &&
         ModalRoute.isCurrentOf(context) == true;
     if (commit) _queueTransition(context)?.liftedQueue = _shelf;
     _remove();

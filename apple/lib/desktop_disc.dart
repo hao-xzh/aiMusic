@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
 
 import 'core.dart';
 import 'desktop_disc_catalog.dart';
@@ -335,13 +338,83 @@ class _FlightLayer extends StatelessWidget {
   );
 }
 
+// A live player and its shuttles share a window. Only notify the host when
+// the first request starts or the last one ends, never on individual frames.
+class PlayerHighRefresh extends StatefulWidget {
+  const PlayerHighRefresh._(this.child, this.enabled, this.motion);
+  final Widget child;
+  final bool enabled;
+  final Animation<double>? motion;
+
+  static Widget wrap(
+    Widget child, {
+    bool enabled = true,
+    Animation<double>? motion,
+  }) => defaultTargetPlatform == TargetPlatform.android && isPhoneDevice
+      ? PlayerHighRefresh._(child, enabled, motion)
+      : child;
+
+  @override
+  State<PlayerHighRefresh> createState() => _PlayerHighRefreshState();
+}
+
+class _PlayerHighRefreshState extends State<PlayerHighRefresh> {
+  static int _requests = 0;
+  bool _active = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.motion?.addStatusListener(_sync);
+    _sync(widget.motion?.status);
+  }
+
+  @override
+  void didUpdateWidget(PlayerHighRefresh oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.motion != widget.motion) {
+      oldWidget.motion?.removeStatusListener(_sync);
+      widget.motion?.addStatusListener(_sync);
+    }
+    _sync(widget.motion?.status);
+  }
+
+  void _sync(AnimationStatus? status) {
+    final active = widget.enabled && (status == null || status.isAnimating);
+    if (_active == active) return;
+    _active = active;
+    _requests += active ? 1 : -1;
+    if (_requests == (active ? 1 : 0)) unawaited(_setRate(active));
+  }
+
+  static Future<void> _setRate(bool active) async {
+    try {
+      await phoneSystemUi.invokeMethod<void>('setPlayerHighRefresh', active);
+    } on MissingPluginException {
+      // An audio engine can outlive its host window.
+    } on PlatformException {
+      // The OS can deny a refresh-rate preference.
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.motion?.removeStatusListener(_sync);
+    _sync(AnimationStatus.dismissed);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 class DiscFace extends StatelessWidget {
   const DiscFace(
     this.track, {
     super.key,
     this.artwork,
     this.resolution = gallerySize,
-    this.inFlight = false,
+    this.flight,
   });
   // Keep the shuttle on the same image-cache key as the departing face.
   static const gallerySize = 896;
@@ -349,39 +422,55 @@ class DiscFace extends StatelessWidget {
   final Track track;
   final Widget? artwork;
   final int resolution;
-  final bool inFlight;
+  final Animation<double>? flight;
 
   Widget _print({required List<Widget> layers}) {
     const grain = IgnorePointer(child: CustomPaint(painter: FilmGrain()));
-    if (!inFlight) {
+    final motion = flight;
+    if (motion == null) {
       return Stack(fit: StackFit.expand, children: layers..add(grain));
     }
     // Grain has a fixed logical pitch. Keep it and the shadow in the real
     // frame while the image, ink and lettering move as one retained layer.
     final content = Stack(fit: StackFit.expand, children: layers);
     final scaled = _FlightLayer(content);
-    return LayoutBuilder(
-      builder: (_, box) => Stack(
-        fit: StackFit.expand,
-        children: [_squareFlight(box) ? scaled : content, grain],
+    return PlayerHighRefresh.wrap(
+      LayoutBuilder(
+        builder: (_, box) => Stack(
+          fit: StackFit.expand,
+          children: [_squareFlight(box) ? scaled : content, grain],
+        ),
       ),
+      motion: motion,
     );
   }
 
-  static Widget _art(ImageProvider image, int width, {VoidCallback? onReady}) =>
-      Image(
-        image: image,
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-        frameBuilder: onReady == null
-            ? null
-            : (_, child, frame, _) {
-                if (frame == 0) onReady();
-                return child;
-              },
-        errorBuilder: (_, _, _) =>
-            Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover),
-      );
+  // The dock, shuttle and player decode different sizes. Borrow the same
+  // cover only until this image paints its first frame.
+  static ImageFrameBuilder pendingPrint(String cover, {int? decodingWidth}) =>
+      (_, child, frame, _) => frame != null || cover.isEmpty
+      ? child
+      : _PendingDiscPrint(cover, decodingWidth);
+
+  static Widget _art(
+    ImageProvider image,
+    int width, {
+    VoidCallback? onReady,
+    ImageFrameBuilder? pending,
+  }) => Image(
+    image: image,
+    fit: BoxFit.cover,
+    // A diverted flight may now belong to a different record.
+    gaplessPlayback: pending == null,
+    frameBuilder: onReady == null
+        ? pending
+        : (_, child, frame, _) {
+            if (frame == 0) onReady();
+            return child;
+          },
+    errorBuilder: (_, _, _) =>
+        Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover),
+  );
 
   @override
   Widget build(BuildContext context) => RepaintBoundary(
@@ -394,6 +483,9 @@ class DiscFace extends StatelessWidget {
                 _art(
                   ResizeImage(coverProvider(track.cover), width: resolution),
                   resolution,
+                  pending: flight != null && phoneLayout(context)
+                      ? pendingPrint(track.cover, decodingWidth: resolution)
+                      : null,
                 ),
             const DecoratedBox(
               decoration: BoxDecoration(
@@ -410,8 +502,7 @@ class DiscFace extends StatelessWidget {
                 ),
               ),
             ),
-            // Print at a fixed metric size. Moving a wheel changes its plane,
-            // never the text layout or the decoded image.
+            // Keep artist and album anchored to the lower rim at every size.
             FittedBox(
               fit: BoxFit.fill,
               child: SizedBox.square(
@@ -429,27 +520,8 @@ class DiscFace extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   child: MediaQuery.withNoTextScaling(
                     child: Column(
+                      mainAxisAlignment: MainAxisAlignment.end,
                       children: [
-                        const SizedBox(height: 42),
-                        SizedBox(
-                          width: 224,
-                          height: 34,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 350),
-                              child: Text(
-                                track.title.toUpperCase(),
-                                style: discSerif.copyWith(
-                                  fontSize: 29,
-                                  fontWeight: FontWeight.w600,
-                                  color: const Color(0xfff9f9f8),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const Spacer(),
                         SizedBox(
                           width: 218,
                           child: Text(
@@ -462,7 +534,8 @@ class DiscFace extends StatelessWidget {
                         ),
                         const SizedBox(height: 9),
                         if (track.album.isNotEmpty &&
-                            track.album != track.title)
+                            track.album.trim().toLowerCase() !=
+                                track.title.trim().toLowerCase())
                           SizedBox(
                             width: 175,
                             child: Text(
@@ -726,7 +799,10 @@ class DiscMenuOrigin {
   }
 
   Widget foreground(Track track, Rect target, Animation<double> animation) {
-    final print = DiscFace(track, resolution: _resolution);
+    final print = PlayerHighRefresh.wrap(
+      DiscFace(track, resolution: _resolution),
+      motion: animation,
+    );
     return Positioned.fromRect(
       rect: target,
       child: IgnorePointer(
@@ -1859,8 +1935,46 @@ class _DiscFanState extends State<DiscFan> {
   }
 }
 
-// A rush borrows colour from a resident print only. Never start a request
-// (even for a local file) or wait for a pending decode to finish.
+// Keep the pending image tree stable across flight and player rebuilds.
+// Image owns its listener and releases it when the larger frame takes over.
+class _PendingDiscPrint extends StatefulWidget {
+  _PendingDiscPrint(this.cover, this.decodingWidth)
+    : super(key: ValueKey((cover, decodingWidth)));
+  final String cover;
+  final int? decodingWidth;
+
+  @override
+  State<_PendingDiscPrint> createState() => _PendingDiscPrintState();
+}
+
+class _PendingDiscPrintState extends State<_PendingDiscPrint> {
+  late final Widget _print = _resolve();
+
+  Widget _resolve() {
+    final provider = coverProvider(widget.cover);
+    Widget cached(int width, Widget smaller) {
+      if (width == widget.decodingWidth) return smaller;
+      return Image(
+        image: _ResidentPrint(provider, width: width),
+        excludeFromSemantics: true,
+        fit: BoxFit.cover,
+        frameBuilder: (_, print, frame, _) => frame == null ? smaller : print,
+        errorBuilder: (_, _, _) => smaller,
+      );
+    }
+
+    return cached(
+      DiscFace.gallerySize,
+      cached(DiscFace.rackSize, cached(128, const SizedBox.shrink())),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => _print;
+}
+
+// Never initiate a download or decode. A rush uses only synchronous frames,
+// while a landing can also follow a print already being decoded.
 class _ResidentPrint extends ResizeImage {
   const _ResidentPrint(
     super.imageProvider, {

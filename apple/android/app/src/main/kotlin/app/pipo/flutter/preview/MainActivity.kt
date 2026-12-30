@@ -1,7 +1,10 @@
 package app.pipo.flutter.preview
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,6 +12,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.view.OrientationEventListener
 import android.view.WindowManager
@@ -26,11 +30,15 @@ class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
     private var systemUi: MethodChannel? = null
     private var addedKeepScreenOn = false
+    private var wantsPlayerHighRefresh = false
+    private var playerRefreshRate = 0f
+    private var playerPowerReceiver: BroadcastReceiver? = null
     private var statusBarHidden: Boolean? = null
     private var previousBarsBehavior: Int? = null
     private var voice: VoiceOutput? = null
     private var lyricHdr: LyricHdrSurface? = null
     private var portraitObserver: OrientationEventListener? = null
+    private var started = false
     private var resumed = false
     private var pending: MethodChannel.Result? = null
     private val images = Executors.newSingleThreadExecutor()
@@ -40,7 +48,9 @@ class MainActivity : AudioServiceActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         systemUi = MethodChannel(messenger, "app.pipo.flutter/system_ui").also { channel ->
             channel.setMethodCallHandler { call, result ->
-                if (call.method != "setStatusBarHidden" && call.method != "setKeepScreenOn") {
+                if (call.method != "setStatusBarHidden" && call.method != "setKeepScreenOn" &&
+                    call.method != "setPlayerHighRefresh"
+                ) {
                     result.notImplemented()
                     return@setMethodCallHandler
                 }
@@ -49,11 +59,13 @@ class MainActivity : AudioServiceActivity() {
                     result.error("invalid_arguments", "Expected a boolean", null)
                     return@setMethodCallHandler
                 }
-                if (call.method == "setKeepScreenOn") {
-                    setKeepScreenOn(enabled)
-                } else {
-                    statusBarHidden = enabled
-                    applyStatusBar(enabled)
+                when (call.method) {
+                    "setKeepScreenOn" -> setKeepScreenOn(enabled)
+                    "setPlayerHighRefresh" -> setPlayerHighRefresh(enabled)
+                    "setStatusBarHidden" -> {
+                        statusBarHidden = enabled
+                        applyStatusBar(enabled)
+                    }
                 }
                 result.success(null)
             }
@@ -81,24 +93,109 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        started = true
+        lyricHdr?.setStarted(true)
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
+        syncPlayerRefresh()
         portraitObserver?.enable()
         lyricHdr?.setResumed(true)
     }
 
     override fun onPause() {
         resumed = false
-        setKeepScreenOn(false)
+        syncPlayerRefresh()
         portraitObserver?.disable()
         lyricHdr?.setResumed(false)
         super.onPause()
     }
 
+    override fun onStop() {
+        started = false
+        // A paused frame scheduler may not send another widget update
+        // before resume. Drop the hint now, retaining only the request.
+        syncPlayerRefresh(focused = false)
+        setKeepScreenOn(false)
+        lyricHdr?.setStarted(false)
+        super.onStop()
+    }
+
+    private fun setPlayerHighRefresh(enabled: Boolean) {
+        wantsPlayerHighRefresh = enabled
+        syncPlayerRefresh()
+    }
+
+    private fun syncPlayerRefresh(focused: Boolean = hasWindowFocus()) {
+        // Retain the player's request across a system sheet, but release the
+        // window hint and listener until the activity is focused again.
+        val active = wantsPlayerHighRefresh && resumed && focused
+        val target = if (active) playerRefreshTarget() else 0f
+        if (target != 0f && playerPowerReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (playerPowerReceiver === this) syncPlayerRefresh()
+                }
+            }
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            val flags = if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0
+            registerReceiver(receiver, filter, flags)
+            playerPowerReceiver = receiver
+        }
+        // A power-saving display mode may temporarily hide its 120 Hz option.
+        // Keep the existing listener until power saving ends or the player leaves.
+        val saving = active && playerPowerReceiver != null &&
+            getSystemService(PowerManager::class.java)?.isPowerSaveMode != false
+        if (target == 0f && !saving) {
+            playerPowerReceiver?.let { unregisterReceiver(it) }
+            playerPowerReceiver = null
+        }
+        val rate = if (saving) 0f else target
+        if (playerRefreshRate == rate) return
+        val attributes = window.attributes
+        // Restore only our hint, keeping any intervening window changes.
+        if (attributes.preferredRefreshRate == playerRefreshRate) {
+            playerRefreshRate = rate
+            attributes.preferredRefreshRate = rate
+            window.attributes = attributes
+        } else {
+            playerRefreshRate = 0f
+        }
+    }
+
+    private fun playerRefreshTarget(): Float {
+        if (Build.VERSION.SDK_INT < 31) return 0f
+        val attributes = window.attributes
+        if (attributes.preferredDisplayModeId != 0 ||
+            attributes.preferredRefreshRate != playerRefreshRate
+        ) {
+            return 0f
+        }
+        val bounds = windowManager.maximumWindowMetrics.bounds
+        if (minOf(bounds.width(), bounds.height()) >= 600f * resources.displayMetrics.density) return 0f
+
+        val display = window.decorView.display ?: return 0f
+        val current = display.mode
+        val target = display.supportedModes.firstOrNull {
+            it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight &&
+                it.refreshRate in 119.5f..120.5f
+        }?.refreshRate ?: return 0f
+        if (current.refreshRate > target || display.refreshRate > target) return 0f
+        // API 34+ treats this hint as seamless-only. Older releases must
+        // explicitly list the target as a seamless alternative to this mode.
+        if (Build.VERSION.SDK_INT < 34 && current.refreshRate != target &&
+            current.alternativeRefreshRates.none { it == target }
+        ) return 0f
+        return target
+    }
+
     private fun setKeepScreenOn(enabled: Boolean) {
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        if (enabled && resumed) {
+        if (enabled && started) {
             if ((window.attributes.flags and flag) == 0) {
                 window.addFlags(flag)
                 addedKeepScreenOn = true
@@ -133,12 +230,14 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        syncPlayerRefresh(focused = hasFocus)
         if (hasFocus) statusBarHidden?.let(::applyStatusBar)
         lyricHdr?.refreshWindow()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncPlayerRefresh()
         statusBarHidden?.let(::applyStatusBar)
     }
 
@@ -247,6 +346,7 @@ class MainActivity : AudioServiceActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         systemUi?.setMethodCallHandler(null)
         systemUi = null
+        setPlayerHighRefresh(false)
         setKeepScreenOn(false)
         if (statusBarHidden == true && !isFinishing && !isDestroyed) applyStatusBar(false)
         statusBarHidden = null

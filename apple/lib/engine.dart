@@ -103,6 +103,7 @@ abstract class PlaybackEngine extends Pipo {
   _Segment? _activeSegment;
   Timer? _idleCheck;
   Timer? _endCheck;
+  Object? _checkingFailedSource;
   int? _retriedEntry;
   bool _initializingSource = false;
   bool _ready = false;
@@ -303,6 +304,9 @@ abstract class PlaybackEngine extends Pipo {
     if (_darwinQueue) {
       if (ja.JustAudioPlatform.instance is! _DarwinAudioPlatform) {
         ja.JustAudioPlatform.instance = _DarwinAudioPlatform();
+      }
+      if (Platform.isIOS) {
+        _DarwinAudioPlatform.channel.setMethodCallHandler(_onIosQueueMessage);
       }
     } else if (_usesQueueCut &&
         ja.JustAudioPlatform.instance is! _QueueAudioPlatform) {
@@ -916,6 +920,8 @@ abstract class PlaybackEngine extends Pipo {
   Future<void> _advance({
     required bool manual,
     _UnavailableRun? unavailable,
+    _Segment? completed,
+    _QueueEntry? failedPreload,
   }) async {
     final entry = _playingEntry;
     if (externalPlayback || entry == null) return;
@@ -951,6 +957,27 @@ abstract class PlaybackEngine extends Pipo {
       while (!manual && _pendingSelection != null) {
         await _pendingSelection!.future;
         if (!current()) return;
+      }
+      if (Platform.isIOS && completed != null) {
+        if (_activeSegment != completed ||
+            _player.processingState != ProcessingState.completed) {
+          return;
+        }
+        // An exhausted bridge is followed by the original audio for the
+        // same recording. Respect a pending user selection before resuming it.
+        if (completed.bridge != null || completed.end != null) {
+          final at = _segments.indexOf(completed);
+          final tail = at < 0 ? null : _segments.elementAtOrNull(at + 1);
+          if (tail != null && tail.entry == entry && tail.bridge == null) {
+            await _load(
+              entry,
+              autoplay: true,
+              position: tail.start,
+              preserveListen: true,
+            );
+            return;
+          }
+        }
       }
       // A preview or denied item must not repeat itself in SingleLoop. Keep
       // automatic handoffs separate from negative manual-skip feedback.
@@ -1018,7 +1045,12 @@ abstract class PlaybackEngine extends Pipo {
         );
       }
       _recordListening(completed: !manual, skipped: manual);
-      await _load(next, autoplay: manual || _intentToPlay, unavailable: run);
+      await _load(
+        next,
+        autoplay: manual || _intentToPlay,
+        unavailable: run,
+        retryPreload: next == failedPreload,
+      );
     } finally {
       if (_advanceToken == advance) _advanceToken = null;
     }
@@ -1104,6 +1136,23 @@ abstract class PlaybackEngine extends Pipo {
               return;
             }
             if (!currentSeek()) return;
+          }
+          if (Platform.isIOS) {
+            // The plugin defers a seek on an unknown item until it becomes
+            // ready. If that item fails, the pending seek never completes.
+            final id = _segments[at].nativeSource;
+            final ready =
+                id != null &&
+                await _DarwinAudioPlatform.channel.invokeMethod<bool>(
+                      'canSeekSource',
+                      {'id': id.player, 'source': id.source},
+                    ) ==
+                    true;
+            if (!currentSeek()) return;
+            if (!ready || _player.processingState == ProcessingState.idle) {
+              reload = true;
+              return;
+            }
           }
           _player.resetHandoff();
           final before = _player.playbackEvent;
@@ -1298,6 +1347,7 @@ abstract class PlaybackEngine extends Pipo {
   Future<_MediaInput> _source(
     Track track, {
     bool cache = true,
+    bool retryPreload = false,
     _Segment? prepared,
     _QueueEntry? entry,
     bool Function()? isCurrent,
@@ -1325,15 +1375,29 @@ abstract class PlaybackEngine extends Pipo {
       }
       // The next file can still be downloading when the current song ends.
       // Join the active writer instead of resolving the URL a second time.
-      if (Platform.isMacOS &&
-          prepared != null &&
+      if (prepared != null &&
           prepared.input.account == account &&
           prepared.input.requestedDolby == preferDolby &&
+          !prepared.input.trial &&
           prepared.input.cacheFile != null &&
-          prepared.audio is _PlaybackCachingSource &&
-          (prepared.audio as _PlaybackCachingSource)._requested &&
-          await File('${prepared.input.cacheFile!.path}.part').exists()) {
-        return prepared.input;
+          !_cache._pendingClear.contains(prepared.input.cacheFile!.path)) {
+        final target = prepared.input.cacheFile!.path;
+        if (Platform.isIOS &&
+            !retryPreload &&
+            prepared.bridge == null &&
+            prepared.input.localPath == null) {
+          final writer = _Segment._writerFor(target);
+          if (writer != null &&
+              !identical(writer, entry?.failedPreloadWriter?.target)) {
+            return prepared.input;
+          }
+        }
+        if (Platform.isMacOS &&
+            prepared.audio is _PlaybackCachingSource &&
+            (prepared.audio as _PlaybackCachingSource)._requested &&
+            await File('$target.part').exists()) {
+          return prepared.input;
+        }
       }
     }
     void checkCurrent() {
@@ -1395,10 +1459,20 @@ abstract class PlaybackEngine extends Pipo {
         cacheTarget != null &&
         media.dolby != preferDolby &&
         await _cache.complete(cacheTarget);
+    // A new URL must not attach to the writer for the failed preload. Keep
+    // the completed-file fast path, and leave the old writer's file alone.
+    final failedWriter = Platform.isIOS
+        ? entry?.failedPreloadWriter?.target
+        : null;
+    final writer = cacheTarget != null && (retryPreload || failedWriter != null)
+        ? _Segment._writerFor(cacheTarget.path)
+        : null;
+    final bypassWriter =
+        writer != null && (retryPreload || identical(writer, failedWriter));
     return _MediaInput(
       track,
       reuse ? Uri.file(cacheTarget.path) : uri,
-      cacheFile: cacheTarget,
+      cacheFile: bypassWriter ? null : cacheTarget,
       account: account,
       dolby: media.dolby,
       requestedDolby: preferDolby,
@@ -1413,6 +1487,7 @@ abstract class PlaybackEngine extends Pipo {
     bool queueChanged = false,
     bool preserveListen = false,
     bool requireTake = false,
+    bool retryPreload = false,
     _MediaInput? retryFrom,
     int? lyricSeekRevision,
     bool streamFallback = false,
@@ -1427,7 +1502,11 @@ abstract class PlaybackEngine extends Pipo {
       _resumeAfterInterruption = null;
     }
     _stageTask = null;
-    final prepared = _pcm?.next ?? _streamNext;
+    final prepared = Platform.isIOS && !_mixing && entry != _playingEntry
+        ? _segments
+              .where((part) => part.entry == entry && part.bridge == null)
+              .firstOrNull
+        : _pcm?.next ?? _streamNext;
     _cancelPlaybackChecks();
     if (_guardNativeQueue) {
       if (_pendingMacSeek?.revision != lyricSeekRevision) {
@@ -1458,19 +1537,33 @@ abstract class PlaybackEngine extends Pipo {
     _publish(queueChanged: queueChanged);
     _MediaInput? attempted;
     try {
-      await _withPlatform(() async {
+      final stopping = _withPlatform(() async {
         if (!_valid(owner)) return;
         await _stopPlatform();
       });
-      if (!_valid(owner)) return;
-      final source = retryFrom == null
-          ? await _source(
+      Future<_MediaInput> resolveSource() => retryFrom == null
+          ? _source(
               entry.track,
               entry: entry,
               isCurrent: () => _valid(owner),
               prepared: prepared?.entry == entry ? prepared : null,
+              retryPreload: retryPreload,
             )
-          : await _resumeSource(retryFrom, entry, owner);
+          : _resumeSource(retryFrom, entry, owner);
+      final _MediaInput source;
+      if (Platform.isIOS && retryFrom == null && !_mixing) {
+        // File lookup and the provider request do not touch AVQueuePlayer.
+        // Overlap them with teardown, but never attach before both settle.
+        final results = await Future.wait<_MediaInput?>([
+          stopping.then((_) => null),
+          resolveSource(),
+        ]);
+        source = results.last!;
+      } else {
+        await stopping;
+        if (!_valid(owner)) return;
+        source = await resolveSource();
+      }
       attempted = source;
       if (!_valid(owner)) return;
       final pairRevision = _timelineRevision;
@@ -1821,6 +1914,11 @@ abstract class PlaybackEngine extends Pipo {
       _cancelEndCheck();
       if (_normalTransition != null) _cancelRender();
       _activeSegment = segment;
+      // A native handoff also has a preroll. Retiring A and inserting C
+      // before B starts can interrupt its first buffer on AVQueuePlayer.
+      if (Platform.isIOS && !_mixing && !afterSeek && segment.bridge == null) {
+        segment.stageAfter = segment.start;
+      }
       if (segment.entry != _playingEntry) {
         if (isMobilePlatform && !_mixing && segment.bridge != null) {
           Timeline.instantSync('Pipo.audio.seam.playing');
@@ -1916,7 +2014,7 @@ abstract class PlaybackEngine extends Pipo {
       if (!keepingTail) _requestStage();
     }
     if (state == ProcessingState.completed && !_finished) {
-      unawaited(_advance(manual: false));
+      unawaited(_advance(manual: false, completed: segment));
     } else {
       if (Platform.isMacOS) _watchMacBuffer(segment, state, position);
       if (_guardNativeQueue || segment.input.trial) {
@@ -1937,7 +2035,9 @@ abstract class PlaybackEngine extends Pipo {
         _disposed) {
       return;
     }
-    if (error.index != null && error.index != _player.currentIndex) {
+    if (Platform.isIOS && _player.processingState == ProcessingState.idle) {
+      _checkIdle();
+    } else if (error.index != null && error.index != _player.currentIndex) {
       _invalidateStage();
     } else {
       _recoverOrStop();
@@ -1945,6 +2045,7 @@ abstract class PlaybackEngine extends Pipo {
   }
 
   void _cancelPlaybackChecks() {
+    _checkingFailedSource = null;
     _streamClock = null;
     _lyricSeekTimeout?.cancel();
     _lyricSeekTimeout = null;
@@ -1959,11 +2060,17 @@ abstract class PlaybackEngine extends Pipo {
     _endCheck = null;
   }
 
-  // A stalled Darwin item can stay ready/playing at its exact native end.
-  // The distinct position stream then stops, so check just that boundary
-  // once. Never use a shorter catalogue duration or an intermediate cut.
+  // The position stream can stop emitting distinct values at the boundary.
+  // On iOS, Dart time only schedules the check. AVFoundation must confirm
+  // the same paused item at its real end, never an estimate or a stall.
   void _watchTrackEnd(_Segment segment, Duration position) {
-    final duration = _player.duration;
+    final reported = _player.duration;
+    final duration =
+        Platform.isIOS && (reported == null || reported <= Duration.zero)
+        ? Duration(
+            milliseconds: segment.itemPosition(segment.entry.track.durationMs),
+          )
+        : reported;
     if (duration == null ||
         duration <= Duration.zero ||
         position < duration ||
@@ -1979,51 +2086,87 @@ abstract class PlaybackEngine extends Pipo {
     }
     if (_endCheck != null) return;
     final owner = _generation;
-    final seekRevision = _seekRevision;
-    _endCheck = Timer(const Duration(milliseconds: 650), () async {
-      _endCheck = null;
-      if (Platform.isIOS) {
-        final id = segment.nativeSource;
-        if (id == null || !_valid(owner) || _activeSegment != segment) return;
-        try {
-          final ended = await _DarwinAudioPlatform.channel.invokeMethod<bool>(
-            'atSourceEnd',
-            {'id': id.player, 'source': id.source},
-          );
-          if (ended != true || seekRevision != _seekRevision) return;
-        } on Exception {
-          // A replaced/disposed queue cannot confirm this item.
-          return;
+    final seek = _seekRevision;
+    final id = segment.nativeSource;
+    late final Timer check;
+    bool current() =>
+        _endCheck == check &&
+        _valid(owner) &&
+        _seekRevision == seek &&
+        _activeSegment == segment &&
+        _playingEntry == segment.entry &&
+        !_initializingSource &&
+        !externalPlayback &&
+        localPlayRequested &&
+        _player.playing &&
+        _player.processingState == ProcessingState.ready &&
+        _player.sequenceState.currentSource?.tag == segment &&
+        _player.duration == reported &&
+        _player.position >= duration &&
+        (!Platform.isIOS ||
+            (segment.nativeSource == id && segment.queueCut == null));
+    check = Timer(const Duration(milliseconds: 650), () async {
+      try {
+        if (Platform.isIOS) {
+          if (id == null) return;
+          // A late queue edit or delayed pause can race the first check.
+          // Retry only this boundary; never poll during normal playback.
+          for (var attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+              await Future<void>.delayed(const Duration(milliseconds: 500));
+            }
+            if (!current()) return;
+            if (_staging) continue;
+            final ended = await _DarwinAudioPlatform.channel.invokeMethod<bool>(
+              'atSourceEnd',
+              {'id': id.player, 'source': id.source},
+            );
+            if (ended != true || _staging) continue;
+            if (!current()) return;
+            Timeline.instantSync('Pipo.audio.end.recovered');
+            unawaited(_advance(manual: false));
+            return;
+          }
+        } else if (current() && !_staging) {
+          Timeline.instantSync('Pipo.audio.end.recovered');
+          unawaited(_advance(manual: false));
         }
+      } on Exception {
+        // A replaced or disposed player cannot confirm a real end.
+      } finally {
+        if (_endCheck == check) _endCheck = null;
       }
-      if (!_valid(owner) ||
-          _activeSegment != segment ||
-          _playingEntry != segment.entry ||
-          _initializingSource ||
-          _staging ||
-          _finished ||
-          externalPlayback ||
-          !_intentToPlay ||
-          !_player.playing ||
-          _player.processingState != ProcessingState.ready ||
-          _player.sequenceState.currentSource?.tag != segment ||
-          _player.duration != duration ||
-          _player.position < duration) {
-        return;
-      }
-      Timeline.instantSync('Pipo.audio.end.recovered');
-      unawaited(_advance(manual: false));
     });
+    _endCheck = check;
   }
 
-  void _checkIdle() {
-    if (_idleCheck != null) return;
+  // Snapshot the native successors while their queue still exists. The user
+  // can reorder the logical queue before AVFoundation's idle event settles.
+  Map<String, _QueueEntry> _iosSuccessors() {
+    final active = _activeSegment;
+    if (!Platform.isIOS || _mixing || active == null) return const {};
+    final at = _segments.indexOf(active);
+    if (at < 0) return const {};
+    return {
+      for (final part in _segments.skip(at + 1))
+        if (part.entry != active.entry &&
+            part.nativeSource != null &&
+            part.nativeSource!.player == active.nativeSource?.player)
+          part.nativeSource!.source: part.entry,
+    };
+  }
+
+  void _checkIdle({Map<String, _QueueEntry>? pending}) {
+    if (_idleCheck != null || _checkingFailedSource != null) return;
     final owner = _generation;
     final entry = _playingEntry;
+    final active = _activeSegment;
+    final upcoming = pending ?? _iosSuccessors();
     _idleCheck = Timer(const Duration(milliseconds: 220), () {
       _idleCheck = null;
       if (!_valid(owner) ||
           entry != _playingEntry ||
+          active != _activeSegment ||
           !_intentToPlay ||
           _finished ||
           _initializingSource ||
@@ -2033,9 +2176,9 @@ abstract class PlaybackEngine extends Pipo {
       if (_player.processingState != ProcessingState.idle) {
         _onPlayerEvent(publish: true);
       } else if (_staging) {
-        _checkIdle();
+        _checkIdle(pending: upcoming);
       } else {
-        _recoverOrStop();
+        _recoverOrStop(upcoming: upcoming);
       }
     });
     _publish();
@@ -2084,13 +2227,77 @@ abstract class PlaybackEngine extends Pipo {
     );
   }
 
-  void _recoverOrStop() {
+  void _recoverOrStop({Map<String, _QueueEntry>? upcoming}) {
     if (!_guardNativeQueue) {
       _playbackFailed();
       return;
     }
     if (_disposed || externalPlayback || !_intentToPlay || _finished) return;
     final active = _activeSegment;
+    if (Platform.isIOS &&
+        !_mixing &&
+        active != null &&
+        active.nativeSource != null &&
+        active.entry == _playingEntry) {
+      final staged = upcoming ?? _iosSuccessors();
+      if (staged.isNotEmpty) {
+        if (_checkingFailedSource == null) {
+          unawaited(_recoverIosQueue(active, staged));
+        }
+        return;
+      }
+    }
+    _recoverCurrent(active);
+  }
+
+  Future<void> _recoverIosQueue(
+    _Segment active,
+    Map<String, _QueueEntry> staged,
+  ) async {
+    final owner = _generation;
+    final seek = _seekRevision;
+    final id = active.nativeSource!;
+    final idle = _player.processingState == ProcessingState.idle;
+    final token = _checkingFailedSource = Object();
+    String? failed;
+    try {
+      failed = await _DarwinAudioPlatform.channel.invokeMethod<String>(
+        'failedSource',
+        {'id': id.player},
+      );
+    } on Exception {
+      // Without evidence of a handoff, recover only the current recording.
+    }
+    if (_checkingFailedSource != token) return;
+    _checkingFailedSource = null;
+    if (!_valid(owner) ||
+        seek != _seekRevision ||
+        !localPlayRequested ||
+        externalPlayback ||
+        _initializingSource ||
+        active.nativeSource != id ||
+        _activeSegment != active ||
+        active.entry != _playingEntry ||
+        _pendingMacSeek != null ||
+        (idle && _player.processingState != ProcessingState.idle)) {
+      return;
+    }
+    if (_staging) {
+      _checkIdle(pending: staged);
+      return;
+    }
+    final failedEntry = staged[failed];
+    if (failedEntry != null) {
+      // The failed item really became current. Advance according to the
+      // current queue, bypassing only that occurrence's failed writer.
+      Timeline.instantSync('Pipo.audio.handoff.retry');
+      await _advance(manual: false, failedPreload: failedEntry);
+      return;
+    }
+    _recoverCurrent(active);
+  }
+
+  void _recoverCurrent(_Segment? active) {
     if (active != null && active.bridge?.resumeUs != null) {
       // A failed local bridge must not strand playback. Resume the original
       // B recording on its own clock, without replaying the crossfade.
@@ -2308,6 +2515,7 @@ abstract class PlaybackEngine extends Pipo {
   void dispose() {
     _tasteRefill?.cancel();
     _disposed = true;
+    if (Platform.isIOS) _DarwinAudioPlatform.channel.setMethodCallHandler(null);
     _androidFocus?.dispose();
     _voiceCaptures.clear();
     _media?._clearMobileSession();

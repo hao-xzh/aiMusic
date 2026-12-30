@@ -2,6 +2,7 @@ package app.pipo.flutter.preview
 
 import android.annotation.TargetApi
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -112,6 +113,7 @@ internal class LyricHdrSurface(
     private var panel: Display? = null
     private var previousMode = ActivityInfo.COLOR_MODE_DEFAULT
     private var previousHeadroom = 0f
+    private var activityStarted = false
     private var activityResumed = false
     private var ink: SweepInk? = null
     private val ratioListener = Consumer<Display> {
@@ -165,17 +167,38 @@ internal class LyricHdrSurface(
         if (layers.isEmpty()) releaseWindow() else invalidate()
     }
 
+    fun setStarted(value: Boolean) {
+        activityStarted = value
+        refreshWindow()
+    }
+
     fun setResumed(value: Boolean) {
         activityResumed = value
         refreshWindow()
     }
 
+    private fun visible(view: FlutterView?): Boolean {
+        val focused = activityResumed && activity.hasWindowFocus()
+        val shown = view != null && view.isShown && view.windowVisibility == View.VISIBLE &&
+            view.display?.state == Display.STATE_ON
+        // Normal playback needs neither a window metrics query nor a keyguard IPC.
+        if (focused && shown) return true
+        // Match Flutter's display breakpoint even in a narrow split-screen window.
+        val metrics = activity.windowManager.maximumWindowMetrics
+        val bounds = metrics.bounds
+        if (minOf(bounds.width(), bounds.height()) >= 600f * metrics.density) {
+            return focused
+        }
+        // A system sheet can take focus and pause an otherwise visible phone.
+        return shown && activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
+    }
+
     fun refreshWindow(): Boolean {
-        if (layers.isEmpty() || !activityResumed || !activity.hasWindowFocus()) {
+        val view = activity.findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)
+        if (layers.isEmpty() || !activityStarted || !visible(view)) {
             releaseWindow()
             return true
         }
-        val view = activity.findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)
         val target = view?.display
         if (view == null || target == null || !view.isHardwareAccelerated ||
             !target.isHdr || !target.isHdrSdrRatioAvailable ||

@@ -2,6 +2,10 @@ part of '../player.dart';
 
 // Leave room for the first glyph's emphasis without moving its row on focus.
 const _phoneLandscapeLyricInset = 4.0;
+// LandscapePlayerLyricsScreen passes 6dp. AmllNativeLyricColumn uses four
+// units between lyrics and a 52dp minimum before any sublines.
+const _landscapeRowGap = 6.0 * 4;
+const _landscapeRowMin = 52.0;
 
 class _LyricsView extends StatefulWidget {
   const _LyricsView({
@@ -39,6 +43,7 @@ class _LyricsViewState extends State<_LyricsView>
   final _hdr = PipoHdrLyricsController();
   late final Ticker _ticker;
   late ValueNotifier<int> _clock;
+  late final _manageClock = _androidLyrics || isPhoneDevice;
   bool _tickerEnabled = true, _clockSuspended = false;
   List<_LyricSlot> _slots = [];
   Object? _measureKey;
@@ -94,7 +99,7 @@ class _LyricsViewState extends State<_LyricsView>
     _clock = _app.clock;
     _updateLyricTiming();
     _resetClock();
-    if (_androidLyrics) WidgetsBinding.instance.addObserver(this);
+    if (_manageClock) WidgetsBinding.instance.addObserver(this);
     _clock.addListener(_readClock);
     _updateTicker();
   }
@@ -102,7 +107,7 @@ class _LyricsViewState extends State<_LyricsView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_androidLyrics) return;
+    if (!_manageClock) return;
     _tickerEnabled = TickerMode.valuesOf(context).enabled;
     _syncClockListener();
   }
@@ -118,9 +123,7 @@ class _LyricsViewState extends State<_LyricsView>
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     final suspend =
         widget.centered &&
-        (!widget.visible ||
-            !_tickerEnabled ||
-            (lifecycle != null && lifecycle != AppLifecycleState.resumed));
+        (!widget.visible || !_tickerEnabled || !playerWindowVisible(lifecycle));
     if (_clockSuspended == suspend) return false;
     _clockSuspended = suspend;
     if (suspend) {
@@ -198,13 +201,13 @@ class _LyricsViewState extends State<_LyricsView>
       }
       if (widget.lines.isNotEmpty && oldWidget.lines.isEmpty) _enterAt = _now;
     }
-    if (_androidLyrics) _syncClockListener();
+    if (_manageClock) _syncClockListener();
     _updateTicker();
   }
 
   @override
   void dispose() {
-    if (_androidLyrics) WidgetsBinding.instance.removeObserver(this);
+    if (_manageClock) WidgetsBinding.instance.removeObserver(this);
     _timing?.removeListener(_onLyricTiming);
     _clock.removeListener(_readClock);
     _ticker.dispose();
@@ -270,7 +273,7 @@ class _LyricsViewState extends State<_LyricsView>
     if (!_ticker.isActive &&
         !_ticker.muted &&
         _playingLyrics &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        playerWindowVisible(WidgetsBinding.instance.lifecycleState)) {
       _updateTicker();
     }
     if (jump || !_app.playing) {
@@ -1492,6 +1495,9 @@ class _LyricSlot {
                     portraitPhone ? size * .54 : size * 13 / 22,
                     2,
                   ),
+            minTextHeight: leftAligned && main
+                ? _landscapeRowMin - _landscapeRowGap
+                : 0,
           ),
         );
       }
@@ -1544,8 +1550,11 @@ class _LyricSlot {
       height = font * (30 / 28 + 8.5 / 22 * 1.4 + 24 / 22 * focus);
       return;
     }
+    // Keep the first line at its existing screen position. Split the native
+    // gap across neighbouring slots so the translation toggle never shrinks it.
     final inset = padding * (1 - translation * (1 - .032 / .044));
-    var cursor = inset;
+    final leading = leftAligned ? math.min(inset, _landscapeRowGap) : inset;
+    var cursor = leading;
     for (var i = 0; i < vocals.length; i++) {
       cursor += vocals[i].place(
         cursor,
@@ -1554,7 +1563,9 @@ class _LyricSlot {
         i == 1 ? (portraitPhone ? 8 : font * 7.5 / 22) : 0,
       );
     }
-    height = math.max(52, cursor + inset);
+    height = leftAligned
+        ? cursor + (_landscapeRowGap - leading)
+        : math.max(52, cursor + inset);
   }
 
   final fragments = <_LyricFragment>[];
