@@ -122,6 +122,10 @@ extension _PhonePlayerLayout on _PlayerPageState {
               final lyricWidth = wide
                   ? math.max(1.0, w - columnLeft - headerRight)
                   : w;
+              // Use a little of the header's lower whitespace. Move the fade
+              // and highlight layer with the text, keeping the same type size
+              // and the same bottom edge above the transport.
+              final lyricLift = wide && _lyrics.isNotEmpty ? 6.0 : 0.0;
               double arc() => focus == null
                   ? restingArc
                   : ui.lerpDouble(restingArc, _phoneFocusedArc, focus.value)!;
@@ -145,12 +149,14 @@ extension _PhonePlayerLayout on _PlayerPageState {
                       // Keep the lyric column clear of the exposed rim, even
                       // during focus and its reverse animation.
                       final left = columnLeft;
-                      final clip = discFrame(visible).shift(Offset(-left, 0));
+                      final clip = discFrame(
+                        visible,
+                      ).shift(Offset(-left, lyricLift));
                       return Positioned(
                         left: left,
                         width: lyricWidth,
-                        top: 0,
-                        height: h,
+                        top: -lyricLift,
+                        bottom: 0,
                         child: FractionalTranslation(
                           translation: !wide && _lyrics.isEmpty
                               ? Offset(0, -diameter * visible / (2 * h))
@@ -161,7 +167,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                             visible: stageVisible,
                             focus: focus?.value ?? 0,
                             typeWindow: wide
-                                ? 1
+                                ? h / (h + lyricLift)
                                 : (1 - diameter * visible / h).clamp(0.0, 1.0),
                             settled: settled,
                             foregroundDisc:
