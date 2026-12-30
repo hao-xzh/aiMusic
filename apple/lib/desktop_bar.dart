@@ -88,6 +88,7 @@ class _DesktopRail extends StatelessWidget {
           child: phone
               ? SafeArea(
                   right: false,
+                  maintainBottomViewPadding: page == PageId.chat,
                   child: LayoutBuilder(
                     builder: (context, box) {
                       // Fit the full set at normal phone heights. When the

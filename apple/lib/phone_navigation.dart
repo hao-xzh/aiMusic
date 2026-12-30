@@ -60,6 +60,39 @@ Future<void> _setPhoneStatusBar(bool hidden) async {
 bool _phoneTab(PageId page) =>
     page == PageId.chat || (_hasNavigation(page) && page != PageId.settings);
 
+// The keyboard slides over the dock and tabs. Measure their actual height
+// (including the home indicator), then move the composer only by the overlap
+// above them. Both sides of the handoff use the same resting position.
+class _PhoneChatViewport extends StatelessWidget {
+  const _PhoneChatViewport({required this.footer, required this.child});
+  final Widget footer, child;
+
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+    color: DesktopPalette.background,
+    child: LayoutBuilder(
+      builder: (_, viewport) => Column(
+        children: [
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, body) {
+                final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+                final reserved = viewport.maxHeight - body.maxHeight;
+                final lift = (keyboard - reserved).clamp(0.0, body.maxHeight);
+                return Padding(
+                  padding: EdgeInsets.only(bottom: lift),
+                  child: child,
+                );
+              },
+            ),
+          ),
+          footer,
+        ],
+      ),
+    ),
+  );
+}
+
 class _PhoneFooter extends StatelessWidget {
   const _PhoneFooter(this.app, this.page, {this.motion, this.edge});
   final AppState app;
@@ -149,6 +182,7 @@ class _PhoneFooter extends StatelessWidget {
     final swipe = edge;
     return SafeArea(
       top: false,
+      maintainBottomViewPadding: page == PageId.chat,
       minimum: EdgeInsets.only(
         left: page == PageId.home ? phoneRailInset(context) : 0,
       ),

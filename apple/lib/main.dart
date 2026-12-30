@@ -798,9 +798,11 @@ class _Scene extends StatelessWidget {
             )
           : queue;
     }
+    final phoneChat = phone && page == PageId.chat;
     final respectKeyboard =
         !phone ||
-        (page != PageId.library &&
+        (!phoneChat &&
+            page != PageId.library &&
             page != PageId.player &&
             page != PageId.home);
     final keyboard =
@@ -903,6 +905,8 @@ class _Scene extends StatelessWidget {
               Align(alignment: Alignment.bottomCenter, child: footer),
           ],
         );
+      } else if (phoneChat) {
+        content = _PhoneChatViewport(footer: footer, child: content);
       } else if (page != PageId.library) {
         content = ColoredBox(
           color: DesktopPalette.background,
@@ -972,9 +976,13 @@ class _Scene extends StatelessWidget {
       );
     }
     // Keep the page mounted when the keyboard or a player covers it.
-    // Read keyboard visibility above Scaffold, which consumes the inset.
+    // Back gestures also stay disabled while chat handles its own inset.
     if (!isDesktop && page != PageId.player && app.stack.indexOf(page) > 0) {
-      content = _BackEdge(enabled: !keyboard, child: content);
+      content = _BackEdge(
+        enabled: !keyboard,
+        watchKeyboard: phoneChat,
+        child: content,
+      );
     }
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: phone
@@ -1096,8 +1104,12 @@ class _EdgeDrag extends HorizontalDragGestureRecognizer {
 }
 
 class _BackEdge extends StatefulWidget {
-  const _BackEdge({required this.enabled, required this.child});
-  final bool enabled;
+  const _BackEdge({
+    required this.enabled,
+    required this.watchKeyboard,
+    required this.child,
+  });
+  final bool enabled, watchKeyboard;
   final Widget child;
   @override
   State<_BackEdge> createState() => _BackEdgeState();
@@ -1112,7 +1124,10 @@ class _BackEdgeState extends State<_BackEdge> with _RouteDragViewport {
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       gestures: {
-        if (widget.enabled && route.isCurrent)
+        if (widget.enabled &&
+            route.isCurrent &&
+            (!widget.watchKeyboard ||
+                MediaQuery.viewInsetsOf(context).bottom == 0))
           _EdgeDrag: GestureRecognizerFactoryWithHandlers<_EdgeDrag>(
             _EdgeDrag.new,
             (recognizer) {

@@ -19,15 +19,51 @@ class AssistantPage extends StatefulWidget {
   State<AssistantPage> createState() => _AssistantPageState();
 }
 
+// Keep the last line above the composer during layout. A metrics notification
+// arrives after paint, which is one frame too late when the viewport shrinks.
+class _ChatViewportPhysics extends ScrollPhysics {
+  const _ChatViewportPhysics(this.following, {super.parent});
+  final bool Function() following;
+
+  @override
+  _ChatViewportPhysics applyTo(ScrollPhysics? ancestor) =>
+      _ChatViewportPhysics(following, parent: buildParent(ancestor));
+
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    if (!isScrolling &&
+        following() &&
+        newPosition.viewportDimension < oldPosition.viewportDimension &&
+        (newPosition.pixels - oldPosition.maxScrollExtent).abs() <= 2 &&
+        newPosition.maxScrollExtent.isFinite) {
+      return newPosition.maxScrollExtent;
+    }
+    return super.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling,
+      velocity: velocity,
+    );
+  }
+}
+
 class _AssistantPageState extends State<AssistantPage>
     with SingleTickerProviderStateMixin {
   static const _desktopInset = 12.0;
+  static const _composerActionSize = 44.0;
+  static const _composerInset = 4.0;
   late final _Assistant _owner;
   late int _inputEpoch;
   _Dictation get _dictation => _owner.dictation;
   final _input = TextEditingController();
   late final _composerChanges = Listenable.merge([_input, _dictation]);
   final _scroll = ScrollController();
+  late final _phonePhysics = _ChatViewportPhysics(() => _follow);
   final _focus = FocusNode();
   AnimationController? _wake;
   bool _follow = true;
@@ -223,6 +259,15 @@ class _AssistantPageState extends State<AssistantPage>
       });
     }
     return false;
+  }
+
+  void _submitFromField() {
+    if (widget.phone) _input.clearComposing();
+    if (!_owner.starting && _input.text.trim().isNotEmpty) {
+      unawaited(_send());
+    } else if (widget.phone) {
+      _focus.unfocus();
+    }
   }
 
   Future<void> _send() async {
@@ -444,11 +489,17 @@ class _AssistantPageState extends State<AssistantPage>
     final empty = _owner.hydrated && _owner.messages.isEmpty && !_owner.pending;
     final centered = (desktop || phone) && empty;
     final notice = _owner.live.notice != null || _owner.notice != null;
-    // The outer Scaffold already deducted the keyboard from the body height.
-    final keyboard = phone && View.of(context).viewInsets.bottom > 0;
+    // The phone viewport keeps the footer mounted throughout the IME animation.
+    final keyboard = phone && MediaQuery.viewInsetsOf(context).bottom > 0;
     final tight = compact || (landscape && keyboard);
 
     Widget thread({BoxConstraints? phoneArea}) {
+      // The bottom gap must not switch at the compact header breakpoint.
+      // On a very short keyboard viewport, yield it to the input row first.
+      final gap = phoneArea == null
+          ? (desktop ? 16.0 : 8.0)
+          : (phoneArea.maxHeight - _composerActionSize - 2 * _composerInset)
+                .clamp(0.0, 8.0);
       final beside =
           phoneArea != null &&
           landscape &&
@@ -462,7 +513,7 @@ class _AssistantPageState extends State<AssistantPage>
           if (phone) SizedBox(height: landscape ? 8 : 14),
           _suggested(),
         ],
-        if (!tight) SizedBox(height: desktop ? 16 : 8),
+        SizedBox(height: gap),
       ];
       return Flex(
         direction: beside ? Axis.horizontal : Axis.vertical,
@@ -471,7 +522,8 @@ class _AssistantPageState extends State<AssistantPage>
           if (!desktop && !phone) _header(),
           if (!phone && notice) _notices(),
           Flexible(
-            fit: centered ? FlexFit.loose : FlexFit.tight,
+            // The first accepted message must not relocate a focused field.
+            fit: centered && !keyboard ? FlexFit.loose : FlexFit.tight,
             child: landscape && keyboard && empty
                 ? const SizedBox.shrink()
                 : _transcript(),
@@ -652,14 +704,14 @@ class _AssistantPageState extends State<AssistantPage>
           onNotification: (notice) {
             if (notice is ScrollNotification) return _movement(notice);
             if (notice is ScrollMetricsNotification && notice.depth == 0) {
-              // The dock and tabs return after the keyboard closes. Their
-              // final layout can be later than the message's first frame.
+              // Follow new text or a changing viewport only while pinned.
               _pinLatest();
             }
             return false;
           },
           child: ListView.builder(
             controller: _scroll,
+            physics: widget.phone ? _phonePhysics : null,
             keyboardDismissBehavior: widget.phone
                 ? ScrollViewKeyboardDismissBehavior.onDrag
                 : ScrollViewKeyboardDismissBehavior.manual,
@@ -853,11 +905,10 @@ class _AssistantPageState extends State<AssistantPage>
           minLines: 1,
           maxLines: desktop ? 5 : 1,
           onChanged: (_) => unawaited(_dictation.cancel()),
-          onSubmitted: (_) {
-            if (!_owner.starting && _input.text.trim().isNotEmpty) {
-              unawaited(_send());
-            }
-          },
+          // A phone send keeps focus until onAccepted. A second callback in
+          // onSubmitted would restart the IME while the turn is being saved.
+          onEditingComplete: widget.phone ? _submitFromField : null,
+          onSubmitted: widget.phone ? null : (_) => _submitFromField(),
           decoration: InputDecoration(
             hintText: inputHint,
             hintStyle: const TextStyle(fontSize: 15, color: Color(0x8af2f3f6)),
@@ -867,9 +918,9 @@ class _AssistantPageState extends State<AssistantPage>
           ),
         ),
       );
-      final mic = SizedBox.square(dimension: 44, child: voice);
+      final mic = SizedBox.square(dimension: _composerActionSize, child: voice);
       final send = SizedBox.square(
-        dimension: 44,
+        dimension: _composerActionSize,
         child: IconButton(
           tooltip: stopping ? '停止当前任务' : '发送',
           onPressed: canSend ? _send : null,
@@ -919,7 +970,7 @@ class _AssistantPageState extends State<AssistantPage>
                     : StadiumBorder(side: border),
               ),
               child: Padding(
-                padding: const EdgeInsets.all(4),
+                padding: const EdgeInsets.all(_composerInset),
                 child: desktop
                     ? Column(
                         children: [
