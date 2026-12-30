@@ -231,6 +231,7 @@ String _publicCover(String raw) {
 }
 
 String? _trackId(Track track) {
+  if (!supportsMusicSource(track.provider)) return null;
   final roomId = _text(track.extra['_pipoRoomTrackId']);
   final id = roomId.isNotEmpty
       ? roomId
@@ -263,6 +264,7 @@ Track? _readRoomTrack(Object? input) {
   final id = _text(input['id']);
   if (!_wireTrackId.hasMatch(id)) return null;
   final provider = _text(input['provider']);
+  if (!supportsMusicSource(provider)) return null;
   return Track(
     id: id.startsWith('qq:')
         ? id.substring(3)

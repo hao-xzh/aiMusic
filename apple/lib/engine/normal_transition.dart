@@ -41,6 +41,25 @@ class _NormalPlan {
 const _normalSilenceDrift = 150;
 const _normalMinimumPlay = 30000;
 const _normalPulseTolerance = 80;
+const _normalMinimumOverlap = 2600;
+const _normalVocalLead = 750;
+const _normalVocalTail = 600;
+
+// Necessary conditions only. The actual windows stay in _normalStructured.
+// The incoming cue is never negative. For the outgoing side the planner
+// checks truncated duration, then rounds and subtracts the drift allowance.
+bool _normalHasVocalRoom(
+  List<(int, int)> spans,
+  int duration, {
+  required bool incoming,
+}) {
+  if (spans.isEmpty) return false;
+  if (incoming) {
+    return spans.first.$1 >= _normalVocalLead + _normalMinimumOverlap;
+  }
+  final earliestEnd = spans.last.$2 + _normalVocalTail + _normalMinimumOverlap;
+  return earliestEnd <= duration + 1;
+}
 
 enum _NormalRejection { pulse, harmony, loudness, score, noCandidate }
 
@@ -121,8 +140,8 @@ _NormalPlan? _normalStructured(
     math.max(0, playedFrom) + _normalMinimumPlay,
     readyAt,
   );
-  final cleanA = lastVocal == null ? earliestCut : lastVocal + 600;
-  final cleanB = firstVocal == null ? endB : firstVocal - 750;
+  final cleanA = lastVocal == null ? earliestCut : lastVocal + _normalVocalTail;
+  final cleanB = firstVocal == null ? endB : firstVocal - _normalVocalLead;
   final plainEnd = math.min(endA, itemEnd - _normalSilenceDrift);
   final maxOverlap = math.min<int>(
     5500,
@@ -131,7 +150,7 @@ _NormalPlan? _normalStructured(
       math.min(endB - _normalMinimumPlay, cleanB) - cue,
     ),
   );
-  const minOverlap = 2600;
+  const minOverlap = _normalMinimumOverlap;
   if (maxOverlap < minOverlap) return null;
 
   final fadeOut = sa.fadeOutStart;

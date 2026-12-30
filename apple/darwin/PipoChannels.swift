@@ -3,7 +3,6 @@ import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
 #if os(iOS)
-import MusicKit
 import Flutter
 import UIKit
 import PhotosUI
@@ -14,12 +13,9 @@ import AppKit
 
 final class PipoChannels {
     #if os(iOS)
-    private let music: FlutterMethodChannel
-    private var duration = 0
-    private var musicStarted = false
-    private var musicWantsPlay = false
-    private var generation = 0
     private let lifecycle: FlutterMethodChannel
+    private let systemUI: FlutterMethodChannel
+    private var idleTimerObserver: NSObjectProtocol?
     private var tasks = [Int: UIBackgroundTaskIdentifier]()
     private var taskToken = 0
     private var voiceRouteObserver: NSObjectProtocol?
@@ -40,11 +36,23 @@ final class PipoChannels {
     init(_ messenger: FlutterBinaryMessenger) {
         #if os(iOS)
         lifecycle = FlutterMethodChannel(name: "pipo/assistant_lifecycle", binaryMessenger: messenger)
-        music = FlutterMethodChannel(name: "pipo/apple_music", binaryMessenger: messenger)
+        systemUI = FlutterMethodChannel(name: "app.pipo.flutter/system_ui", binaryMessenger: messenger)
         #endif
         artwork = PipoCoverPicker(messenger)
         voice = FlutterMethodChannel(name: "pipo/voice", binaryMessenger: messenger)
         #if os(iOS)
+        systemUI.setMethodCallHandler { [weak self] call, result in
+            guard call.method == "setKeepScreenOn" else {
+                result(FlutterMethodNotImplemented)
+                return
+            }
+            guard let enabled = call.arguments as? Bool else {
+                result(FlutterError(code: "invalid_arguments", message: "Expected a boolean", details: nil))
+                return
+            }
+            self?.setKeepScreenOn(enabled)
+            result(nil)
+        }
         lifecycle.setMethodCallHandler { [weak self] call, result in
             guard let self else { result(-1); return }
             switch call.method {
@@ -63,20 +71,6 @@ final class PipoChannels {
                 if let token = call.arguments as? Int { self.endTask(token) }
                 result(nil)
             default: result(FlutterMethodNotImplemented)
-            }
-        }
-        music.setMethodCallHandler { [weak self] call, result in
-            Task { @MainActor in
-                guard let self = self else { result(nil); return }
-                do {
-                    guard #available(iOS 15.0, *) else {
-                        if call.method == "authorized" { result(false); return }
-                        throw ChannelError.unavailable
-                    }
-                    try await self.handleMusic(call, result)
-                } catch {
-                    result(FlutterError(code: "music", message: error.localizedDescription, details: nil))
-                }
             }
         }
         #endif
@@ -125,23 +119,26 @@ final class PipoChannels {
         }
     }
 
-    enum ChannelError: LocalizedError {
-        case invalid
-        #if os(iOS)
-        case unavailable, denied, cancelled
-        #endif
-        var errorDescription: String? {
-            switch self {
-            case .invalid: return "无法获取歌曲信息"
-            #if os(iOS)
-            case .unavailable: return "Apple Music 播放需要 iOS 15 或更高版本"
-            case .denied: return "请允许访问 Apple Music 并检查订阅"
-            case .cancelled: return "播放请求已取消"
-            #endif
+    #if os(iOS)
+    private func setKeepScreenOn(_ enabled: Bool) {
+        let app = UIApplication.shared
+        if enabled {
+            // Only own the change if the idle timer was enabled when we arrived.
+            guard app.applicationState == .active, idleTimerObserver == nil,
+                  !app.isIdleTimerDisabled else { return }
+            app.isIdleTimerDisabled = true
+            idleTimerObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.setKeepScreenOn(false)
             }
+        } else if let observer = idleTimerObserver {
+            NotificationCenter.default.removeObserver(observer)
+            idleTimerObserver = nil
+            app.isIdleTimerDisabled = false
         }
     }
-    #if os(iOS)
+
     // Only phone calls opt into route observation. A headset owns the output
     // until it disconnects; never replace it with a built-in port on a late tap.
     private func voiceSpeaker() -> Bool? {
@@ -186,70 +183,15 @@ final class PipoChannels {
         clearVoiceSpeaker()
     }
 
-    deinit { endVoiceRoute() }
-
-    // Only the catalog identifier and transport state cross this channel.
-    @MainActor
-    @available(iOS 15.0, *)
-    private func handleMusic(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) async throws {
-        let args = call.arguments as? [String:Any] ?? [:]
-        let time = Double(max(0,args["positionMs"] as? Int ?? 0))/1000
-        switch call.method {
-        case "connect":
-            result(await MusicAuthorization.request() == .authorized)
-            return
-        case "authorized":
-            result(MusicAuthorization.currentStatus == .authorized)
-            return
-        default: break
-        }
-        let player = ApplicationMusicPlayer.shared
-        switch call.method {
-        case "prepare":
-            generation += 1
-            let request = generation
-            musicStarted = false
-            musicWantsPlay = false
-            guard let id = args["id"] as? String, !id.isEmpty else {throw ChannelError.invalid}
-            guard await MusicAuthorization.request() == .authorized else { throw ChannelError.denied }
-            guard request == generation else { throw ChannelError.cancelled }
-            let songs = try await MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(id)).response().items
-            guard request == generation else { throw ChannelError.cancelled }
-            guard let song = songs.first else { throw ChannelError.invalid }
-            player.queue = [song]
-            try await player.prepareToPlay()
-            guard request == generation else { throw ChannelError.cancelled }
-            duration = Int((song.duration ?? 0)*1000)
-            player.playbackTime = time
-            result(nil)
-            return
-        case "pause":
-            musicWantsPlay = false
-            player.pause()
-        case "resume":
-            let request = generation
-            musicWantsPlay = true
-            musicStarted = false
-            try await player.play()
-            if !musicWantsPlay { player.pause() }
-            guard request == generation else { throw ChannelError.cancelled }
-            musicStarted = true
-        case "stop":
-            generation += 1
-            musicStarted = false
-            musicWantsPlay = false
-            player.stop()
-        case "seek": player.playbackTime = time
-        case "state": break
-        default: result(FlutterMethodNotImplemented); return
-        }
-        let t = player.playbackTime
-        result(["positionMs": t.isFinite ? Int(max(0,t)*1000) : 0, "durationMs": duration,
-                "playing": player.state.playbackStatus == .playing,
-                "completed": musicStarted && player.state.playbackStatus == .stopped] as [String:Any])
+    deinit {
+        systemUI.setMethodCallHandler(nil)
+        setKeepScreenOn(false)
+        endVoiceRoute()
     }
 
     #endif
+
+    private struct InvalidVoiceData: Error {}
 
     private func stopVoice() {
         node?.stop()
@@ -261,7 +203,7 @@ final class PipoChannels {
     private func playVoice(_ data: Data, rate: Int) throws {
         guard data.count > 1, data.count % 2 == 0,
               let format = AVAudioFormat(standardFormatWithSampleRate:Double(rate),channels:1)
-        else { throw ChannelError.invalid }
+        else { throw InvalidVoiceData() }
         if sourceRate != rate || audio?.isRunning != true {
             stopVoice()
             let engine = AVAudioEngine(), player = AVAudioPlayerNode()
@@ -275,7 +217,7 @@ final class PipoChannels {
         }
         let frames = AVAudioFrameCount(data.count/2)
         guard let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:frames),
-              let samples = buffer.floatChannelData?[0] else { throw ChannelError.invalid }
+              let samples = buffer.floatChannelData?[0] else { throw InvalidVoiceData() }
         buffer.frameLength = frames
         data.withUnsafeBytes { (bytes:UnsafeRawBufferPointer) in
             for i in 0..<Int(frames) {

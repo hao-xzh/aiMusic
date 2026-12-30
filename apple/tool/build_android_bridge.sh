@@ -7,7 +7,10 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:?Set ANDROID_HOME}/ndk/29.0.14206865}"
 export CARGO_TARGET_DIR="$root/build/pipo_android/cargo"
 export CARGO_PROFILE_RELEASE_STRIP=none
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+# Keep full optimization and unwinding for the audio pipeline. Let LLVM drop
+# dead cross-crate code and lld pack relocations (supported since API 23).
+export CARGO_PROFILE_RELEASE_LTO=fat
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384,--pack-dyn-relocs=android,--icf=safe"
 if [[ -z "${LIBCLANG_PATH:-}" && -f /opt/homebrew/opt/llvm/lib/libclang.dylib ]]; then
   export LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib
 fi

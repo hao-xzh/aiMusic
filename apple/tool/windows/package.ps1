@@ -8,16 +8,21 @@ try {
     # Stage only shipping files. Never include intermediate objects, PDBs,
     # local preferences, a WebView profile or the rest of the checkout.
     Get-ChildItem -LiteralPath $release -File | Where-Object {
-        $_.Name -eq 'Pipo.exe' -or $_.Extension -eq '.dll'
+        $_.Name -eq 'Pipo.exe' -or ($_.Extension -eq '.dll' -and $_.Name -ne 'onnxruntime.dll')
     } | Copy-Item -Destination $stage
     Copy-Item -LiteralPath "$release\data" -Destination $stage -Recurse
+    # An incremental build may leave retired assets in the previous release.
+    $stagedModels = Join-Path $stage 'data\flutter_assets\assets\models'
+    if (Test-Path -LiteralPath $stagedModels -PathType Container) {
+        Remove-Item -LiteralPath $stagedModels -Recurse -Force
+    }
     Copy-Item -LiteralPath "$Root\windows\LICENSE","$Root\THIRD_PARTY_NOTICES.md" -Destination $stage
     $crt = Get-ChildItem -Path "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" -Directory |
         Sort-Object Name -Descending | Select-Object -First 1
     if (-not $crt) { throw 'MSVC x64 CRT 文件缺失。' }
     Get-ChildItem -LiteralPath $crt.FullName -Filter '*.dll' | Copy-Item -Destination $stage -Force
     $required = @(
-        'Pipo.exe', 'flutter_windows.dll', 'pipo_apple_bridge.dll', 'onnxruntime.dll',
+        'Pipo.exe', 'flutter_windows.dll', 'pipo_apple_bridge.dll',
         'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
         'just_audio_windows_plugin.dll', 'audio_service_win_plugin.dll',
         'WebView2Loader.dll', 'flutter_inappwebview_windows_plugin.dll', 'flutter_secure_storage_windows_plugin.dll',

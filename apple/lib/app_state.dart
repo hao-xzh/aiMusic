@@ -10,7 +10,6 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
-import 'apple_music.dart';
 import 'assistant.dart';
 import 'bridge.dart';
 import 'core.dart';
@@ -18,6 +17,7 @@ import 'engine.dart';
 import 'entry/user_facts.dart' show entryFactsPreferenceKey;
 import 'listening.dart';
 import 'music_taste.dart';
+import 'public_artwork.dart';
 import 'qq.dart';
 import 'room.dart';
 
@@ -88,17 +88,19 @@ class AppState extends PlaybackEngine {
 
   void _updateVisibility() {
     if (!_disposed) {
-      if (isDesktop && _refiningHome != null && page != PageId.home) {
+      if (_refiningHome != null && (!_foreground || page != PageId.home)) {
         _homeTastePending = true;
+        _refiningHome = null;
       }
       if (_homeTastePending && _foreground && page == PageId.home) {
         _homeTastePending = false;
-        if (accounts.isNotEmpty && (isDesktop || home.length > 1)) {
+        if (accounts.isNotEmpty && (isDesktop || home.isNotEmpty)) {
           unawaited(
             _refineHome(home, discovery: {..._homeDiscovery}, seen: const {}),
           );
         }
       }
+      _syncArtwork();
       listening.setPlayerVisible(
         _playerVisible && _foreground && page == PageId.player && !room.active,
       );
@@ -187,32 +189,16 @@ class AppState extends PlaybackEngine {
       .map(Track.fromJson)
       .toList();
 
-  bool _visibleSavedRow(Json row) =>
-      AppleMusic.supportsProvider('${row['provider']}');
+  bool _visibleSavedRow(Json row) => supportsMusicSource('${row['provider']}');
 
-  Future<bool> _storeCollection(String name, List<Object> items) {
-    final key = _key(name);
-    final saved = AppleMusic.available
-        ? items
-        : [
-            ...items,
-            ...(_read(key, []) as List).whereType<Json>().where(
-              (row) => !_visibleSavedRow(row),
-            ),
-          ];
-    return storage.setString(key, jsonEncode(saved));
-  }
+  Future<bool> _storeCollection(String name, List<Object> items) =>
+      storage.setString(_key(name), jsonEncode(items));
 
   Future<bool> _storeAccounts() async {
     try {
-      final saved = AppleMusic.available
-          ? accounts
-          : (Map<String, dynamic>.from(_read(_accountsKey, {}))
-              ..removeWhere(
-                (provider, _) => AppleMusic.supportsProvider(provider),
-              )
-              ..addAll(accounts));
-      if (await storage.setString(_accountsKey, jsonEncode(saved))) return true;
+      if (await storage.setString(_accountsKey, jsonEncode(accounts))) {
+        return true;
+      }
       _record('accounts.save');
     } catch (error) {
       _record('accounts.save', error);
@@ -221,7 +207,6 @@ class AppState extends PlaybackEngine {
   }
 
   void _projectSearchSources(Json values) {
-    if (AppleMusic.available) return;
     final configured = values[_searchSourceKey];
     final selected = configured is List
         ? configured
@@ -363,6 +348,7 @@ class AppState extends PlaybackEngine {
     _homeTastePending = false;
     _refiningHome = null;
     _homeDiscovery.clear();
+    resetPreferredRecordings();
     _homeCandidates = const [];
     home = [for (final row in savedHome) Track.fromJson(row)];
     for (final (index, row) in savedHome.indexed) {
@@ -382,10 +368,20 @@ class AppState extends PlaybackEngine {
       _preferredSourceKey: 'netease',
       ...Map<String, dynamic>.from(_read(_configKey, {})),
     };
+    final sources = settings[_searchSourceKey];
+    final retired =
+        sources is List &&
+        sources.whereType<String>().any((id) => !supportsMusicSource(id));
+    // Retain the existing cover-only opt-in without retaining a music source.
+    if (retired) settings['publicMotionArtwork'] = true;
+    final migrateSources =
+        retired || !supportsMusicSource('${settings[_preferredSourceKey]}');
     _projectSearchSources(settings);
     catalog = CatalogCache(await getTemporaryDirectory());
-    accounts = Map<String, dynamic>.from(_read(_accountsKey, {}))
-      ..removeWhere((provider, _) => !AppleMusic.supportsProvider(provider));
+    accounts = Map<String, dynamic>.from(_read(_accountsKey, {}));
+    final accountCount = accounts.length;
+    accounts.removeWhere((provider, _) => !supportsMusicSource(provider));
+    if (accounts.length != accountCount) await _storeAccounts();
     final migrated = MusicTaste.migrate(
       settings,
       entryFactsPreferenceKey(this),
@@ -396,7 +392,8 @@ class AppState extends PlaybackEngine {
     listening.correctionCaption.addListener(_showCorrection);
     if (!sharedDesktopStyle) room.addListener(_roomChanged);
     await initEngine();
-    if (migrated) {
+    addListener(_onArtworkTrackChanged);
+    if (migrated || migrateSources) {
       // The effective view is usable even if this disk write must be retried
       // with the next settings change.
       await setPrefs(const {}).catchError((Object e) {
@@ -589,23 +586,12 @@ class AppState extends PlaybackEngine {
       final saved = {...next}
         ..remove('tasteProfile')
         ..remove('tastePreferences');
-      if (!AppleMusic.available) {
-        final previous = _read(_configKey, {});
-        if (previous is Json) {
-          for (final key in [_searchSourceKey, _preferredSourceKey]) {
-            if (!patch.containsKey(key) && previous.containsKey(key)) {
-              saved[key] = previous[key];
-            }
-          }
-        }
-      }
       if (!await storage.setString(_configKey, jsonEncode(saved))) {
         throw StateError('保存设置失败，请重试');
       }
       final revision = tasteRevision;
       final activeKey = entryFactsPreferenceKey(this);
       final catalogsChanged =
-          isDesktop &&
           (patch.containsKey(_searchSourceKey) ||
               patch.containsKey(_preferredSourceKey)) &&
           (next[_preferredSourceKey] != settings[_preferredSourceKey] ||
@@ -615,10 +601,6 @@ class AppState extends PlaybackEngine {
               ));
       next['tasteProfile'] = settings['tasteProfile'];
       settings = next;
-      if (patch.containsKey(_searchSourceKey) &&
-          !pref<List>(_searchSourceKey, []).contains('apple')) {
-        _resetArtwork();
-      }
       _projectTaste(
         refreshExplicit:
             musicTaste.settingsKey != activeKey ||
@@ -627,13 +609,28 @@ class AppState extends PlaybackEngine {
       );
       if (!_disposed && (revision != tasteRevision || catalogsChanged)) {
         _homeInteraction++;
-        _homeTastePending = isDesktop && page != PageId.home;
+        _homeTastePending =
+            (isDesktop || catalogsChanged) && page != PageId.home;
         if (revision != tasteRevision) refreshQueueTaste();
-        await _setHome(
-          const [],
-          notify: false,
-          refine: isDesktop && page == PageId.home,
-        );
+        // A taste-only reorder has no new discoveries of its own. Let an
+        // in-flight phone batch publish its candidates before reranking them.
+        final pending = catalogsChanged ? null : _phoneHomeSort;
+        if (catalogsChanged) _refiningHome = null;
+        var reorder = true;
+        if (pending != null) {
+          final owner = (_accountQuery, _generation, _homeRevision, _rankingId);
+          await pending.catchError((Object _) => null);
+          // A newer request already captured the updated preferences.
+          reorder =
+              owner == (_accountQuery, _generation, _homeRevision, _rankingId);
+        }
+        if (reorder) {
+          await _setHome(
+            const [],
+            notify: false,
+            refine: (isDesktop || catalogsChanged) && page == PageId.home,
+          );
+        }
       }
       if (patch.containsKey('playbackMode')) applyManualPlaybackMode();
       final trim = patch.containsKey('cacheMaxMb') ? trimAudioCache() : null;
@@ -745,7 +742,7 @@ class AppState extends PlaybackEngine {
 
   @override
   Future<void> logout(String provider) async {
-    if (!AppleMusic.supportsProvider(provider)) return;
+    if (!supportsMusicSource(provider)) return;
     while (_signingOut != null) {
       await _signingOut!.future;
     }
@@ -850,10 +847,19 @@ class AppState extends PlaybackEngine {
     }
 
     final uid = accounts['netease']?['id'];
+    bool needsPreferred(String? source) =>
+        source != null &&
+        (home.length < 24 ||
+            home.take(24).any((track) => track.provider != source));
+    final needsFallback =
+        preferredRecommendationSource != 'qq' ||
+        !_qqAccountReady ||
+        needsPreferred('qq');
     final discovery =
         Future.wait([
-          if (uid != null) _homeTracks('daily', 'daily_recommended_tracks'),
-          if (uid != null && page != PageId.welcome)
+          if (uid != null && needsFallback)
+            _homeTracks('daily', 'daily_recommended_tracks'),
+          if (uid != null && needsFallback && page != PageId.welcome)
             _homeTracks('fm', 'personal_fm_tracks'),
         ]).then((batches) async {
           final results = batches.expand((tracks) => tracks).toList();
@@ -908,23 +914,71 @@ class AppState extends PlaybackEngine {
             if (current()) _record('playlists.save', error);
           }
         });
-    // Publish each foreground result independently. Defer bulk favorite
-    // reads until the initial home and library requests have settled.
-    await Future.wait([directory, discovery]);
+    // The preferred library need not wait for a slower fallback catalogue.
+    await directory;
     if (!current()) return;
-    for (final list in playlists.where((p) => p.owned && p.favorite)) {
+    final preferred = preferredRecommendationSource;
+    var preferredLoaded = false;
+    final favorites = playlists.where((p) => p.owned && p.favorite).toList();
+    final ordered = [
+      ...favorites.where((p) => p.provider == preferred),
+      ...favorites.where((p) => p.provider != preferred),
+    ];
+    for (final list in ordered) {
       if (list.provider == 'qq' && !_qqAccountReady) continue;
+      var addedPreferred = false;
       await collect('favorites', () async {
-        await tracks(list, refresh: true);
+        final items = await tracks(list, refresh: true);
+        if (items.isNotEmpty &&
+            list.provider == preferredRecommendationSource) {
+          addedPreferred = preferredLoaded = true;
+        }
       });
       if (!current()) return;
+      // Do not keep showing a fallback-only wall while the other account's
+      // favourites are still loading. The final pass includes both catalogues.
+      if (addedPreferred &&
+          list != ordered.last &&
+          needsPreferred(list.provider)) {
+        await _setHome(const []);
+        if (!current()) return;
+      }
+    }
+    final qqSample = <Track>[];
+    if (_qqAccountReady &&
+        preferredRecommendationSource == 'qq' &&
+        !preferredLoaded &&
+        !home
+            .followedBy(library)
+            .followedBy(history)
+            .any((t) => t.provider == 'qq')) {
+      // An empty Likes list is common on a fresh account. Only read one
+      // page from an existing playlist and never cache it as the full list.
+      final seed = lists['qq']
+          ?.where((p) => !p.favorite && p.count > 0)
+          .firstOrNull;
+      if (seed != null) {
+        await collect('qq.home', () async {
+          final page = await Qq.tracks(seed, firstPageOnly: true);
+          if (current() &&
+              _qqAccountReady &&
+              preferredRecommendationSource == 'qq') {
+            qqSample.addAll(page.where((t) => !isTrialAudio(t.extra)).take(24));
+          }
+        });
+      }
     }
     final discovered = await discovery;
     if (!current()) return;
     if (homeId == _homeRevision) {
-      await _setHome(discovered, refine: true);
-      if (!current()) return;
+      await _setHome([...qqSample, ...discovered], refine: true);
+    } else if ((preferredLoaded || qqSample.isNotEmpty) &&
+        needsPreferred(preferredRecommendationSource)) {
+      // A newer batch owns the wall. Incorporate the now-loaded favourites
+      // without replaying the earlier daily/FM response over that batch.
+      await _setHome(qqSample, refine: true);
     }
+    if (!current()) return;
     if (page == PageId.taste ||
         (playlists.isNotEmpty &&
             playlists.every((list) => catalog.loaded(_key(list.key))))) {
@@ -936,6 +990,9 @@ class AppState extends PlaybackEngine {
 
   int _homeRevision = 0, _rankingId = 0;
   int _homeInteraction = 0;
+  Future<List<Track>?>? _phoneHomeSort;
+  (int, int, String?) get _homeActivity =>
+      (_homeInteraction, routeChanges.value, history.firstOrNull?.key);
   bool _homeTastePending = false;
   Object? _refiningHome;
   String? _homeOwner;
@@ -963,11 +1020,12 @@ class AppState extends PlaybackEngine {
   }) async {
     if (_homeOwner != _owner || _disposed) return;
     final ranking = ++_rankingId;
-    if (isDesktop && discoveries.isNotEmpty) {
+    if (discoveries.isNotEmpty) {
       _homeCandidates = _unique(
         discoveries.followedBy(_homeCandidates),
       ).take(180).toList();
     }
+    final preferred = preferredRecommendationSource;
     final pool = _unique(
       discoveries
           .followedBy(home.take(180))
@@ -976,7 +1034,7 @@ class AppState extends PlaybackEngine {
           .followedBy(history)
           .where(
             (track) =>
-                AppleMusic.supportsProvider(track.provider) &&
+                supportsMusicSource(track.provider) &&
                 uncachedPlaybackIssue(track) == null,
           ),
     );
@@ -1007,30 +1065,39 @@ class AppState extends PlaybackEngine {
         ? home.take(24).map((t) => t.key).toSet()
         : const <String>{};
     final List<Track> local;
-    if (isDesktop && pool.length >= 256) {
+    final activity = refine && !isDesktop ? _homeActivity : null;
+    if (pool.length >= 256 &&
+        (isDesktop || (Platform.isAndroid && isPhoneDevice))) {
       final account = _accountQuery,
           scope = _generation,
           revision = _homeRevision;
       final previous = home;
+      // The result belongs to the account and this wall, not to a route.
+      // Navigating away during a first load must not leave an empty wall.
       bool current() =>
           !_disposed &&
           ranking == _rankingId &&
           account == _accountQuery &&
           scope == _generation &&
           revision == _homeRevision &&
+          preferred == preferredRecommendationSource &&
           identical(previous, home);
       List<Track>? ranked;
+      final sort = rankLargeHome(
+        pool,
+        discovery: sources,
+        seen: seen,
+        isCurrent: current,
+      );
+      if (!isDesktop) _phoneHomeSort = sort;
       try {
-        ranked = await rankLargeHome(
-          pool,
-          discovery: sources,
-          seen: seen,
-          isCurrent: current,
-        );
+        ranked = await sort;
       } catch (error) {
         if (!current()) return;
         _record('home.rank', error);
         ranked = rankHomeDiscoveries(pool, discovery: sources, seen: seen);
+      } finally {
+        if (identical(_phoneHomeSort, sort)) _phoneHomeSort = null;
       }
       if (ranked == null || !current()) return;
       local = ranked;
@@ -1058,7 +1125,9 @@ class AppState extends PlaybackEngine {
       home = local;
     }
     if (orderChanged || sourceChanged) _storeHome();
-    if (refine && accounts.isNotEmpty) {
+    if (refine &&
+        accounts.isNotEmpty &&
+        (activity == null || activity == _homeActivity)) {
       unawaited(_refineHome(home, discovery: sources, seen: seen));
     }
     if (orderChanged && notify) _changed();
@@ -1069,51 +1138,39 @@ class AppState extends PlaybackEngine {
     required Set<String> discovery,
     required Set<String> seen,
   }) async {
-    if (isDesktop && page != PageId.home) {
+    if (page != PageId.home || !_foreground) {
       _homeTastePending = true;
       return;
     }
     final catalogs = isDesktop
         ? orderedSearchSources
               .where(
-                (provider) =>
-                    accounts.containsKey(provider) &&
-                    (provider != 'qq' || !Qq.needsLogin),
+                (id) => id == 'qq' ? _qqAccountReady : accounts[id] != null,
               )
               .toList()
         : const <String>[];
-    if (isDesktop) rememberHomeExposures(local);
+    final preferred = preferredRecommendationSource;
     final owner = _owner;
     final account = _accountQuery;
     final scope = _generation;
     final request = _homeRevision;
-    final interaction = _homeInteraction;
-    final route = routeChanges.value;
-    final lastPlayed = history.firstOrNull?.key;
+    final activity = _homeActivity;
     final task = Object();
+    var wall = local;
     _refiningHome = task;
     bool current() =>
         !_disposed &&
-        (!isDesktop ||
-            (identical(_refiningHome, task) && page == PageId.home)) &&
+        _foreground &&
+        page == PageId.home &&
+        identical(_refiningHome, task) &&
         account == _accountQuery &&
         owner == _owner &&
         scope == _generation &&
         request == _homeRevision &&
-        interaction == _homeInteraction &&
-        route == routeChanges.value &&
-        identical(local, home) &&
-        lastPlayed == history.firstOrNull?.key;
-    try {
-      final result = await refineHomeDiscoveries(
-        local,
-        catalogs: catalogs,
-        discovery: discovery,
-        seen: seen,
-        isCurrent: current,
-        record: _record,
-      );
-      if (result == null || !current()) return;
+        activity == _homeActivity &&
+        preferred == preferredRecommendationSource &&
+        identical(wall, home);
+    void publish(HomeRefinement result) {
       if (result.discovered.isNotEmpty) {
         final additions = result.tracks.where(
           (t) => result.discovered.contains(t.key),
@@ -1123,10 +1180,44 @@ class AppState extends PlaybackEngine {
         ).take(180).toList();
         _homeDiscovery.addAll(result.discovered);
       }
-      home = result.tracks;
+      home = wall = result.tracks;
       if (isDesktop) rememberHomeExposures(home);
       _storeHome();
       _changed();
+    }
+
+    if (isDesktop) rememberHomeExposures(local);
+    try {
+      // The first page is already usable. Resolve only a few missing versions
+      // in the background, then let the AI reorder within the source groups.
+      if (preferred != null &&
+          (preferred != 'qq' || _qqAccountReady) &&
+          local.isNotEmpty) {
+        final seeds = local
+            .take(24)
+            .where((t) => t.provider != preferred)
+            .take(6)
+            .toList();
+        final matched = await matchPreferredHome(
+          local,
+          seeds: seeds,
+          discovery: discovery,
+          seen: seen,
+          isCurrent: current,
+        );
+        if (!current()) return;
+        if (matched != null) publish(matched);
+      }
+      if (!current()) return;
+      final result = await refineHomeDiscoveries(
+        wall,
+        catalogs: catalogs,
+        discovery: {..._homeDiscovery},
+        seen: seen,
+        isCurrent: current,
+        record: _record,
+      );
+      if (result != null && current()) publish(result);
     } finally {
       if (identical(_refiningHome, task)) _refiningHome = null;
     }
@@ -1138,17 +1229,48 @@ class AppState extends PlaybackEngine {
     final request = ++_homeRevision;
     final owner = _owner;
     final account = _accountQuery;
-    final songs = accounts['netease'] == null
-        ? const <Track>[]
-        : await _homeTracks('fm', 'personal_fm_tracks');
-    if (_disposed ||
-        owner != _owner ||
-        account != _accountQuery ||
-        generation != _generation ||
-        request != _homeRevision) {
-      return;
+    final preferred = preferredRecommendationSource;
+    bool current() =>
+        !_disposed &&
+        owner == _owner &&
+        account == _accountQuery &&
+        generation == _generation &&
+        request == _homeRevision &&
+        preferred == preferredRecommendationSource;
+    final qq = preferred == 'qq' && _qqAccountReady;
+    // QQ has no daily/FM feed here. Refresh from real catalogue hits for
+    // known artists. Reuse an existing fallback pool when it fills the wall.
+    final batches = await Future.wait([
+      if (qq)
+        discoverPreferredQq(
+          () =>
+              current() &&
+              _qqAccountReady &&
+              _foreground &&
+              page == PageId.home,
+        ),
+      if (accounts['netease'] != null && (!qq || home.length < 24))
+        _homeTracks('fm', 'personal_fm_tracks'),
+    ]);
+    if (!current()) return;
+    await _setHome(
+      batches.expand((tracks) => tracks).toList(),
+      rotate: true,
+      refine: true,
+    );
+  }
+
+  @override
+  String? get preferredRecommendationSource {
+    for (final source in orderedSearchSources) {
+      // The first local ranking runs before the secure account read. Use
+      // that owner's saved preference without launching network lookups.
+      if (accounts[source] == null) continue;
+      if (source != 'qq' || _qqAccountReady || _accountQuery == 0) {
+        return source;
+      }
     }
-    await _setHome(songs, rotate: true, refine: true);
+    return null;
   }
 
   @override
@@ -1156,12 +1278,7 @@ class AppState extends PlaybackEngine {
     final preferred = pref(_preferredSourceKey, 'netease');
     final sources = pref<List>(_searchSourceKey, _defaultSearchSources)
         .whereType<String>()
-        .where(
-          (id) =>
-              id == 'netease' ||
-              id == 'qq' ||
-              id == 'apple' && AppleMusic.available,
-        )
+        .where(_defaultSearchSources.contains)
         .toSet()
         .toList();
     if (sources.remove(preferred)) sources.insert(0, preferred);
@@ -1175,8 +1292,7 @@ class AppState extends PlaybackEngine {
     int offset = 0,
   }) async {
     final term = query.trim();
-    if (term.isEmpty ||
-        (provider != null && !AppleMusic.supportsProvider(provider))) {
+    if (term.isEmpty || (provider != null && !supportsMusicSource(provider))) {
       return [];
     }
     final sources = provider != null ? [provider] : orderedSearchSources;
@@ -1185,7 +1301,6 @@ class AppState extends PlaybackEngine {
       sources.map((source) async {
         try {
           final items = await switch (source) {
-            'apple' => AppleMusic.search(term, offset),
             'qq' => Qq.search(term, offset),
             'netease' => _netease('search', {
               'query': term,
@@ -1268,7 +1383,7 @@ class AppState extends PlaybackEngine {
 
   @override
   Future<List<Track>> tracks(Playlist playlist, {bool refresh = false}) {
-    if (!AppleMusic.supportsProvider(playlist.provider)) {
+    if (!supportsMusicSource(playlist.provider)) {
       return Future.value([]);
     }
     final scope = _generation;
@@ -1494,6 +1609,14 @@ class AppState extends PlaybackEngine {
     _homeRevision++;
     downrank(track, dismissed: isDesktop);
     refreshQueueTaste();
+    _homeCandidates = _homeCandidates.where((candidate) {
+      if (candidate.key != track.key && !sameMusicRecording(track, candidate)) {
+        return true;
+      }
+      _homeDiscovery.remove(candidate.key);
+      return false;
+    }).toList();
+    _homeDiscovery.remove(track.key);
     home = home
         .where((t) => t.key != track.key && allowsRecommendation(t))
         .toList();
@@ -1503,19 +1626,22 @@ class AppState extends PlaybackEngine {
 
   @override
   void restoreRecommendation(Track track) {
-    if (_homeOwner != _owner || !AppleMusic.supportsProvider(track.provider)) {
+    if (_homeOwner != _owner || !supportsMusicSource(track.provider)) {
       return;
     }
     _homeRevision++;
     undoDownrank(track);
-    if (allowsRecommendation(track)) home = _unique([track, ...home]);
+    if (allowsRecommendation(track)) {
+      home = uniqueMusicRecordings(
+        preferMusicSource([track, ...home], preferredRecommendationSource),
+      ).toList();
+    }
     _storeHome();
     _changed();
   }
 
   @override
   void didStart(Track track) {
-    _requestArtwork(track);
     history = _unique([track, ...history]).take(300).toList();
     unawaited(_storeCollection('history', history));
     _record('play.${track.provider}');
@@ -1529,14 +1655,18 @@ class AppState extends PlaybackEngine {
       : null;
 
   @override
-  Future<ResolvedAudio> resolve(Track track) async {
-    if (!AppleMusic.supportsProvider(track.provider)) {
+  Future<ResolvedAudio> resolve(Track track, {bool allowTrial = false}) async {
+    if (!supportsMusicSource(track.provider)) {
       throw StateError('当前音源暂不可用');
     }
     if (track.url.isNotEmpty) {
-      return (url: track.url, dolby: false, fileType: null);
+      final trial = isTrialAudio(track.extra);
+      if (trial && !allowTrial) throw SongUnavailable('当前歌曲暂无完整播放权限');
+      return (url: track.url, dolby: false, fileType: null, trial: trial);
     }
-    if (track.provider == 'qq') return Qq.resolve(track);
+    if (track.provider == 'qq') {
+      return Qq.resolve(track, allowTrial: allowTrial);
+    }
     if (track.provider != 'netease') throw StateError('当前音源暂不可用');
     final levels = [
       if (pref('dolbyAtmos', false)) 'dolby',
@@ -1547,6 +1677,8 @@ class AppState extends PlaybackEngine {
       'higher',
       'standard',
     ];
+    ResolvedAudio? preview;
+    var matched = false;
     for (final level in levels) {
       final rows =
           await Bridge.call('netease_song_urls', {
@@ -1555,20 +1687,24 @@ class AppState extends PlaybackEngine {
               })
               as List;
       final row = rows.where((r) => r['id'].toString() == track.id).firstOrNull;
-      if (row == null ||
-          row['freeTrialInfo'] != null ||
-          row['url'] is! String ||
-          row['url'].isEmpty) {
-        continue;
-      }
+      if (row is! Json) continue;
+      matched = true;
+      final raw = row['url'];
+      if (raw is! String || raw.trim().isEmpty) continue;
       if (level == 'dolby' && row['level'] != 'dolby') continue;
       if ({'sky', 'jyeffect'}.contains(row['level'])) continue;
-      return (
-        url: (row['url'] as String).replaceFirst('http://', 'https://'),
+      final audio = (
+        url: raw.trim().replaceFirst('http://', 'https://'),
         dolby: row['level'] == 'dolby',
         fileType: (row['type'] ?? row['encodeType'])?.toString(),
+        trial: isTrialAudio(row),
       );
+      if (!audio.trial) return audio;
+      // A lower quality may still provide the entire recording.
+      if (allowTrial) preview ??= audio;
     }
+    if (preview != null) return preview;
+    if (matched) throw SongUnavailable('当前歌曲暂无完整播放权限');
     throw StateError('当前歌曲暂无完整播放权限');
   }
 
@@ -1653,63 +1789,67 @@ class AppState extends PlaybackEngine {
   @override
   int get index => room.active ? room.index : super.index;
   @override
-  Track? get current {
+  Track? get current => room.active ? room.current : super.current;
+
+  @override
+  Track? get artworkTrack {
     if (room.active) return room.current;
     final original = super.current;
-    if (_motionTrack != null &&
-        identical(original, _artSource) &&
-        AppleMusic.available &&
-        pref<List>(_searchSourceKey, []).contains('apple')) {
-      return _motionTrack;
-    }
-    return original;
+    return identical(original, _artSource)
+        ? _displayTrack ?? original
+        : original;
   }
 
-  Track? _motionTrack, _artSource;
-  AppleArtworkRequest? _artworkRequest;
+  Track? _displayTrack, _artSource, _observedArtworkTrack;
+  PublicArtworkRequest? _artworkRequest;
+
+  void _onArtworkTrackChanged() {
+    final track = room.active ? null : super.current;
+    if (identical(track, _observedArtworkTrack)) return;
+    _observedArtworkTrack = track;
+    _syncArtwork();
+  }
 
   void _resetArtwork() {
     _artworkRequest?.close();
     _artworkRequest = null;
-    _motionTrack = _artSource = null;
+    _displayTrack = _artSource = null;
   }
 
-  Track _withMotion(Track track, String url) => Track.fromJson({
-    ...track.toJson(),
-    'extra': {...track.extra, 'motionArtworkUrl': url},
-  });
-
-  Future<void> _requestArtwork(Track track) async {
-    if (!AppleMusic.available ||
-        !pref<List>(_searchSourceKey, []).contains('apple')) {
-      return;
-    }
-    final source = _artSource;
-    if (identical(source, track) || identical(_motionTrack, track)) return;
-    if (source != null &&
-        source.key == track.key &&
-        source.album == track.album &&
-        source.artist == track.artist &&
-        source.title == track.title &&
-        source.durationMs == track.durationMs &&
-        source.extra['cloud'] == track.extra['cloud'] &&
-        source.extra['appleAlbumId'] == track.extra['appleAlbumId']) {
-      // Reuse only the artwork. A repeated track may carry a different take,
-      // file URL, local cover or lyric document in this queue occurrence.
-      _artSource = track;
-      if (_motionTrack?.extra['motionArtworkUrl'] case final String url) {
-        _motionTrack = _withMotion(track, url);
+  void _syncArtwork() {
+    final track = super.current;
+    final visible = _foreground && page == PageId.player && !room.active;
+    if (!visible || track == null || _disposed) {
+      if (_artworkRequest != null || !identical(track, _artSource)) {
+        _resetArtwork();
       }
       return;
     }
+    if (identical(_artSource, track)) return;
     _resetArtwork();
-    final request = _artworkRequest = AppleArtworkRequest();
+    final motion = pref('publicMotionArtwork', false);
+    if (track.cover.trim().isNotEmpty && !motion) return;
     _artSource = track;
+    unawaited(_requestArtwork(track, motion: motion));
+  }
+
+  Future<void> _requestArtwork(Track track, {required bool motion}) async {
+    final request = _artworkRequest = PublicArtworkRequest();
     try {
-      final url = await request.load(track);
-      if (_disposed || !identical(request, _artworkRequest)) return;
-      if (url == null) return;
-      _motionTrack = _withMotion(_artSource!, url);
+      final result = await request.load(track, motion: motion);
+      if (_disposed ||
+          !identical(request, _artworkRequest) ||
+          !identical(track, super.current) ||
+          result == null) {
+        return;
+      }
+      _displayTrack = Track.fromJson({
+        ...track.toJson(),
+        if (track.cover.trim().isEmpty && result.cover != null)
+          'cover': result.cover,
+        if (result.motion != null)
+          'extra': {...track.extra, 'motionArtworkUrl': result.motion},
+      });
       _changed();
     } catch (e) {
       if (!_disposed && identical(request, _artworkRequest)) {
@@ -1748,15 +1888,21 @@ class AppState extends PlaybackEngine {
   }
 
   @override
-  Future<Json> studio(Json args) {
-    if (args['command'] == 'play_mixtape') playbackSelectionRevision++;
-    return super.studio(args);
+  Future<Json> playSavedMixtape(Json args) {
+    playbackSelectionRevision++;
+    return super.playSavedMixtape(args);
   }
 
   @override
   Future<void> playHome(List<Track> tracks) {
     if (isDesktop && !room.active) playbackSelectionRevision++;
-    return super.playHome(tracks);
+    if (tracks.length < 2 || room.active) return super.playHome(tracks);
+    final preferred = preferredRecommendationSource;
+    if (preferred == null) return super.playHome(tracks);
+    return super.playHome([
+      tracks.first,
+      ...preferMusicSource(tracks.skip(1), preferred),
+    ]);
   }
 
   @override
@@ -1861,8 +2007,9 @@ class AppState extends PlaybackEngine {
   @override
   void dispose() {
     _disposed = true;
+    removeListener(_onArtworkTrackChanged);
     _releasePortrait();
-    _artworkRequest?.close();
+    _resetArtwork();
     listening.correctionCaption.removeListener(_showCorrection);
     listening.dispose();
     room.dispose();

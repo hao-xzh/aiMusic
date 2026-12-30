@@ -175,7 +175,6 @@ class _TrackActionsState extends State<_TrackActions> {
 
   @override
   Widget build(BuildContext context) {
-    final apple = track.provider == 'apple';
     final liked = app.liked(track);
     final source = _sourceName(track.provider);
     final group = widget.catalog?.group;
@@ -184,58 +183,55 @@ class _TrackActionsState extends State<_TrackActions> {
         false;
     final orbit = widget.orbit;
     final actions = <Widget>[
-      if (app.externalPlayback && !apple)
+      if (app.externalPlayback)
         _action(Icons.add_rounded, '加入房间队列', () {
           app.enqueue([track]);
           _close();
         }),
-      if (!app.externalPlayback || !apple)
-        _action(
-          orbit ? Icons.skip_next_rounded : Icons.playlist_play_rounded,
-          '下一首播放',
-          () {
-            app.enqueue([track], next: true);
-            _close();
-          },
-        ),
-      if (!apple) ...[
-        _action(
-          Icons.playlist_add_rounded,
-          '添加到歌单',
-          () => setState(() => _choosing = true),
-          opensList: true,
-        ),
-        _action(
-          liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-          liked ? '取消喜欢（$source）' : '喜欢',
-          () => _perform(() async {
-            final wasLiked = app.liked(track);
-            final owner = _libraryOwner(app);
-            await app.like(track);
-            if (!mounted) return;
-            if (group != null &&
-                group.playlists.any(
-                  (p) => p.owned && p.favorite && p.provider == track.provider,
-                ) &&
-                owner == _libraryOwner(app) &&
-                app.liked(track) != wasLiked) {
-              widget.onChanged?.call();
-            }
-            _close();
-          }),
-          tint: liked
-              ? (_recordMenus ? DesktopPalette.orange : const Color(0xffff4d67))
-              : ink,
-        ),
-        if (liked && !orbit && !widget.desktopMenu)
-          Padding(
-            padding: const EdgeInsets.only(left: 42, bottom: 6),
-            child: Text(
-              '仅在$source中取消，不影响其他平台',
-              style: TextStyle(color: _sheetMuted, fontSize: 12),
-            ),
+      _action(
+        orbit ? Icons.skip_next_rounded : Icons.playlist_play_rounded,
+        '下一首播放',
+        () {
+          app.enqueue([track], next: true);
+          _close();
+        },
+      ),
+      _action(
+        Icons.playlist_add_rounded,
+        '添加到歌单',
+        () => setState(() => _choosing = true),
+        opensList: true,
+      ),
+      _action(
+        liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+        liked ? '取消喜欢（$source）' : '喜欢',
+        () => _perform(() async {
+          final wasLiked = app.liked(track);
+          final owner = _libraryOwner(app);
+          await app.like(track);
+          if (!mounted) return;
+          if (group != null &&
+              group.playlists.any(
+                (p) => p.owned && p.favorite && p.provider == track.provider,
+              ) &&
+              owner == _libraryOwner(app) &&
+              app.liked(track) != wasLiked) {
+            widget.onChanged?.call();
+          }
+          _close();
+        }),
+        tint: liked
+            ? (_recordMenus ? DesktopPalette.orange : const Color(0xffff4d67))
+            : ink,
+      ),
+      if (liked && !orbit && !widget.desktopMenu)
+        Padding(
+          padding: const EdgeInsets.only(left: 42, bottom: 6),
+          child: Text(
+            '仅在$source中取消，不影响其他平台',
+            style: TextStyle(color: _sheetMuted, fontSize: 12),
           ),
-      ],
+        ),
       if (widget.onNotInterested case final onDismiss?)
         _action(Icons.remove_circle_outline_rounded, '不感兴趣', () {
           onDismiss();

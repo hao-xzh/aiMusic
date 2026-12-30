@@ -272,10 +272,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Future<void> _playTrack(Track track) async {
-    if (track.provider == 'local' &&
-        (_studioFileReference(track.id) ||
-            track.url.startsWith('file:') ||
-            track.url.startsWith('/'))) {
+    if (_isSavedRecording(track)) {
       return _playStudioCard(track: track);
     }
     try {
@@ -300,16 +297,17 @@ class _AssistantPageState extends State<AssistantPage>
         mounted &&
         account == _owner._loadEpoch &&
         navigation == app.navigationRevision;
-    final turn = _owner.tools.createTurn();
     try {
-      final result = track == null
-          ? await turn.call('play_studio_mixtape', {
-              'result_id': mix!.id,
-            }, valid: current)
-          : await turn._playAssetOrOrder(current, card: track);
+      final result = await _owner._playAssetOrOrder(
+        current,
+        id: mix?.id,
+        card: track,
+      );
       if (current() && result['ok'] != true && result['cancelled'] != true) {
         app.report(_string(result['message']));
       }
+    } on StateError catch (error) {
+      if (current()) app.report(_limited(error.message, 240));
     } on Exception {
       if (current()) app.report('这首歌暂时无法播放');
     }
@@ -346,7 +344,7 @@ class _AssistantPageState extends State<AssistantPage>
     final grouped = <String>{};
     for (final result in turn.playlists) {
       final songs = result.tracks
-          .where((track) => AppleMusic.supportsProvider(track.provider))
+          .where((track) => supportsMusicSource(track.provider))
           .toList();
       if (songs.isEmpty || songs.length != result.tracks.length) continue;
       if (desktop) {
@@ -372,8 +370,7 @@ class _AssistantPageState extends State<AssistantPage>
       }
     }
     for (final track in turn.tracks) {
-      if (AppleMusic.supportsProvider(track.provider) &&
-          !grouped.contains(track.key)) {
+      if (supportsMusicSource(track.provider) && !grouped.contains(track.key)) {
         yield _TrackCard(track: track, play: () => _playTrack(track));
       }
     }
@@ -1043,7 +1040,10 @@ class _ToolLogState extends State<_ToolLog> {
                       separatorBuilder: (_, _) => const SizedBox(height: 6),
                       itemBuilder: (_, index) {
                         final step = widget.steps[index];
-                        final title = _tools[step.name]?.title ?? '执行操作';
+                        final title =
+                            _tools[step.name]?.title ??
+                            _savedProductionSteps[step.name] ??
+                            '执行操作';
                         return Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [

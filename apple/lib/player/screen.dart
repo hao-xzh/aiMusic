@@ -11,12 +11,14 @@ class PlayerPage extends StatefulWidget {
     super.key,
     this.heroTag,
     this.onListeningVisible,
+    this.onLandscapeLyrics,
     this.initialLyrics = false,
   });
 
   final Pipo app;
   final String? heroTag;
   final ValueChanged<bool>? onListeningVisible;
+  final void Function(Object owner, bool visible)? onLandscapeLyrics;
   final bool initialLyrics;
 
   @override
@@ -48,9 +50,8 @@ class _PlayerPageState extends State<PlayerPage>
   List<_Lyric> _lyrics = const [];
   ImageStream? _stream;
   ImageStreamListener? _imageListener;
+  ImageInfo? _nextArtworkFrame;
   _ArtworkPixels? _sample;
-  Object? _paletteKey;
-  _CoverPalette _palette = _CoverPalette.empty;
 
   Pipo get _app => widget.app;
   bool get _translated => _app.pref('lyricTranslation', false);
@@ -61,8 +62,10 @@ class _PlayerPageState extends State<PlayerPage>
 
   Future<void> _discActions(Track track) async {
     final host = _queueTransition(context);
+    final original = _app.current;
     if (_menuTrackKey != null ||
-        _app.current?.key != track.key ||
+        original == null ||
+        original.key != track.key ||
         _app.page != PageId.player ||
         host?._moving.value != null ||
         host?.previewing.value != null ||
@@ -79,7 +82,7 @@ class _PlayerPageState extends State<PlayerPage>
     );
     setState(() => _menuTrackKey = track.key);
     try {
-      await showPlayingTrackActions(context, _app, track, phoneDisc: origin);
+      await showPlayingTrackActions(context, _app, original, phoneDisc: origin);
     } finally {
       if (mounted) setState(() => _menuTrackKey = null);
     }
@@ -116,9 +119,7 @@ class _PlayerPageState extends State<PlayerPage>
     }
     // A native HDR surface sits above Flutter's Hero overlay. Keep it off
     // until the incoming disc has landed on the turntable.
-    final covering = _macPlayer || phoneLayout(context)
-        ? route?.secondaryAnimation
-        : null;
+    final covering = route?.secondaryAnimation;
     if (_coveringRoute != covering) {
       _coveringRoute?.removeStatusListener(_refreshSurface);
       _coveringRoute = covering;
@@ -130,6 +131,9 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void didUpdateWidget(covariant PlayerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.onLandscapeLyrics != widget.onLandscapeLyrics) {
+      oldWidget.onLandscapeLyrics?.call(this, false);
+    }
     if (oldWidget.app != _app) {
       _reportedListeningVisible = null;
       _lyricTrackKey = null;
@@ -175,13 +179,15 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _removeImageListener() {
     final listener = _imageListener;
-    if (listener != null) _stream?.removeListener(listener);
     _imageListener = null;
+    if (listener != null) _stream?.removeListener(listener);
     _stream = null;
+    _nextArtworkFrame?.dispose();
+    _nextArtworkFrame = null;
   }
 
   void _updateArtwork() {
-    final source = _app.current?.cover ?? '';
+    final source = _app.artworkTrack?.cover ?? '';
     if (_sampledSource == source) return;
     _sampledSource = source;
     _removeImageListener();
@@ -190,47 +196,56 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     final cached = _artworkSamples[source]?.pixels;
-    if ((_macPlayer || phoneLayout(context)) && cached != null) {
+    if (cached != null) {
       _sample = cached;
       return;
     }
     final image = coverProvider(source);
-    final sampleImage = _macPlayer || phoneLayout(context)
-        ? ResizeImage.resizeIfNeeded(128, null, image)
-        : image;
-    _stream = sampleImage.resolve(createLocalImageConfiguration(context));
-    _imageListener = ImageStreamListener(
-      (info, _) => unawaited(_sampleArtwork(source, info)),
+    final sampleImage = ResizeImage.resizeIfNeeded(128, null, image);
+    final stream = sampleImage.resolve(createLocalImageConfiguration(context));
+    late final ImageStreamListener listener;
+    var sampling = false;
+    bool current() => mounted && identical(_imageListener, listener);
+    listener = ImageStreamListener(
+      (info, _) async {
+        if (!current()) {
+          info.dispose();
+          return;
+        }
+        // Keep only the latest arrival in case the first read fails.
+        _nextArtworkFrame?.dispose();
+        _nextArtworkFrame = info;
+        if (sampling) return;
+        sampling = true;
+        try {
+          while (_nextArtworkFrame != null) {
+            final frame = _nextArtworkFrame!;
+            _nextArtworkFrame = null;
+            final sample = await _sampleArtwork(source, frame);
+            if (!current()) return;
+            if (sample != null) _removeImageListener();
+            if (sample != _sample) setState(() => _sample = sample);
+          }
+        } finally {
+          sampling = false;
+        }
+      },
       onError: (_, _) {
-        if (mounted && _sampledSource == source) setState(() => _sample = null);
+        if (current()) setState(() => _sample = null);
       },
     );
-    _stream!.addListener(_imageListener!);
+    // A cached image can be delivered synchronously by addListener.
+    _stream = stream;
+    _imageListener = listener;
+    stream.addListener(listener);
   }
 
-  Future<void> _sampleArtwork(String source, ImageInfo image) async {
-    final pixels = _samplePlayerArtwork(source, image.image);
-    image.dispose();
-    final sample = await pixels;
-    if (!mounted || _sampledSource != source || sample == _sample) return;
-    setState(() => _sample = sample);
-  }
-
-  _CoverPalette _colorFor(double aspect, bool horizontal) {
-    final key = (_sample, aspect, horizontal);
-    if (key != _paletteKey) {
-      _paletteKey = key;
-      final sample = _sample;
-      _palette = sample == null
-          ? _CoverPalette.empty
-          : _CoverPalette.fromSample(
-              sample,
-              aspect,
-              horizontal,
-              lyricAccent: true,
-            );
+  Future<_ArtworkPixels?> _sampleArtwork(String source, ImageInfo image) {
+    try {
+      return _samplePlayerArtwork(source, image.image);
+    } finally {
+      image.dispose();
     }
-    return _palette;
   }
 
   void _setLyrics(bool visible) {
@@ -286,6 +301,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   @override
   void dispose() {
+    widget.onLandscapeLyrics?.call(this, false);
     _removeImageListener();
     _lyricEntrance?.cancel();
     _routeAnimation?.removeStatusListener(_refreshSurface);
@@ -307,6 +323,7 @@ class _PlayerPageState extends State<PlayerPage>
         builder: (context, constraints) {
           final width = constraints.maxWidth, height = constraints.maxHeight;
           if (width <= 0 || height <= 0) {
+            widget.onLandscapeLyrics?.call(this, false);
             _reportListeningVisibility(false);
             return const SizedBox.shrink();
           }
@@ -340,9 +357,9 @@ class _PlayerPageState extends State<PlayerPage>
           _reportListeningVisibility(
             currentRoute && _hdrRouteReady && !horizontal && !_immersive,
           );
-          final aspect = horizontal ? extent / height : width / extent;
+          final room = _sample?.roomPalette ?? _emptyRoom;
           return TweenAnimationBuilder<_CoverPalette>(
-            tween: _PaletteTween(_colorFor(aspect, horizontal)),
+            tween: _PaletteTween(room),
             duration: _coverFade,
             curve: flipCurve,
             child: Positioned(
@@ -365,8 +382,13 @@ class _PlayerPageState extends State<PlayerPage>
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      CustomPaint(
-                        painter: _CoverBackdrop(palette, horizontal, extent),
+                      _ListeningRoom(
+                        palette: room,
+                        sample: _sample,
+                        size: Size(width, height),
+                        active: currentRoute && _hdrRouteReady,
+                        playing: _app.playing,
+                        clearance: Offset(horizontal ? .47 : .49, .4),
                       ),
                       artwork!,
                       if (horizontal)
@@ -452,7 +474,7 @@ class _PlayerPageState extends State<PlayerPage>
                 if ((event.primaryVelocity ?? 0) > 450) _collapse();
               },
         child: _PlayerArtwork(
-          track: _app.current,
+          track: _app.artworkTrack,
           horizontal: horizontal,
           playing: _app.playing,
           motion: _app.page == PageId.player,
@@ -571,9 +593,7 @@ class _PlayerPageState extends State<PlayerPage>
           children: [
             _PlayerButton(
               '歌词',
-              _lyrics.isNotEmpty || _app.current?.provider == 'apple'
-                  ? () => _setLyrics(true)
-                  : null,
+              _lyrics.isNotEmpty ? () => _setLyrics(true) : null,
               color: color,
               glyph: _Glyph.lyrics,
             ),
@@ -584,7 +604,7 @@ class _PlayerPageState extends State<PlayerPage>
               color: color,
               glyph: _Glyph.taste,
             ),
-            if (_app.current?.provider != 'apple') _togetherButton(color),
+            _togetherButton(color),
           ],
         ),
       ],
@@ -815,8 +835,7 @@ class _PlayerPageState extends State<PlayerPage>
     mainAxisSize: MainAxisSize.min,
     children: [
       _queueButton(palette.foreground, horizontal: true),
-      if (_app.current?.provider != 'apple')
-        _togetherButton(palette.foreground),
+      _togetherButton(palette.foreground),
       if (_lyrics.any((line) => line.hasTranslation))
         _translationButton(palette),
     ],

@@ -2,6 +2,22 @@ part of '../player.dart';
 
 typedef _LyricClockRow = ({int start, int end, String text, int opposite});
 
+bool get _androidLyrics =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+// The last clock listener can leave while the queue covers the player.
+// Reuse the same layout for that document without keeping its clock alive.
+final _androidLyricLayouts = Expando<({String artist, List<_Lyric> lines})>();
+
+List<_Lyric> _layoutLyrics(List<_Lyric> document, String artist) {
+  if (!_androidLyrics) return _LyricTimeline.layoutLines(document, artist);
+  final cached = _androidLyricLayouts[document];
+  if (cached != null && cached.artist == artist) return cached.lines;
+  final lines = _LyricTimeline.layoutLines(document, artist);
+  _androidLyricLayouts[document] = (artist: artist, lines: lines);
+  return lines;
+}
+
 /// One source clock and lyric document for the full view, dock and previews.
 class DesktopLyricClock extends ChangeNotifier {
   DesktopLyricClock._(this._app);
@@ -72,11 +88,11 @@ class DesktopLyricClock extends ChangeNotifier {
     final primary = _document;
     if (primary == null || track == null) return;
     if (_lines.isEmpty || changed || replaced || recordingChanged) {
-      _setLines(_LyricTimeline.layoutLines(primary, track.artist));
+      _setLines(_layoutLyrics(primary, track.artist));
     }
     final alternate = _alternateLyricDocuments[primary];
     if (source == null || alternate == null || _compared) return;
-    final otherLines = _LyricTimeline.layoutLines(alternate, track.artist);
+    final otherLines = _layoutLyrics(alternate, track.artist);
     // Prefer the richer document unless the alternative preserves its
     // coverage, timed detail and the existing backing/phonetic information.
     _compared = true;

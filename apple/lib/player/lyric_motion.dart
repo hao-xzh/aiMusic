@@ -6,6 +6,13 @@ class _LyricFade {
   int? _at;
   double _from = 0, _to = 0;
 
+  void reset() => _at = null;
+
+  // Check the last rendered sample, not the next frame's wall time. Even a
+  // long frame must draw the final value of a fade (blur is the longest).
+  bool changingAt(int sample) =>
+      _at == null || (_from != _to && sample - _at! < 250);
+
   double value(
     bool on,
     int now, {
@@ -70,6 +77,13 @@ class _VocalLayout {
 }
 
 extension _DesktopLyricPainting on _LyricsPainter {
+  static final _restingBlur = Paint()
+    ..imageFilter = ui.ImageFilter.blur(
+      sigmaX: 2,
+      sigmaY: 2,
+      tileMode: TileMode.decal,
+    );
+
   void _paintInterlude(
     Canvas canvas,
     _LyricSlot slot,
@@ -173,12 +187,14 @@ extension _DesktopLyricPainting on _LyricsPainter {
     if (blurred) {
       canvas.saveLayer(
         Rect.fromLTWH(0, top, slot.width, slot.height).inflate(8),
-        Paint()
-          ..imageFilter = ui.ImageFilter.blur(
-            sigmaX: blur,
-            sigmaY: blur,
-            tileMode: TileMode.decal,
-          ),
+        blur == 2
+            ? _restingBlur
+            : (Paint()
+                ..imageFilter = ui.ImageFilter.blur(
+                  sigmaX: blur,
+                  sigmaY: blur,
+                  tileMode: TileMode.decal,
+                )),
       );
     }
     for (final block in slot.vocals) {

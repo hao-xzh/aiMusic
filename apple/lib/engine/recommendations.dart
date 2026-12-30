@@ -14,12 +14,14 @@ typedef _RankData = ({
 
 typedef _HomeInput = ({
   _RankData data,
+  String? preferred,
   List<Track> pool,
   Set<String> liked,
   Set<String> discovery,
   Set<String> seen,
   List<String> artists,
   Map<String, int> aiRanks,
+  int? rankedAt,
 });
 
 typedef HomeRefinement = ({List<Track> tracks, Set<String> discovered});
@@ -41,6 +43,7 @@ class _Recommendations {
   DateTime? _lastHomeAiRequest;
   final _homeAiRequests = <String>{};
   _HomeDiscovery? _desktopDiscovery;
+  _PreferredRecordings preferredRecordings = _PreferredRecordings();
   final _shownGroups = <String, int>{};
   String? _shownOwner;
 
@@ -290,8 +293,9 @@ class _Recommendations {
     Set<String>? discovery,
     Set<String> seenOnHome = const {},
     Map<String, int> homeAiRanks = const {},
+    int? rankedAt,
   }) {
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = rankedAt ?? DateTime.now().millisecondsSinceEpoch;
     final removals = <String, double>{};
     for (final event in data.removals) {
       final days = (now - _integer(event['at'])) / Duration.millisecondsPerDay;
@@ -588,14 +592,18 @@ class _Recommendations {
     Set<String> discovery,
     Set<String> seen, {
     Map<String, int> aiRanks = const {},
+    bool snapshotTime = false,
   }) => (
     data: _rankData(),
+    preferred: app.preferredRecommendationSource,
     pool: pool,
     liked: pool.where(app.liked).map((t) => t.key).toSet(),
     discovery: discovery,
     seen: seen,
     artists: _homeTasteLabels('topArtists', 'name'),
     aiRanks: aiRanks,
+    // Keep phone feedback expiry and decay independent of isolate startup.
+    rankedAt: snapshotTime ? DateTime.now().millisecondsSinceEpoch : null,
   );
 
   void _publishGroups(Map<String, int> groups) {
@@ -631,15 +639,42 @@ class _Recommendations {
       discovery: input.discovery,
       seenOnHome: hasUnseen ? seen : const {},
       homeAiRanks: input.aiRanks,
+      rankedAt: input.rankedAt,
     );
     final sorted = isDesktop ? _mixHome(ranked, input, groups) : ranked;
+    final preferred = input.preferred;
+    final recordings = <String>{};
+    if (preferred == null) return _arrangeHome(sorted, seen, recordings);
+
+    // Pack each source with the same exposure and spacing rules. Sharing
+    // recording identities keeps a fallback copy from taking a preferred slot.
+    final primary = <Track>[], fallback = <Track>[];
+    for (final track in sorted) {
+      (track.provider == preferred ? primary : fallback).add(track);
+    }
+    final wall = _arrangeHome(primary, seen, recordings);
+    if (fallback.isNotEmpty) {
+      final extras = wall.isEmpty
+          ? fallback
+          : uniqueMusicRecordings(fallback, excluding: wall).toList();
+      wall.addAll(_arrangeHome(extras, seen, recordings));
+    }
+    return wall;
+  }
+
+  static List<Track> _arrangeHome(
+    List<Track> sorted,
+    Set<String> seen,
+    Set<String> recordings,
+  ) {
+    final hasUnseen =
+        seen.isNotEmpty && sorted.any((t) => !seen.contains(t.key));
     final offset = seen.isEmpty || hasUnseen || sorted.length < 2
         ? 0
         : sorted.length == 2
         ? 1
         : sorted.length ~/ 3 + 1;
     final ordered = sorted.skip(offset).followedBy(sorted.take(offset));
-    final recordings = <String>{};
     final selected = <Track>[];
     final used = <String>{};
     final artists = <String, int>{};
@@ -1057,7 +1092,7 @@ class _Recommendations {
           : _positions(input);
       if (!current()) return null;
       ranked = [for (final index in indices) pool[index]];
-      _publishGroups(groups);
+      if (isDesktop) _publishGroups(groups);
     }
     final result = _applyHomeOrder(ranked, reply.order, record);
     if (identical(result, local) || listEquals(result, local)) return null;
@@ -1073,11 +1108,12 @@ class _Recommendations {
     return (tracks: result, discovered: added);
   }
 
-  static List<Track> _applyHomeOrder(
+  List<Track> _applyHomeOrder(
     List<Track> local,
     List<String> orderedKeys,
     void Function(String) record,
   ) {
+    final preferred = app.preferredRecommendationSource;
     final priority = {for (final (rank, key) in orderedKeys.indexed) key: rank};
     final choices = [
       for (final (i, t) in local.take(_homeSize).indexed)
@@ -1090,6 +1126,7 @@ class _Recommendations {
       for (var i = choices.length - 2; i >= 0; i--) {
         final left = choices[i], right = choices[i + 1];
         final a = result[left], b = result[right];
+        if (a.provider == preferred && b.provider != preferred) continue;
         if (priority[a.key]! <= priority[b.key]!) continue;
         int conflicts() => {left - 1, left, right - 1, right}.where((index) {
           if (index < 0 || index + 1 >= result.length) return false;
@@ -1145,7 +1182,7 @@ class _Recommendations {
     final used = <String>{};
     final candidates = <Track>[];
     bool allowed(Track track) =>
-        AppleMusic.supportsProvider(track.provider) &&
+        supportsMusicSource(track.provider) &&
         app.uncachedPlaybackIssue(track) == null &&
         !(plan?.allows(app, track) == false) &&
         (plan != null || app.allowsRecommendation(track)) &&
@@ -1170,8 +1207,18 @@ class _Recommendations {
       if (!current()) return [];
     } else {
       collect(app.home);
+      final preferred = app.preferredRecommendationSource;
       if (plan?.home == true && candidates.length >= 12) {
-        return _pick(candidates, count: 12);
+        final primary = _pick(
+          preferred == null
+              ? candidates
+              : candidates.where((t) => t.provider == preferred),
+          count: 12,
+          excluded: excluded,
+        );
+        // Duplicate recordings and artist limits can leave fewer than twelve
+        // playable slots even when the home pool contains twelve source IDs.
+        if (primary.length == 12) return primary;
       }
       collect(app.library);
     }
@@ -1228,8 +1275,14 @@ class _Recommendations {
           });
       sorted.setAll(0, weighted.map((e) => e.$2));
     }
-    final shortlist = sorted.take(24).toList();
     if (plan?.home != true || sorted.length < 12) {
+      if (!scoped) {
+        final preferred = app.preferredRecommendationSource;
+        if (preferred != null) {
+          sorted.setAll(0, preferMusicSource(sorted, preferred).toList());
+        }
+      }
+      final shortlist = sorted.take(24).toList();
       final order = await _aiOrder(anchors, shortlist, plan, current);
       if (!current()) return [];
       if (order != null) {
@@ -1240,8 +1293,11 @@ class _Recommendations {
       }
     }
     return _pick(
-      sorted,
+      scoped
+          ? sorted
+          : preferMusicSource(sorted, app.preferredRecommendationSource),
       count: plan?.home == true ? 12 : 8,
+      excluded: excluded,
       focus: plan?.strictArtist == true || plan?.albums.isNotEmpty == true,
     );
   }
@@ -1264,14 +1320,15 @@ class _Recommendations {
   }
 
   List<Track> _pick(
-    List<Track> sorted, {
+    Iterable<Track> sorted, {
     required int count,
+    required List<Track> excluded,
     bool focus = false,
   }) {
     final selected = <Track>[];
     final artistCount = <String, int>{};
     final recordings = <String>{};
-    for (final track in sorted) {
+    for (final track in uniqueMusicRecordings(sorted, excluding: excluded)) {
       final identity = _identity(track);
       if (identity.any(recordings.contains)) continue;
       final artists = _artists(track);
@@ -1369,11 +1426,57 @@ extension HomeRecommendations on PlaybackEngine {
     required Set<String> seen,
     required bool Function() isCurrent,
   }) async {
-    final input = _recommendations._homeInput(pool, discovery, seen);
+    final input = _recommendations._homeInput(
+      pool,
+      discovery,
+      seen,
+      snapshotTime: !isDesktop,
+    );
     final (indices, groups) = await compute(_Recommendations._positions, input);
     if (!isCurrent()) return null;
-    _recommendations._publishGroups(groups);
+    if (isDesktop) _recommendations._publishGroups(groups);
     return [for (final index in indices) pool[index]];
+  }
+
+  void resetPreferredRecordings() {
+    _recommendations.preferredRecordings = _PreferredRecordings();
+  }
+
+  Future<List<Track>> discoverPreferredQq(bool Function() current) =>
+      _recommendations.preferredRecordings.discoverQq(this, current: current);
+
+  Future<HomeRefinement?> matchPreferredHome(
+    List<Track> local, {
+    required List<Track> seeds,
+    required Set<String> discovery,
+    required Set<String> seen,
+    required bool Function() isCurrent,
+  }) async {
+    final source = preferredRecommendationSource;
+    if (source == null || seeds.isEmpty || !isCurrent()) return null;
+    final hits = await _recommendations.preferredRecordings.resolve(
+      this,
+      source: source,
+      seeds: seeds,
+      current: isCurrent,
+    );
+    if (hits.isEmpty || !isCurrent()) return null;
+    final ids = hits.map((track) => track.key).toSet();
+    for (final item in local) {
+      ids.remove(item.key);
+      if (ids.isEmpty) return null;
+    }
+    return _recommendations._mergeHome(
+      local,
+      (
+        matches: hits.where((track) => ids.contains(track.key)).toList(),
+        order: const [],
+      ),
+      discovery,
+      seen,
+      isCurrent,
+      recordRecommendation,
+    );
   }
 
   void rememberHomeExposures(List<Track> tracks) =>

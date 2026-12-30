@@ -154,7 +154,7 @@ class ListeningController {
   void recordSkip(Track track, {required double completion}) {
     if (_disposed ||
         _queueRevision == null ||
-        track.provider == 'apple' ||
+        !supportsMusicSource(track.provider) ||
         !completion.isFinite ||
         completion >= .5) {
       return;
@@ -191,13 +191,16 @@ class ListeningController {
     return artist == null || title.isEmpty ? track.key : 'track:$artist|$title';
   }
 
-  bool get _canCorrect =>
-      !_disposed &&
-      _playerVisible &&
-      app.page == PageId.player &&
-      app.playing &&
-      app.current != null &&
-      app.current?.provider != 'apple';
+  bool get _canCorrect {
+    if (_disposed ||
+        !_playerVisible ||
+        app.page != PageId.player ||
+        !app.playing) {
+      return false;
+    }
+    final current = app.current;
+    return current != null && supportsMusicSource(current.provider);
+  }
 
   Future<void> _correct() async {
     if (_skips.length < 3 ||
@@ -236,32 +239,50 @@ class ListeningController {
       final repeated = artists.length >= 2 && artists.toSet().length == 1
           ? artists.first
           : null;
-      final candidates = [
-        for (final item in [...app.home, ...app.library])
-          if (item.provider != 'apple' &&
-              excluded.add(_recording(item)) &&
-              (repeated == null || !_artistNames(item).contains(repeated)))
-            item,
-      ];
-      final ranked = _rank(candidates);
-      final ordered = [
-        for (final (index, track) in ranked.take(40).indexed)
-          (index: index, track: track, energy: _energy(track)),
-      ];
-      ordered.sort(
-        (a, b) => (a.index + a.energy * 6).compareTo(b.index + b.energy * 6),
+      final preferred = app.preferredRecommendationSource;
+      final pool = preferMusicSource(
+        app.home.followedBy(app.library),
+        preferred,
       );
+      final candidates = uniqueMusicRecordings(
+        pool.where(
+          (item) =>
+              supportsMusicSource(item.provider) &&
+              (repeated == null || !_artistNames(item).contains(repeated)) &&
+              app.allowsRecommendation(item) &&
+              excluded.add(_recording(item)),
+        ),
+      );
+      final ranked = _rank(candidates.toList());
       final selected = <Track>[];
       final artistCount = <String, int>{};
-      for (final item in ordered) {
-        final artist = _artistNames(item.track).firstOrNull;
-        if (artist != null) {
-          final count = artistCount[artist] ?? 0;
-          if (count >= 2) continue;
-          artistCount[artist] = count + 1;
+      // Energy can change the order within a source, but a fallback must
+      // never displace an eligible preferred track. Share the artist cap.
+      void selectFrom(Iterable<Track> tracks) {
+        final ordered = [
+          for (final (index, track) in tracks.take(40).indexed)
+            (index: index, track: track, energy: _energy(track)),
+        ];
+        ordered.sort(
+          (a, b) => (a.index + a.energy * 6).compareTo(b.index + b.energy * 6),
+        );
+        for (final item in ordered) {
+          final artist = _artistNames(item.track).firstOrNull;
+          if (artist != null) {
+            final count = artistCount[artist] ?? 0;
+            if (count >= 2) continue;
+            artistCount[artist] = count + 1;
+          }
+          selected.add(item.track);
+          if (selected.length >= 8) break;
         }
-        selected.add(item.track);
-        if (selected.length >= 8) break;
+      }
+
+      if (preferred != null) {
+        selectFrom(ranked.where((track) => track.provider == preferred));
+      }
+      if (selected.length < 8) {
+        selectFrom(ranked.where((track) => track.provider != preferred));
       }
       if (selected.isEmpty ||
           !_canCorrect ||

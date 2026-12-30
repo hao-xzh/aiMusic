@@ -57,6 +57,7 @@ class DesktopGlass extends StatelessWidget {
         .tone;
     final rail = _edge == _GlassEdge.rail;
     final floating = _edge == _GlassEdge.dock;
+    final playback = floating || _edge == _GlassEdge.transport;
     const corner = Radius.circular(19);
     final radius = switch (_edge) {
       _GlassEdge.dock => BorderRadius.vertical(
@@ -77,12 +78,8 @@ class DesktopGlass extends StatelessWidget {
         .withLightness((hsl.lightness * .51 + .07).clamp(.09, .265))
         .withSaturation((hsl.saturation * .85).clamp(0.0, .66))
         .toColor();
-    final tint = rail || floating
-        ? Color.lerp(
-            rail ? DesktopPalette.rail : DesktopPalette.panel,
-            albumTint,
-            tone.accent.a * .35,
-          )!
+    final tint = rail
+        ? Color.lerp(DesktopPalette.rail, albumTint, tone.accent.a * .35)!
         : albumTint;
     const rim = BorderSide(width: .75, color: Color(0x3affffff));
     final surface = ClipRRect(
@@ -105,12 +102,21 @@ class DesktopGlass extends StatelessWidget {
               begin: rail ? Alignment.topCenter : Alignment.topLeft,
               end: rail ? Alignment.bottomCenter : Alignment.bottomRight,
               colors: [
-                Color.lerp(tint, Colors.white, .06)!.withAlpha(195),
+                Color.lerp(
+                  tint,
+                  Colors.white,
+                  .06,
+                )!.withAlpha(playback ? 178 : 195),
                 Color.lerp(
                   tint,
                   tone.accent,
-                  tone.accent.a * (rail || floating ? .18 : .48),
-                )!.withAlpha(205),
+                  tone.accent.a *
+                      (rail
+                          ? .18
+                          : playback
+                          ? .32
+                          : .48),
+                )!.withAlpha(playback ? 190 : 205),
               ],
             ),
           ),

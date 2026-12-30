@@ -1,13 +1,7 @@
 part of '../entry.dart';
 
-List<String> get _sources => AppleMusic.available
-    ? const ['netease', 'qq', 'apple']
-    : const ['netease', 'qq'];
-const _sourceLabels = {
-  'netease': '网易云音乐',
-  'qq': 'QQ 音乐',
-  'apple': 'Apple Music',
-};
+const _sources = ['netease', 'qq'];
+const _sourceLabels = {'netease': '网易云音乐', 'qq': 'QQ 音乐'};
 const _personas = <_Option>[
   (id: 'friendly', label: '亲和', description: '温和会接情绪，陪你听'),
   (id: 'toxic', label: '毒舌', description: '嘴欠但懂歌，像熟人 DJ'),
@@ -149,7 +143,7 @@ class _SettingsState extends State<_Settings> {
     final selected = enabled is List
         ? _sources.where(enabled.contains).toList()
         : <String>[];
-    return selected.isEmpty ? const ['netease', 'qq'] : selected;
+    return selected.isEmpty ? _sources : selected;
   }
 
   String get _preferred {
@@ -202,23 +196,7 @@ class _SettingsState extends State<_Settings> {
   }
 
   Widget _accounts() {
-    final accounts = [
-      _accountRow('netease'),
-      _accountRow('qq'),
-      if (AppleMusic.available)
-        _entryRow(
-          'Apple Music',
-          subtitle: '使用本机已登录的 App',
-          trailing: _entryAction(
-            '连接与授权',
-            _busy
-                ? null
-                : () => _perform(() async {
-                    if (await AppleMusic.connect()) await app.refreshAccounts();
-                  }),
-          ),
-        ),
-    ];
+    final accounts = [for (final provider in _sources) _accountRow(provider)];
     return _desktopEntry
         ? _entrySection('音乐账号', accounts)
         : Column(children: accounts);
@@ -234,11 +212,10 @@ class _SettingsState extends State<_Settings> {
                     _searchSources.contains(provider))
             ? null
             : (enabled) => _setSearchSource(provider, enabled),
-        subtitle: [
-          if (provider == 'apple') '国区曲库，在 Pipo 内控制播放',
-          if (_searchSources.length == 1 && _searchSources.contains(provider))
-            '至少保留一个搜索渠道',
-        ].nonEmptyJoin(),
+        subtitle:
+            _searchSources.length == 1 && _searchSources.contains(provider)
+            ? '至少保留一个搜索渠道'
+            : null,
       ),
   ]);
 
@@ -283,7 +260,7 @@ class _SettingsState extends State<_Settings> {
     return _entrySection('AI 与偏好', [
       _entryRow(
         '首选平台',
-        subtitle: '搜索时优先显示所选渠道的歌曲',
+        subtitle: '搜索和推荐时优先选择该平台的歌曲',
         trailing: _EntryDropdown(
           label: _preferred == 'netease' ? '网易云' : _sourceLabels[_preferred]!,
           current: _preferred,
@@ -393,7 +370,7 @@ class _SettingsState extends State<_Settings> {
         Padding(
           padding: EdgeInsets.only(top: _desktopEntry ? 12 : 0),
           child: Text(
-            '将以上三项填入小爱的 MCP 服务。持有令牌的本机应用可控制播放、读写收藏、歌单和长期偏好，也可分析音频和编辑混音工程。工具结果会返回给调用方。',
+            '将以上三项填入小爱的 MCP 服务。持有令牌的本机应用可控制播放、读写收藏、歌单和长期偏好。工具结果会返回给调用方。',
             style: TextStyle(color: _entryMuted, fontSize: 13, height: 19 / 13),
           ),
         ),
@@ -560,10 +537,6 @@ class _SettingsState extends State<_Settings> {
       },
     ),
   );
-}
-
-extension on List<String> {
-  String? nonEmptyJoin() => isEmpty ? null : join(' · ');
 }
 
 String _cacheLabel(int mb) => switch (mb) {

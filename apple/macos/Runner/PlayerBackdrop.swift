@@ -26,7 +26,7 @@ private final class BackdropDevice {
     static let shared = BackdropDevice()
     let gpu: MTLDevice
     let queue: MTLCommandQueue
-    let compose, grade, highlight: MTLComputePipelineState
+    let compose, blend, grade, highlight: MTLComputePipelineState
     let cache: CVMetalTextureCache
 
     private init?() {
@@ -40,12 +40,14 @@ private final class BackdropDevice {
             guard let function = library.makeFunction(name: name) else { return nil }
             return try? gpu.makeComputePipelineState(function: function)
         }
-        guard let compose = program("pipoSleeves"), let grade = program("pipoColour"),
+        guard let compose = program("pipoSleeves"), let blend = program("pipoSleeveBlend"),
+            let grade = program("pipoColour"),
             let highlight = program("pipoSideLight")
         else { return nil }
         self.gpu = gpu
         self.queue = queue
         self.compose = compose
+        self.blend = blend
         self.grade = grade
         self.highlight = highlight
         cache = textureCache
@@ -122,7 +124,9 @@ final class PlayerBackdrop {
     private let textureID: Int64
     private var surfaces: BackdropSurfaces?
     private var blurredState: SIMD4<Float>?
-    private var art, previous: MTLTexture?
+    private var art: MTLTexture?
+    private typealias Sleeve = (previous: MTLTexture?, current: MTLTexture, weight: Float)
+    private var published: Sleeve?
     private var viewport: CGSize = .zero
     private var ambient = SIMD4<Float>(0.3, 0.3, 0.4, 0.35)
     private var limits = SIMD4<Float>(0.35, 0.5, 1, 0)
@@ -132,13 +136,12 @@ final class PlayerBackdrop {
     private(set) var active = false
     private var pending = false
     // Keep both the buffer and its Core Video wrapper until GPU completion.
-    private var writing: (CVPixelBuffer, CVMetalTexture)?
+    private var writing: (CVPixelBuffer, CVMetalTexture, Sleeve?)?
     private var stopped = false
     private var elapsed: Double = 0
     private var lastTime = CACurrentMediaTime()
-    private var transition: Double = 0
+    private var transition: Double?
     private var ready: FlutterResult?
-    private var published = false
 
     nonisolated static func prepare() {
         DispatchQueue.global(qos: .utility).async { _ = BackdropDevice.shared }
@@ -179,13 +182,12 @@ final class PlayerBackdrop {
                 uploaded.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
                                  withBytes: bytes.baseAddress!, bytesPerRow: 4 * width)
             }
-            previous = reduce ? nil : art
             transition = CACurrentMediaTime()
             art = uploaded
             blurredState = nil
         }
         guard art != nil, surfaces != nil, !stopped else { result(nil); return }
-        if reduce { previous = nil }
+        if reduce { transition = nil }
         ambient = SIMD4(Float(tint[0]), Float(tint[1]), Float(tint[2]), Float(safe[0]))
         limits.x = Float(safe[0])
         limits.y = Float(safe[1])
@@ -193,13 +195,17 @@ final class PlayerBackdrop {
         active = args["active"] as? Bool == true
         moving = active && !reduce && args["moving"] as? Bool == true
         lastTime = CACurrentMediaTime()
-        if published {
+        if published != nil {
             result(textureID)
         } else {
             ready?(nil)
             ready = result
         }
-        requestFrame()
+        if active {
+            requestFrame()
+        } else {
+            pending = false
+        }
         schedule()
     }
 
@@ -238,7 +244,7 @@ final class PlayerBackdrop {
     }
 
     private func schedule() {
-        if stopped || !active || (!moving && previous == nil) {
+        if stopped || !active || (!moving && transition == nil) {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {
@@ -261,7 +267,7 @@ final class PlayerBackdrop {
     }
 
     private func requestFrame() {
-        guard !stopped, let art, let surfaces else { return }
+        guard active, !stopped, let art, let surfaces else { return }
         guard writing == nil else { pending = true; return }
         guard let output = surfaces.output(device.cache),
             let commands = device.queue.makeCommandBuffer()
@@ -269,24 +275,47 @@ final class PlayerBackdrop {
         let now = CACurrentMediaTime()
         if moving { elapsed += min(0.15, now - lastTime) }
         lastTime = now
-        let t = previous == nil ? 1 : min(1, (now - transition) / 1.66)
-        if t == 1 && previous != nil {
-            previous = nil
+        let t = published == nil ? 1 : transition.map { min(1, (now - $0) / 1.66) } ?? 1
+        if t == 1 && transition != nil {
+            transition = nil
             schedule()
         }
         let state = SIMD4(Float(viewport.width), Float(viewport.height), Float(elapsed),
                           Float(t * t * (3 - 2 * t)))
-        func pass(_ pipeline: MTLComputePipelineState, _ images: [MTLTexture], _ data: SIMD4<Float>) -> Bool {
+        func pass(_ pipeline: MTLComputePipelineState, _ images: [MTLTexture], _ data: SIMD4<Float>,
+                  grid: MTLTexture? = nil) -> Bool {
             guard let encoder = commands.makeComputeCommandEncoder() else { return false }
             encoder.setComputePipelineState(pipeline)
             for (i, texture) in images.enumerated() { encoder.setTexture(texture, index: i) }
             var params = data
             encoder.setBytes(&params, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            let extent = grid ?? surfaces.layers
             encoder.dispatchThreads(
-                MTLSize(width: surfaces.layers.width, height: surfaces.layers.height, depth: 1),
+                MTLSize(width: extent.width, height: extent.height, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             encoder.endEncoding()
             return true
+        }
+        // Resolve the start only after the preceding GPU write has completed.
+        // An upload alone never makes an intermediate sleeve visible.
+        var previous: MTLTexture?
+        if t < 1, let published {
+            if published.current === art || published.weight == 0 {
+                previous = published.previous
+            } else if let old = published.previous, published.weight < 1 {
+                let current = published.current
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float, width: max(old.width, current.width),
+                    height: max(old.height, current.height), mipmapped: false)
+                desc.usage = [.shaderRead, .shaderWrite]
+                desc.storageMode = .private
+                guard let mixed = device.gpu.makeTexture(descriptor: desc),
+                    pass(device.blend, [old, current, mixed], SIMD4(0, 0, 0, published.weight), grid: mixed)
+                else { ready?(nil); ready = nil; return }
+                previous = mixed
+            } else {
+                previous = published.current
+            }
         }
         // Tint and EDR headroom can change while the background is still.
         // Reuse the full precision GPU result until the source or pose changes.
@@ -304,7 +333,9 @@ final class PlayerBackdrop {
             commands.present(drawable)
         }
         blurredState = previous == nil ? state : nil
-        writing = (output.0, output.1)
+        // Steady motion reuses the same sleeve, without retaining a new snapshot.
+        let changed = previous != nil || published?.previous != nil || published?.current !== art
+        writing = (output.0, output.1, changed ? (previous, art, state.w) : nil)
         commands.addCompletedHandler { [self] finished in
             let ok = finished.status == .completed
             Task { @MainActor in
@@ -313,8 +344,8 @@ final class PlayerBackdrop {
                 guard !self.stopped else { return }
                 if ok {
                     self.texture.publish(writing.0)
-                    self.published = true
-                    self.registry?.textureFrameAvailable(self.textureID)
+                    if let sleeve = writing.2 { self.published = sleeve }
+                    if self.active { self.registry?.textureFrameAvailable(self.textureID) }
                 } else {
                     self.blurredState = nil
                 }

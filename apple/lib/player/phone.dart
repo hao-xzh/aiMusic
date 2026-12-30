@@ -21,7 +21,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final headerLeft = 10.0 + (wide ? safe.left : 0.0);
     final headerRight = 10.0 + (wide ? safe.right : 0.0);
     final transition = _queueTransition(context)!;
-    final art = transition.displayedTrack(app) ?? app.current;
+    final art = transition.displayedTrack(app) ?? app.artworkTrack;
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final reduce = MediaQuery.disableAnimationsOf(context);
     final active =
@@ -29,6 +29,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
         _hdrRouteReady &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.isCurrentOf(context) ?? true);
+    widget.onLandscapeLyrics?.call(this, active && wide && _lyrics.isNotEmpty);
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
     final turns = Listenable.merge([
       _content,
@@ -260,8 +261,8 @@ extension _PhonePlayerLayout on _PlayerPageState {
           palette: palette,
           sample: _sample,
           size: Size(width, height),
-          active: active && !reduce,
-          playing: app.playing && !reduce,
+          active: active,
+          playing: app.playing,
           clearance: Offset(wide ? columnLeft / width : .49, .4),
         ),
         SafeArea(
@@ -284,24 +285,25 @@ extension _PhonePlayerLayout on _PlayerPageState {
 
 // Reserve the final panel height immediately. Hero therefore measures its
 // real landing slot before the slide starts, even when the lyric loads late.
-class _TransportEntrance extends StatelessWidget {
+class _TransportEntrance extends StatusTransitionWidget {
   const _TransportEntrance({
-    required this.route,
+    required Animation<double> route,
     required this.moving,
     required this.child,
-  });
-  final Animation<double> route;
-  final ValueListenable<String?>? moving;
+  }) : super(animation: route);
+  final ValueListenable<String?> moving;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     if (MediaQuery.disableAnimationsOf(context)) return child;
-    return ListenableBuilder(
-      listenable: Listenable.merge([route, moving]),
+    // The panel needs the landing status, not every step of the CD flight.
+    // Its own tween still runs at the display's full refresh rate.
+    return ValueListenableBuilder(
+      valueListenable: moving,
       child: child,
-      builder: (_, content) {
-        final landed = route.isCompleted && moving?.value == null;
+      builder: (_, source, content) {
+        final landed = animation.isCompleted && source == null;
         return TweenAnimationBuilder<double>(
           tween: Tween(begin: 0, end: landed ? 1 : 0),
           duration: Duration(milliseconds: landed ? 400 : 240),
@@ -529,18 +531,19 @@ class _PhoneTransport extends StatelessWidget {
         lyricAt: timing.lyricAt,
       ),
     );
+    // Both layouts use the current album's glass. Clip only the material so
+    // the elastic seek preview can still extend above the panel.
+    final glass = Positioned.fill(
+      child: ClipRRect(
+        borderRadius: wide ? _landscapePanelCorners : _portraitPanelCorners,
+        child: const DesktopGlass.transport(),
+      ),
+    );
     if (wide) {
-      // Let the glass meet the window edges while keeping every tap target
-      // clear of cutouts. Only the glass is clipped, not the elastic cord.
       return Stack(
         clipBehavior: Clip.none,
         children: [
-          const Positioned.fill(
-            child: ClipRRect(
-              borderRadius: _landscapePanelCorners,
-              child: DesktopGlass.transport(),
-            ),
-          ),
+          glass,
           SafeArea(
             top: false,
             // The gesture inset already provides the space below the row.
@@ -607,30 +610,29 @@ class _PhoneTransport extends StatelessWidget {
         ],
       );
     }
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: DesktopPalette.rail,
-        borderRadius: _portraitPanelCorners,
-        border: Border.all(color: const Color(0x20ffffff), width: .6),
-      ),
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          compact ? 6 : 14,
-          18,
-          MediaQuery.paddingOf(context).bottom + 3,
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        glass,
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            18,
+            compact ? 6 : 14,
+            18,
+            MediaQuery.paddingOf(context).bottom + 3,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              identity,
+              progress,
+              transport,
+              SizedBox(height: compact ? 2 : 7),
+              actions,
+            ],
+          ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            identity,
-            progress,
-            transport,
-            SizedBox(height: compact ? 2 : 7),
-            actions,
-          ],
-        ),
-      ),
+      ],
     );
   }
 }
@@ -762,7 +764,7 @@ extension _PhoneQueueLayout on _QueuePageState {
     _QueueList list,
     Animation<double> motion,
   ) {
-    final current = widget.app.current;
+    final current = widget.app.artworkTrack;
     final transfer = _phoneHost!;
     final opacity = motion.drive(
       CurveTween(curve: const Interval(.04, .76, curve: Curves.easeInOut)),
@@ -801,7 +803,7 @@ extension _PhoneQueueLayout on _QueuePageState {
             panel,
             AnimatedBuilder(
               animation: Listenable.merge([motion, turns]),
-              child: DiscFace(current),
+              child: DiscFace(current, inFlight: true),
               builder: (_, print) {
                 final t = motion.value;
                 return Positioned.fromRect(

@@ -8,18 +8,10 @@ const _retryFavoriteTool = _Tool(
   {},
 );
 
-const _refreshStudioMetadataTool = _Tool(
-  'refresh_studio_metadata',
-  '刷新混音歌曲信息',
-  'Refresh real source covers and source-timed lyrics of an existing result when a source map is saved. '
-      'Does not render, restart playback, replace audio or seek.',
-  {'result_id': _text},
-);
-
 const _onlineMediaTool = _Tool(
   'analyze_online_media',
   '读取在线媒体元数据',
-  'Apple reads public HTTP response headers for a media URL or webpage with HEAD only. '
+  'Read public HTTP response headers for a media URL or webpage with HEAD only. '
       'It reports content type and available size, does not download audio, and cannot measure an audio interval, tempo, key or sound.',
   {
     'url': _text,
@@ -169,149 +161,6 @@ extension _CatalogTools on _ToolTurn {
       'liked': liked,
     };
   }
-
-  Future<Json> _refreshStudioMetadata(Json args, bool Function()? valid) async {
-    final owner = _shared.owner;
-    final scope = owner._accountScope;
-    await owner.ready;
-    bool current() => scope == owner._accountScope && valid?.call() != false;
-    if (!current()) return _failed('已停止当前操作。');
-    final publicMixes = {
-      for (final turn in owner.messages) ...turn.mixes.map((mix) => mix.id),
-      for (final mix in _task?.mixes ?? const <_MixtapeResult>[]) mix.id,
-    };
-    final publicTracks = {
-      for (final turn in owner.messages)
-        ...turn.tracks.map((track) => track.key),
-      for (final track in _task?.cards ?? const <Track>[]) track.key,
-    };
-    bool inCurrentConversation(String id) {
-      if (publicMixes.contains(id)) return true;
-      final row = _json(_book.assets[id]?['track']);
-      return row.isNotEmpty && publicTracks.contains(_string(row['key']));
-    }
-
-    final requested = _string(args['result_id']);
-    final id =
-        (requested.isEmpty ? [_book.lastDelivery, _book.lastMix] : [requested])
-            .whereType<String>()
-            .where(inCurrentConversation)
-            .firstOrNull;
-    final draft = _book.drafts[id];
-    final asset = _book.assets[id];
-    final queue = draft?['published'] == true;
-    if (id == null || (!queue && asset?['delivered'] != true)) {
-      return {
-        'ok': false,
-        'error': 'no_conversation_mixtape',
-        'message': '当前没有可刷新歌曲信息的已发布混音。',
-      };
-    }
-
-    final order = queue
-        ? (draft?['order'] as List? ?? []).whereType<String>().toList()
-        : <String>[];
-    final declared = {
-      for (final track in _storedObjects(draft?['tracks']).map(Track.fromJson))
-        track.key: track,
-    };
-    final from = _string(asset?['from_track_key']);
-    final to = _string(asset?['to_track_key']);
-    final sources = queue
-        ? [
-            for (final key in order)
-              if (declared[key] case final Track track) track,
-          ]
-        : [
-            for (final key in [from, to])
-              if (_find(key) case final Track track) track,
-          ];
-    if (sources.isEmpty || queue && sources.length != order.length) {
-      return {
-        'ok': false,
-        'error': 'source_mapping_missing',
-        'message': '这版音频缺少完整的原曲对应关系。',
-      };
-    }
-
-    final refreshed = <String, Track>{};
-    final availableCovers = {
-      for (final track in [...app.home, ...app.queue, ...app.library])
-        if (track.cover.isNotEmpty) track.key: track.cover,
-    };
-    var timed = 0;
-    var covers = 0;
-    for (final source in sources) {
-      if (!current()) return _failed('已停止当前操作。');
-      final cover = availableCovers[source.key] ?? source.cover;
-      final lyrics = Json.of(queue ? await app.lyrics(source) : const {});
-      if (!_hasTimedLyrics(lyrics)) {
-        // Keep previously verified source lyric data if the catalogue service is temporarily empty.
-        lyrics.addAll(_json(source.extra['lyrics']));
-      }
-      if (_hasTimedLyrics(lyrics)) timed++;
-      if (cover.isNotEmpty) covers++;
-      refreshed[source.key] = Track.fromJson({
-        ...source.toJson(),
-        'cover': cover,
-        'extra': {...source.extra, if (lyrics.isNotEmpty) 'lyrics': lyrics},
-      });
-    }
-
-    if (!current()) return _failed('已停止当前操作。');
-    if (covers == 0 && timed == 0) {
-      return {
-        'ok': false,
-        'error': 'source_metadata_unavailable',
-        'message': '原曲来源未返回可用封面或时间轴歌词。已保留原有信息。',
-      };
-    }
-    return _saveWorkbench(() {
-      if (!current()) return _failed('已停止当前操作。');
-      if (queue && draft != null && identical(_book.drafts[id], draft)) {
-        _book.drafts[id] = {
-          ...draft,
-          'tracks': [
-            for (final row in _storedObjects(draft['tracks']))
-              if (refreshed[_string(row['key'])] case final Track track)
-                {..._savedTrack(track), 'extra': track.extra}
-              else
-                row,
-          ],
-        };
-      } else if (!queue &&
-          asset != null &&
-          identical(_book.assets[id], asset)) {
-        final track = _json(asset['track']);
-        final cover = refreshed.values.firstOrNull?.cover ?? '';
-        _book.assets[id] = {
-          ...asset,
-          'track': {...track, if (cover.isNotEmpty) 'cover': cover},
-        };
-      } else {
-        return _failed('混音在刷新过程中已更新，请重新读取。');
-      }
-      return {
-        'ok': true,
-        'result_id': id,
-        'source_track_count': sources.length,
-        'source_cover_count': covers,
-        'timed_source_lyric_count': timed,
-        'has_verified_lyrics_timeline': false,
-        'has_timed_source_lyrics_for_all_tracks':
-            queue && timed == sources.length,
-        'mapping_status': queue ? 'source_queue' : 'cover_only',
-        'message': queue ? '已刷新曲序中的原曲封面及可用歌词。' : '已刷新试听封面。该片段没有可验证的同步歌词映射。',
-        'presentation_note': '更新已保存的来源映射，没有重新播放或改变播放进度。',
-      };
-    });
-  }
-}
-
-bool _hasTimedLyrics(Json lyrics) {
-  return RegExp(r'\[\d{1,3}:\d{2}').hasMatch(_string(lyrics['lrc'])) ||
-      RegExp(r'\[\d+,\d+\]').hasMatch(_string(lyrics['yrc'])) ||
-      RegExp(r'\bbegin=').hasMatch(_string(lyrics['ttml']));
 }
 
 Future<Json> _onlineMediaMetadata(Json args, bool Function()? valid) async {
@@ -912,7 +761,7 @@ extension _SelectionTools on _ToolTurn {
         hasSelectionDimension(track, dimension, dimensions[dimension]!);
 
     bool eligible(Track track) =>
-        AppleMusic.supportsProvider(track.provider) &&
+        _availableToAssistant(track) &&
         (!local ||
             app.allowsRecommendation(
               track,
@@ -1051,7 +900,13 @@ extension _SelectionTools on _ToolTurn {
             final score = b.score.compareTo(a.score);
             return score == 0 ? a.index.compareTo(b.index) : score;
           });
-    final candidates = ranked.map((item) => item.track).toList();
+    final byIntent = ranked.map((item) => item.track);
+    final candidates = !exact && playlist.isEmpty
+        ? preferMusicSource(
+            byIntent,
+            app.preferredRecommendationSource,
+          ).toList()
+        : byIntent.toList();
     final selected = <Track>[];
     final missing = <String>[];
     Track? match(_TrackRequirement item) =>
@@ -1126,7 +981,12 @@ extension _SelectionTools on _ToolTurn {
       }
       final space = count - (closed == null ? 0 : 1);
       if (selected.length > space) return _failed('指定数量无法同时容纳全部必选曲目与首尾约束。');
-      for (final track in candidates) {
+      // Reserve required songs and the closer before deduplicating the open
+      // slots. Another source can describe the same recording differently.
+      final fill = playlist.isEmpty
+          ? uniqueMusicRecordings([...selected, ?closed].followedBy(candidates))
+          : candidates;
+      for (final track in fill) {
         if (selected.length >= space) break;
         if (track.key != closed?.key) add(track);
       }
@@ -1153,7 +1013,7 @@ extension _SelectionTools on _ToolTurn {
             : 0,
       };
     }
-    final id = _localId('selection');
+    final id = 'selection-${DateTime.now().microsecondsSinceEpoch}';
     final policy = {
       'operation': operation,
       'preserve_current': args['preserve_current'] == true,

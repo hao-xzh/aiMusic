@@ -103,6 +103,19 @@ class _DockClip extends CustomClipper<RRect> {
       frame != oldClipper.frame || radius != oldClipper.radius;
 }
 
+// Keep the stage's layout and hit testing above the controls, but let its
+// rotating print paint through to the bottom of the window under the glass.
+class _StageWindowClip extends CustomClipper<Rect> {
+  const _StageWindowClip(this.height);
+  final double height;
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTWH(0, 0, size.width, height);
+
+  @override
+  bool shouldReclip(_StageWindowClip old) => height != old.height;
+}
+
 extension _DesktopPlayerLayout on _PlayerPageState {
   String _discTag(Track track) {
     final entry = widget.heroTag;
@@ -128,10 +141,9 @@ extension _DesktopPlayerLayout on _PlayerPageState {
     final lyricBottom = _lyrics.isEmpty
         ? math.min(stageHeight * .40, diameter * .356)
         : stageHeight * .065;
-    final track = _app.current;
     final transition = _queueTransition(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
-    final art = transition?.displayedTrack(_app) ?? track;
+    final art = transition?.displayedTrack(_app) ?? _app.artworkTrack;
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
     return Stack(
@@ -158,8 +170,10 @@ extension _DesktopPlayerLayout on _PlayerPageState {
           height: stageHeight,
           child: _FoldingLayer(
             child: ClipRect(
+              clipper: _StageWindowClip(height),
               child: Stack(
                 fit: StackFit.expand,
+                clipBehavior: Clip.none,
                 children: [
                   // Keep the upper edge soft without dimming the whole print.
                   const IgnorePointer(
@@ -430,7 +444,7 @@ Widget _horizontalControls({
         ],
       );
 
-// The static wash only covers startup or a device without a Metal texture.
+// Keep an album-coloured wash while the first frame is being prepared.
 class _ListeningRoom extends StatelessWidget {
   const _ListeningRoom({
     required this.palette,
@@ -602,7 +616,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
         final initial = spin.value;
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
-          child: DiscFace(track),
+          child: DiscFace(track, inFlight: phone),
           builder: (_, image) {
             final progress = queue ? 1 - animation.value : animation.value;
             final delta = spin.value - initial;
@@ -646,6 +660,7 @@ class _DiscFlight extends StatelessWidget {
       child: DiscPlane.flight(
         fromDisc: startAsDisc,
         progress: progress,
+        movingRim: phoneLayout(context),
         child: Transform.rotate(angle: spin, child: child),
       ),
     );

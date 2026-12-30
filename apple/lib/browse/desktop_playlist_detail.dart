@@ -24,7 +24,7 @@ class _DesktopPlaylist extends StatefulWidget {
   final Animation<double> motion;
   final List<Track> tracks;
   final bool loading;
-  final Widget? notice;
+  final _Notice? notice;
   final Widget actions;
   final VoidCallback onClose;
   final void Function(Track, DiscMenuLayer) onMore;
@@ -420,13 +420,20 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
               final footer = phone
                   ? phoneFooterHeight(context, widget.app, detail: true)
                   : 0.0;
+              // Give the status its own row below the ruler. Both the fan and
+              // the controls must stop above it, including after rotation.
+              final status = widget.notice?.inline == true
+                  ? widget.notice
+                  : null;
+              final contentBottom =
+                  footer + (status == null ? 0 : kMinInteractiveDimension);
               Widget inset(EdgeInsets padding, Widget child) =>
                   phone ? Padding(padding: padding, child: child) : child;
               final view = EdgeInsets.fromLTRB(
                 safe.left,
                 safe.top,
                 safe.right,
-                footer,
+                contentBottom,
               );
               // In a wide pane the controls flank the arc. Let the centre
               // record use the space between them, as on the desktop.
@@ -440,7 +447,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                               ? 44
                               : (box.maxHeight * .21).clamp(124, 180)),
                       safe.right,
-                      footer +
+                      contentBottom +
                           (landscape
                               ? 36
                               : short
@@ -550,7 +557,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                                     unawaited(_options(index));
                                   }
                                 },
-                          notice: widget.notice,
+                          notice: status == null ? widget.notice : null,
                           onIndex: track == null || busy ? null : _openIndex,
                           beforeIndex: [
                             DesktopHint(
@@ -592,6 +599,25 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                       ),
                     ),
                   ),
+                  if (status != null)
+                    Positioned(
+                      left: safe.left + 10,
+                      right: safe.right + 10,
+                      bottom: footer,
+                      height: kMinInteractiveDimension,
+                      child: FadeTransition(
+                        opacity: fade,
+                        child: Center(
+                          child: _catalogNotice(
+                            DefaultTextStyle.merge(
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              child: status,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               );
             },
@@ -601,6 +627,15 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
     );
   }
 }
+
+Widget _catalogNotice(Widget child) => Material(
+  color: _browseSheet,
+  borderRadius: BorderRadius.circular(10),
+  child: Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    child: child,
+  ),
+);
 
 /// Both the playlist and the expanded queue use the same printed backdrop.
 /// The artwork remains stationary while the tint follows the selected disc.
@@ -904,13 +939,8 @@ class DiscCatalogOverlay extends StatelessWidget {
           if (notice != null)
             Align(
               alignment: Alignment.center,
-              child: Material(
-                color: _browseSheet,
-                borderRadius: BorderRadius.circular(10),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: notice,
-                ),
+              child: _catalogNotice(
+                phone ? SingleChildScrollView(child: notice) : notice!,
               ),
             ),
           Positioned(

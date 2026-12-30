@@ -101,6 +101,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     final active = state == AppLifecycleState.resumed;
     if (mounted && _active != active && phoneLayout(context)) {
       setState(() => _active = active);
+      if (_landscapeLyricsOwner != null) unawaited(_syncLyricsScreen());
       if (active) _syncStatusBar(force: true);
     }
   }
@@ -516,6 +517,16 @@ class _PipoRoutePage extends Page<void> {
         );
       },
       transitionsBuilder: (context, animation, secondary, child) {
+        if (phone && (player || queue)) {
+          final route = ModalRoute.of(context)! as _PipoRoute;
+          return _PhoneSheet(
+            route: route,
+            animation: animation,
+            queue: queue,
+            dockQueue: queue && !playerQueue,
+            child: child,
+          );
+        }
         final progress = animation.drive(
           CurveTween(
             curve: player
@@ -527,16 +538,6 @@ class _PipoRoutePage extends Page<void> {
                 : _pageCurve,
           ),
         );
-        if (phone && (player || queue)) {
-          final route = ModalRoute.of(context)! as _PipoRoute;
-          return _PhoneSheet(
-            route: route,
-            animation: animation,
-            queue: queue,
-            dockQueue: queue && !playerQueue,
-            child: child,
-          );
-        }
         if (phone &&
             _phoneTab(id) &&
             !ModalRoute.of(context)!.popGestureInProgress) {
@@ -748,6 +749,7 @@ class _Scene extends StatelessWidget {
             heroTag: hero,
             initialLyrics: app.playerStartsWithLyrics,
             onListeningVisible: app.setPlayerVisible,
+            onLandscapeLyrics: phone ? _showLandscapeLyrics : null,
           ),
           _ => BrowsePage(
             app,

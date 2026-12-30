@@ -70,8 +70,6 @@
 	<string>使用语音输入或实时通话时，Pipo 需要访问麦克风。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>将你说的话识别成文字，交给音乐助手。</string>
-	<key>NSAppleMusicUsageDescription</key>
-	<string>连接 Apple Music 后，用你的音乐订阅播放所选歌曲。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

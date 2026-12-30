@@ -11,6 +11,34 @@ const _phoneOverlayStyle = SystemUiOverlayStyle(
 
 const _phoneSystemUi = MethodChannel('app.pipo.flutter/system_ui');
 
+// The previous player route can finish disposing after its replacement.
+// Only the page currently showing landscape lyrics may release the screen.
+Object? _landscapeLyricsOwner;
+
+void _showLandscapeLyrics(Object owner, bool visible) {
+  if (visible) {
+    if (identical(_landscapeLyricsOwner, owner)) return;
+    _landscapeLyricsOwner = owner;
+  } else {
+    if (!identical(_landscapeLyricsOwner, owner)) return;
+    _landscapeLyricsOwner = null;
+  }
+  unawaited(_syncLyricsScreen());
+}
+
+Future<void> _syncLyricsScreen() async {
+  final awake =
+      _landscapeLyricsOwner != null &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  try {
+    await _phoneSystemUi.invokeMethod<void>('setKeepScreenOn', awake);
+  } on MissingPluginException {
+    // The audio engine may outlive the Activity. Reapply on resume.
+  } on PlatformException catch (error) {
+    debugPrint('Pipo lyrics screen: ${error.code}');
+  }
+}
+
 Future<void> _setPhoneStatusBar(bool hidden) async {
   try {
     if (Platform.isAndroid) {

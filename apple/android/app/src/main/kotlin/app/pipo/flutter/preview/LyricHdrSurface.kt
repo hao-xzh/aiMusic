@@ -94,7 +94,7 @@ private data class Placement(
 
 private class Layer(var placement: Placement) {
     val masks = mutableMapOf<Int, Bitmap>()
-    var rows = emptyList<Fields>()
+    var rows = DoubleArray(0)
     var generation = 0
 }
 
@@ -212,7 +212,8 @@ internal class LyricHdrSurface(
             detachInk()
             return true
         }
-        if (ink == null) {
+        val attaching = ink == null
+        if (attaching) {
             ink = try {
                 SweepInk()
             } catch (_: RuntimeException) {
@@ -222,7 +223,11 @@ internal class LyricHdrSurface(
             // ViewGroupOverlay shares Flutter's content origin and never receives touch or focus.
             view.overlay.add(this)
         }
-        layout(0, 0, view.width, view.height)
+        if (attaching || isLayoutRequested || left != 0 || top != 0 ||
+            right != view.width || bottom != view.height
+        ) {
+            layout(0, 0, view.width, view.height)
+        }
         return true
     }
 
@@ -249,11 +254,12 @@ internal class LyricHdrSurface(
     }
 
     private fun submit(id: Int, layer: Layer, args: Fields, result: MethodChannel.Result) {
+        val rows = args["glyphs"] as? DoubleArray ?: return result.success(false)
         val generation = ++layer.generation
         if (args["reset"] == true) layer.masks.clear()
         // Existing atlas pieces keep following the current frame while a new band decodes.
         // onDraw skips just the keys that haven't arrived yet.
-        layer.rows = args.list("glyphs").filterIsInstance<Fields>()
+        layer.rows = rows
         invalidate()
         val uploads = args.list("masks")
         if (uploads.isEmpty()) return result.success(true)
@@ -296,21 +302,7 @@ internal class LyricHdrSurface(
             canvas.clipRect(0f, 0f, frame.width(), frame.height())
             for (hole in placement.exclude) canvas.clipOutRect(hole)
             placement.discClip?.let { canvas.clipOutPath(it) }
-            for (row in layer.rows) {
-                val key = (row["key"] as? Number)?.toInt() ?: continue
-                val mask = layer.masks[key] ?: continue
-                val bounds = rect(row["bounds"]) ?: continue
-                val opacity = row.number("opacity", 1f).coerceIn(0f, 1f)
-                for (box in row.list("completed")) {
-                    val clip = rect(box) ?: continue
-                    brush.draw(canvas, placement, mask, bounds, opacity, clip, null)
-                }
-                for (entry in row.list("sweeps")) {
-                    val sweep = entry as? Fields ?: continue
-                    val clip = rect(sweep["rect"]) ?: continue
-                    brush.draw(canvas, placement, mask, bounds, opacity, clip, sweep)
-                }
-            }
+            brush.drawRows(canvas, layer)
             canvas.restoreToCount(saved)
         }
     }
@@ -323,6 +315,8 @@ private class SweepInk {
     private val texture = Paint(Paint.FILTER_BITMAP_FLAG)
     private val maskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { blendMode = BlendMode.DST_IN }
     private val fadePaint = Paint().apply { blendMode = BlendMode.DST_IN }
+    private val bounds = RectF()
+    private val clip = RectF()
     private val destination = RectF()
     private val solid = Rect(0, 0, 1, 1)
     private val matrix = Matrix()
@@ -331,36 +325,76 @@ private class SweepInk {
         IntArray(65) { ((1f - smooth((it / 64f - .22f) / .78f)) * 255f).roundToInt() shl 24 },
         null, Shader.TileMode.CLAMP,
     )
-    private var tint = Color.WHITE
     private val normalGain = gainmap(1.30f)
     private val sustainedGain = gainmap(1.72f)
-    private var normal = strip(tint, normalGain)
-    private var sustained = strip(tint, sustainedGain)
+    private class Strips(val tint: Int, val normal: Bitmap, val sustained: Bitmap)
+    private var active = strips(Color.WHITE, normalGain, sustainedGain)
+    private var previous: Strips? = null
 
-    fun draw(
-        canvas: Canvas, placement: Placement, mask: Bitmap, bounds: RectF,
-        opacity: Float, clip: RectF, sweep: Fields?,
+    private fun DoubleArray.number(index: Int, default: Float = 0f): Float {
+        val value = this[index].toFloat()
+        return if (value.isFinite()) value else default
+    }
+
+    private fun DoubleArray.box(index: Int, out: RectF): Boolean {
+        val x = this[index].toFloat()
+        val y = this[index + 1].toFloat()
+        out.set(x, y, x + this[index + 2].toFloat(), y + this[index + 3].toFloat())
+        return !out.isEmpty
+    }
+
+    // _AndroidLyricFrame sends key, xywh, opacity, completed count, sweep count,
+    // then completed rects and sweeps (xywh, edge, feather, rtl, emphasis, rgb).
+    fun drawRows(canvas: Canvas, layer: Layer) {
+        val rows = layer.rows
+        var next = 0
+        while (next <= rows.size - HEADER) {
+            val row = next
+            val completed = rows[row + 6].toInt()
+            val sweeps = rows[row + 7].toInt()
+            var index = row + HEADER
+            if (completed < 0 || completed > (rows.size - index) / BOX) return
+            val firstSweep = index + completed * BOX
+            if (sweeps < 0 || sweeps > (rows.size - firstSweep) / SWEEP) return
+            next = firstSweep + sweeps * SWEEP
+            val mask = layer.masks[rows[row].toInt()] ?: continue
+            if (!rows.box(row + 1, bounds)) continue
+            val opacity = rows.number(row + 5, 1f).coerceIn(0f, 1f)
+            while (index < firstSweep) {
+                if (rows.box(index, clip)) draw(canvas, layer.placement, mask, opacity, rows, -1)
+                index += BOX
+            }
+            while (index < next) {
+                if (rows.box(index, clip)) draw(canvas, layer.placement, mask, opacity, rows, index + BOX)
+                index += SWEEP
+            }
+        }
+    }
+
+    private fun draw(
+        canvas: Canvas, placement: Placement, mask: Bitmap, opacity: Float,
+        rows: DoubleArray, sweep: Int,
     ) {
         if (!clip.intersect(bounds) || opacity * 255f < .5f) return
-        val rtl = sweep?.get("rtl") == true
-        val x = sweep?.number("edge") ?: clip.right
+        val rtl = sweep >= 0 && rows[sweep + 2] != 0.0
+        val x = if (sweep >= 0) rows.number(sweep) else clip.right
         val edge = if (rtl) clip.left + clip.right - x else x
-        val feather = sweep?.number("feather") ?: 0f
+        val feather = if (sweep >= 0) rows.number(sweep + 1) else 0f
         val start = edge - feather
         val end = edge + feather
         if (end <= clip.left) return
         val ramp = start < clip.right && end > start
-        val emphasis = sweep?.number("emphasis")?.coerceIn(0f, 1f) ?: 0f
+        val emphasis = if (sweep >= 0) rows.number(sweep + 3).coerceIn(0f, 1f) else 0f
         if (ramp) {
-            val rgb = sweep?.list("tint")
-            val color = if (rgb?.size == 3) {
-                fun component(i: Int) = (rgb[i] as Number).toFloat().coerceIn(0f, 1f)
-                Color.rgb(component(0), component(1), component(2))
-            } else Color.WHITE
-            if (color != tint) {
-                tint = color
-                normal = strip(tint, normalGain)
-                sustained = strip(tint, sustainedGain)
+            fun component(i: Int) = rows[sweep + 4 + i].toFloat().coerceIn(0f, 1f)
+            val color = Color.rgb(component(0), component(1), component(2))
+            if (color != active.tint) {
+                // A pair of simultaneous voices can alternate their exact
+                // tints every frame. Retain just the two most recent pairs.
+                val other = previous
+                previous = active
+                active = if (other != null && other.tint == color) other
+                    else strips(color, normalGain, sustainedGain)
             }
         }
 
@@ -400,14 +434,17 @@ private class SweepInk {
 
     private fun coat(canvas: Canvas, source: Rect?, emphasis: Float) {
         texture.alpha = 255
-        canvas.drawBitmap(normal, source, destination, texture)
+        canvas.drawBitmap(active.normal, source, destination, texture)
         if (emphasis > 0f) {
             texture.alpha = (emphasis * 255f).roundToInt()
-            canvas.drawBitmap(sustained, source, destination, texture)
+            canvas.drawBitmap(active.sustained, source, destination, texture)
         }
     }
 
     private companion object {
+        const val HEADER = 8
+        const val BOX = 4
+        const val SWEEP = 11
         const val LEADING = 4
         const val SAMPLES = 256
         const val OFFSET = LEADING * SAMPLES
@@ -440,7 +477,7 @@ private class SweepInk {
             }
         }
 
-        fun strip(tint: Int, gainmap: Gainmap): Bitmap {
+        fun strips(tint: Int, normal: Gainmap, sustained: Gainmap): Strips {
             val pixels = IntArray(WIDTH) { Color.WHITE }
             for (i in OFFSET until WIDTH) {
                 val x = (i - OFFSET).toFloat() / (SAMPLES - 1)
@@ -453,9 +490,11 @@ private class SweepInk {
                 fun mix(channel: Int) = (255f - strength * (255 - channel)).roundToInt()
                 pixels[i] = Color.rgb(mix(Color.red(tint)), mix(Color.green(tint)), mix(Color.blue(tint)))
             }
-            return Bitmap.createBitmap(pixels, WIDTH, 1, Bitmap.Config.ARGB_8888).apply {
-                this.gainmap = gainmap
-            }
+            fun strip(light: Gainmap) =
+                Bitmap.createBitmap(pixels, WIDTH, 1, Bitmap.Config.ARGB_8888).apply {
+                    gainmap = light
+                }
+            return Strips(tint, strip(normal), strip(sustained))
         }
     }
 }

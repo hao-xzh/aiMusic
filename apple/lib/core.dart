@@ -169,7 +169,32 @@ const flipCurve = Cubic(.32, .72, 0, 1), closeCurve = Cubic(.6, .04, .22, 1);
 // 4x export of desktop_record.svg for ImageProvider / platform decoders.
 const defaultCover = 'assets/desktop_record.png';
 typedef Json = Map<String, dynamic>;
-typedef ResolvedAudio = ({String url, bool dolby, String? fileType});
+typedef ResolvedAudio = ({
+  String url,
+  bool dolby,
+  String? fileType,
+  bool trial,
+});
+
+// The provider replied for this song, but supplied no usable stream.
+// Connection, login and decoding failures keep their normal error handling.
+class SongUnavailable extends StateError {
+  SongUnavailable(super.message);
+}
+
+bool isTrialAudio(Json data) =>
+    data['freeTrialInfo'] != null ||
+    data['isTrial'] == true ||
+    data['trial'] == true;
+
+// Old queues and conversations can still contain retired catalogue IDs.
+// File, cloud and locally rendered entries have their own provider names.
+bool supportsMusicSource(String provider) => !const {
+  'apple',
+  'applemusic',
+  'apple_music',
+  'apple-music',
+}.contains(provider.toLowerCase());
 
 @immutable
 class Track {
@@ -216,6 +241,76 @@ class Track {
     'url': url,
     'extra': extra,
   };
+}
+
+final _songSeparators = RegExp(r'[\s\p{P}]', unicode: true);
+final _songSignatures = Expando<String>();
+
+String normalizedSongField(String value) =>
+    value.toLowerCase().replaceAll(_songSeparators, '');
+
+String recordingSignature(Track track) => _songSignatures[track] ??=
+    '${normalizedSongField(track.title)}|${normalizedSongField(track.artist)}';
+
+bool sameMusicRecording(Track left, Track right) {
+  if (left.key == right.key) return true;
+  if (left.title.isEmpty ||
+      right.title.isEmpty ||
+      left.artist.isEmpty ||
+      right.artist.isEmpty) {
+    return false;
+  }
+  if (recordingSignature(left) != recordingSignature(right)) return false;
+  if (left.durationMs <= 0 || right.durationMs <= 0) {
+    return left.album.isNotEmpty &&
+        normalizedSongField(left.album) == normalizedSongField(right.album);
+  }
+  return (left.durationMs - right.durationMs).abs() < 2400;
+}
+
+// Stable partition after eligibility and taste ranking. The order within
+// each provider stays intact, including the AI's choices and batch rotation.
+Iterable<Track> preferMusicSource(
+  Iterable<Track> ranked,
+  String? preferred,
+) sync* {
+  if (preferred == null) {
+    yield* ranked;
+    return;
+  }
+  final fallback = <Track>[];
+  for (final track in ranked) {
+    if (track.provider == preferred) {
+      yield track;
+    } else {
+      fallback.add(track);
+    }
+  }
+  yield* fallback;
+}
+
+Iterable<Track> uniqueMusicRecordings(
+  Iterable<Track> tracks, {
+  Iterable<Track> excluding = const [],
+}) sync* {
+  final keys = <String>{};
+  final recordings = <String, List<Track>>{};
+  bool keep(Track track) {
+    if (!keys.add(track.key)) return false;
+    if (track.title.isNotEmpty && track.artist.isNotEmpty) {
+      final group = recordings[recordingSignature(track)] ??= [];
+      if (group.any((other) => sameMusicRecording(other, track))) return false;
+      group.add(track);
+    }
+    return true;
+  }
+
+  for (final track in excluding) {
+    keep(track);
+  }
+  for (final track in tracks) {
+    if (keep(track)) yield track;
+  }
 }
 
 @immutable
@@ -348,6 +443,7 @@ abstract class Pipo extends ChangeNotifier {
   List<Track> get library;
   Future<void> refresh();
   List<String> get orderedSearchSources;
+  String? get preferredRecommendationSource;
   Future<List<Track>?> cachedTracks(Playlist playlist);
   Future<List<Track>> search(String query, {String? provider, int offset = 0});
   Future<List<Track>> tracks(Playlist playlist, {bool refresh = false});
@@ -371,6 +467,8 @@ abstract class Pipo extends ChangeNotifier {
   int get index;
   Track? get current =>
       index >= 0 && index < queue.length ? queue[index] : null;
+  // Artwork enrichment belongs to the player, never to a saved queue or history.
+  Track? get artworkTrack => current;
   bool get playing;
   bool get loading;
   int get positionMs;
@@ -417,8 +515,8 @@ abstract class Pipo extends ChangeNotifier {
   void clearQueue();
   int get lyricVersion;
   Future<Json> lyrics(Track track);
-  Future<ResolvedAudio> resolve(Track track);
-  Future<Json> studio(Json args);
+  Future<ResolvedAudio> resolve(Track track, {bool allowTrial = false});
+  Future<Json> playSavedMixtape(Json args);
   void report(String? message);
 }
 
@@ -503,15 +601,70 @@ class _MusicCover extends ImageProvider<Uri> {
   static final _pending = <Uri, Future<Uint8List>>{};
   // Different decode widths have separate Flutter image cache keys. Retain a
   // short, byte-bounded window of compressed public artwork between them.
-  static final _recent = <Uri, Uint8List>{};
+  static final _recent = <Uri, ({Uint8List bytes, DateTime? until})>{};
   static int _retained = 0;
-  static const _budget = 12 * 1024 * 1024;
+  static const _desktopBudget = 12 * 1024 * 1024;
+  static const _phoneBudget = 4 * 1024 * 1024;
+  static const _phoneWindow = Duration(seconds: 3);
+
+  // Cover the case, shuttle and landing decodes without retaining signed
+  // links or extending the freshness of a time-limited response.
+  static DateTime? _phoneExpiry(Uri key, http.Response response) {
+    if (!isPhoneDevice ||
+        key.hasQuery ||
+        key.userInfo.isNotEmpty ||
+        response.statusCode != HttpStatus.ok) {
+      return null;
+    }
+    final headers = response.headers;
+    final control = headers[HttpHeaders.cacheControlHeader] ?? '';
+    final now = DateTime.now();
+    final until = now.add(_phoneWindow);
+    int? maxAge;
+    for (final directive in control.toLowerCase().split(',')) {
+      final parts = directive.split('=');
+      switch (parts.first.trim()) {
+        case 'no-store':
+        case 'no-cache':
+        case 'private':
+          return null;
+        case 'max-age':
+          maxAge = int.tryParse(parts.last.trim());
+          final age = int.tryParse(headers[HttpHeaders.ageHeader] ?? '0');
+          if (maxAge == null ||
+              age == null ||
+              maxAge - age < _phoneWindow.inSeconds) {
+            return null;
+          }
+      }
+    }
+    try {
+      final expires = headers[HttpHeaders.expiresHeader];
+      if (expires != null && HttpDate.parse(expires).isBefore(until)) {
+        return null;
+      }
+      final date = headers[HttpHeaders.dateHeader];
+      if (maxAge != null &&
+          date != null &&
+          until.difference(HttpDate.parse(date)).inSeconds >= maxAge) {
+        return null;
+      }
+    } catch (_) {
+      // An invalid freshness header should never prevent the image decoding.
+      return null;
+    }
+    return until;
+  }
 
   Future<Uint8List> _bytes(Uri key) async {
     final cached = _recent.remove(key);
     if (cached != null) {
-      _recent[key] = cached;
-      return cached;
+      final until = cached.until;
+      if (until == null || DateTime.now().isBefore(until)) {
+        _recent[key] = cached;
+        return cached.bytes;
+      }
+      _retained -= cached.bytes.length;
     }
     // A timed-out read must relinquish its connection too. Otherwise a few
     // stalled thumbnails can occupy every connection for the current cover.
@@ -535,11 +688,14 @@ class _MusicCover extends ImageProvider<Uri> {
       throw http.ClientException('Cover HTTP ${response.statusCode}', key);
     }
     final bytes = response.bodyBytes;
-    if (isDesktop && bytes.isNotEmpty && bytes.length <= _budget ~/ 3) {
-      while (_recent.length >= 128 || _retained + bytes.length > _budget) {
-        _retained -= _recent.remove(_recent.keys.first)!.length;
+    final budget = isDesktop ? _desktopBudget : _phoneBudget;
+    if (bytes.isNotEmpty && bytes.length <= budget ~/ 3) {
+      final until = isDesktop ? null : _phoneExpiry(key, response);
+      if (!isDesktop && until == null) return bytes;
+      while (_recent.length >= 128 || _retained + bytes.length > budget) {
+        _retained -= _recent.remove(_recent.keys.first)!.bytes.length;
       }
-      _recent[key] = bytes;
+      _recent[key] = (bytes: bytes, until: until);
       _retained += bytes.length;
     }
     return bytes;
@@ -563,7 +719,9 @@ class _MusicCover extends ImageProvider<Uri> {
     try {
       return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
     } catch (_) {
-      _retained -= _recent.remove(key)?.length ?? 0;
+      if (identical(_recent[key]?.bytes, bytes)) {
+        _retained -= _recent.remove(key)!.bytes.length;
+      }
       rethrow;
     }
   }

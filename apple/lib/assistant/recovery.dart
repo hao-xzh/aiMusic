@@ -8,6 +8,13 @@ class _AgentTask {
       _string(data['text']),
       _storedObjects(data['prompt']),
     );
+    final system = task.prompt.firstOrNull;
+    if (system != null && system['role'] == 'system') {
+      final prompt = _string(system['content']);
+      if (!prompt.contains(_queuePrompt)) {
+        system['content'] = '$prompt\n$_queuePrompt';
+      }
+    }
     task.round = data['round'] is int ? (data['round'] as int).clamp(0, 12) : 0;
     task.stage = _storedObjects(data['stage']);
     task.results = _storedObjects(
@@ -45,6 +52,14 @@ class _AgentTask {
   bool inFlight = false;
   bool readOnly = false;
   bool interruptedEffect = false;
+
+  bool get containsProduction =>
+      mixes.isNotEmpty ||
+      steps.any((step) => _savedProductionSteps.containsKey(step.name)) ||
+      stage.any(
+        (call) =>
+            _savedProductionSteps.containsKey(_json(call['function'])['name']),
+      );
 
   Json toJson() => {
     'text': text,
@@ -98,7 +113,7 @@ class _AgentTask {
                 'tool_call_id': reference,
                 'read_tool': 'get_tool_result',
               },
-              for (final key in ['tracks', 'memories', 'stems', 'pairs'])
+              for (final key in ['tracks', 'memories'])
                 if (result[key] is List)
                   key: (result[key] as List).take(6).toList(),
             }),
@@ -130,38 +145,15 @@ bool _isEffect(String name, Json args) {
   return switch (name) {
     'playback_tool' => args['operation'] != 'state',
     'taste_memory' => args['operation'] != 'search',
-    'studio_tool' => _studioEffect(args),
     'commit_queue' ||
     'skip_current' ||
     'like_current' ||
     'like_track' ||
     'retry_favorite' ||
     'modify_playlist_current' ||
-    'create_playlist_from_tracks' ||
-    'prepare_mixtape_audio' ||
-    'open_mixtape_workbench' ||
-    'try_mixtape_transition' ||
-    'publish_mixtape_workbench' ||
-    'deliver_studio_mixtape' ||
-    'play_studio_mixtape' => true,
+    'create_playlist_from_tracks' => true,
     _ => false,
   };
-}
-
-bool _usesStudioProject(Json args) {
-  final tool = _string(args['tool']);
-  return _StudioProjects.directTools.contains(tool) ||
-      (_string(args['project_id']).isNotEmpty &&
-          _StudioProjects.jobTools.contains(tool));
-}
-
-bool _studioEffect(Json args) {
-  final tool = _string(args['tool']);
-  if (_usesStudioProject(args)) {
-    return !_StudioProjects.readTools.contains(tool) &&
-        !(tool == 'open_project' && _string(args['project_id']).isNotEmpty);
-  }
-  return !['list_models', 'analyze_audio'].contains(tool);
 }
 
 String _effectKey(String name, Json args) =>

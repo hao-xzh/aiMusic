@@ -9,12 +9,17 @@ import 'package:flutter/services.dart';
 
 import 'core.dart' show PhoneViewport, phoneLayout, phoneViewportOf;
 
+part 'player/backdrop.dart';
+
 const _hdrChannel = MethodChannel('pipo/hdr');
 
 bool get _appleHdr =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS);
+
+bool get _androidHdr =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
 // The tablet renderer can highlight an untimed line on an EDR surface.
 bool get supportsStaticLyricHdr => _appleHdr;
@@ -301,6 +306,60 @@ class PipoHdrLyricSweep {
   };
 }
 
+// Android's StandardMessageCodec sends this as one DoubleArray. Keep the
+// original doubles until LyricHdrSurface converts them to Canvas coordinates.
+class _AndroidLyricFrame {
+  _AndroidLyricFrame(List<PipoHdrLyricGlyph> frame)
+    : _values = Float64List(_size(frame));
+
+  final Float64List _values;
+  int _offset = 0;
+
+  // Header: key, bounds (xywh), opacity, completed count, sweep count.
+  // Then completed rects, then sweeps (xywh, edge, feather, rtl, emphasis, rgb).
+  static int _size(List<PipoHdrLyricGlyph> frame) {
+    var size = 0;
+    for (final glyph in frame) {
+      size += 8 + 4 * glyph.completed.length + 11 * glyph.sweeps.length;
+    }
+    return size;
+  }
+
+  void _box(Rect rect) {
+    _values[_offset++] = rect.left;
+    _values[_offset++] = rect.top;
+    _values[_offset++] = rect.width;
+    _values[_offset++] = rect.height;
+  }
+
+  void add(int key, PipoHdrLyricGlyph glyph) {
+    // Match Number.toInt() on the Android mask upload.
+    _values[_offset++] = key.toSigned(32).toDouble();
+    _box(glyph.bounds);
+    _values[_offset++] = glyph.opacity;
+    _values[_offset++] = glyph.completed.length.toDouble();
+    _values[_offset++] = glyph.sweeps.length.toDouble();
+    for (final rect in glyph.completed) {
+      _box(rect);
+    }
+    for (final sweep in glyph.sweeps) {
+      _box(sweep.rect);
+      _values[_offset++] = sweep.edge;
+      _values[_offset++] = sweep.feather;
+      _values[_offset++] = sweep.rtl ? 1 : 0;
+      _values[_offset++] = sweep.emphasis;
+      _values[_offset++] = sweep.tint.r;
+      _values[_offset++] = sweep.tint.g;
+      _values[_offset++] = sweep.tint.b;
+    }
+  }
+
+  // A failed or unavailable atlas can leave unused capacity at the end.
+  Float64List get data => _offset == _values.length
+      ? _values
+      : Float64List.sublistView(_values, 0, _offset);
+}
+
 class PipoHdrLyricsController extends ChangeNotifier {
   static const _maxMasks = 48;
   final _keys = <Object, int>{};
@@ -326,7 +385,12 @@ class PipoHdrLyricsController extends ChangeNotifier {
     _scheduled = false;
     _sending = false;
     if (previous != null && lease == null) {
-      unawaited(previous.call('lyrics', {'reset': true, 'glyphs': const []}));
+      unawaited(
+        previous.call('lyrics', {
+          'reset': true,
+          'glyphs': _androidHdr ? Float64List(0) : const [],
+        }),
+      );
     }
     _last = const [];
     _pending = null;
@@ -459,8 +523,9 @@ class PipoHdrLyricsController extends ChangeNotifier {
           }
         }
         Map<Object, int>? uploading;
-        final uploads = <Map<String, Object>>[];
-        final rows = <Map<String, Object>>[];
+        List<Map<String, Object>>? uploads;
+        final packed = _androidHdr ? _AndroidLyricFrame(frame) : null;
+        final rows = packed == null ? <Map<String, Object>>[] : null;
         for (final glyph in frame) {
           if (!atlases.containsKey(glyph.id) ||
               glyph.bounds.isEmpty ||
@@ -471,9 +536,13 @@ class PipoHdrLyricsController extends ChangeNotifier {
           if (key == null) {
             key = _nextKey++;
             (uploading ??= {})[glyph.id] = key;
-            uploads.add({'key': key, 'bytes': prepared[glyph.id]!});
+            (uploads ??= []).add({'key': key, 'bytes': prepared[glyph.id]!});
           }
-          rows.add({
+          if (packed != null) {
+            packed.add(key, glyph);
+            continue;
+          }
+          rows!.add({
             'key': key,
             'bounds': _rect(glyph.bounds),
             if (glyph.opacity != 1) 'opacity': glyph.opacity,
@@ -484,9 +553,9 @@ class PipoHdrLyricsController extends ChangeNotifier {
           });
         }
         final sent = await lease.call('lyrics', {
-          'glyphs': rows,
+          'glyphs': packed?.data ?? rows!,
           if (reset) 'reset': true,
-          if (uploads.isNotEmpty) 'masks': uploads,
+          'masks': ?uploads,
         });
         if (!current()) return;
         if (sent == true) {
@@ -518,8 +587,8 @@ class PipoHdrLyricsController extends ChangeNotifier {
   }
 }
 
-/// The player sends one sleeve sample per change. The compositor presents the
-/// SDR texture within Flutter and only extends the unused edges on EDR screens.
+/// All players use the same moving sleeve. Where available the Metal
+/// compositor also extends the unused edges on EDR screens.
 class PipoHdrBackdrop extends StatefulWidget {
   const PipoHdrBackdrop({
     super.key,
@@ -548,17 +617,23 @@ class PipoHdrBackdrop extends StatefulWidget {
 
 class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
     with WidgetsBindingObserver {
-  final _lease = _HdrLease();
+  // Only the macOS host registers a backdrop texture. The Flutter renderer
+  // also takes over if that texture could not be created.
+  _HdrLease? _metal = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS
+      ? _HdrLease()
+      : null;
   int? _texture;
   Object? _settings;
   ByteData? _uploaded;
   bool _inView = false, _reduce = false;
   int _revision = 0;
 
+  bool get _active => widget.active && _inView;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
+    if (_metal != null) WidgetsBinding.instance.addObserver(this);
   }
 
   @override
@@ -583,13 +658,9 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
   }
 
   Future<void> _sync() async {
-    if (!_appleHdr) return;
-    final life = WidgetsBinding.instance.lifecycleState;
-    final active =
-        widget.active &&
-        _inView &&
-        life != AppLifecycleState.hidden &&
-        life != AppLifecycleState.paused;
+    final metal = _metal;
+    if (metal == null) return;
+    final active = _active && _backdropForeground;
     final pixels = widget.pixels;
     final size = widget.viewport;
     final safe = widget.clearance;
@@ -600,7 +671,7 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
     final revision = ++_revision;
     final send = !identical(pixels, _uploaded);
     _uploaded = pixels;
-    final id = await _lease.call('backdrop', {
+    final id = await metal.call('backdrop', {
       'size': [size.width, size.height],
       'safe': [safe.dx, safe.dy],
       'tint': [tone.r, tone.g, tone.b],
@@ -617,27 +688,36 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
       },
     });
     if (!mounted || revision != _revision) return;
-    if (id is! int) _uploaded = null;
-    final texture = id is int ? id : null;
-    if (_texture != texture) setState(() => _texture = texture);
+    if (id is! int) {
+      WidgetsBinding.instance.removeObserver(this);
+      metal.end();
+      setState(() => _metal = null);
+    } else if (_texture != id) {
+      setState(() => _texture = id);
+    }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    if (_appleHdr) _lease.end();
+    if (_metal != null) WidgetsBinding.instance.removeObserver(this);
+    _metal?.end();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedSwitcher(
-    duration: _reduce ? Duration.zero : const Duration(milliseconds: 320),
-    layoutBuilder: (current, outgoing) =>
-        Stack(fit: StackFit.expand, children: [...outgoing, ?current]),
-    child: _texture == null
-        ? widget.fallback
-        : Texture(textureId: _texture!, filterQuality: FilterQuality.low),
-  );
+  Widget build(BuildContext context) {
+    if (_metal == null) {
+      return _AlbumBackdrop(source: widget, active: _active, reduce: _reduce);
+    }
+    return AnimatedSwitcher(
+      duration: _reduce ? Duration.zero : const Duration(milliseconds: 320),
+      layoutBuilder: (current, outgoing) =>
+          Stack(fit: StackFit.expand, children: [...outgoing, ?current]),
+      child: _texture == null
+          ? widget.fallback
+          : Texture(textureId: _texture!, filterQuality: FilterQuality.low),
+    );
+  }
 }
 
 class _HdrLease {
@@ -711,10 +791,7 @@ class _HdrAnchorState extends State<_HdrAnchor> with WidgetsBindingObserver {
   bool _metricsScheduled = false;
   PhoneViewport? _phoneViewport;
 
-  bool get _androidLyrics =>
-      !kIsWeb &&
-      defaultTargetPlatform == TargetPlatform.android &&
-      widget.mode == 'lyrics';
+  bool get _androidLyrics => _androidHdr && widget.mode == 'lyrics';
 
   bool get _active =>
       widget.active && _foreground && _visible && (_appleHdr || _androidLyrics);

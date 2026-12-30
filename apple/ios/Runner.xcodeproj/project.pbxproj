@@ -502,7 +502,6 @@
 					"-lresolv",
 					"-Wl,-framework,CoreFoundation",
 					"-Wl,-framework,Security",
-					"-Wl,-u,_OrtGetApiBase",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.pipo.flutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -699,7 +698,6 @@
 					"-lresolv",
 					"-Wl,-framework,CoreFoundation",
 					"-Wl,-framework,Security",
-					"-Wl,-u,_OrtGetApiBase",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.pipo.flutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -736,7 +734,6 @@
 					"-lresolv",
 					"-Wl,-framework,CoreFoundation",
 					"-Wl,-framework,Security",
-					"-Wl,-u,_OrtGetApiBase",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.pipo.flutter;
 				PRODUCT_NAME = "$(TARGET_NAME)";

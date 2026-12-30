@@ -8,13 +8,13 @@
 | --- | --- | --- |
 | Inter Display | 界面字体，包含 SemiBold 和 Bold 两种字重 | [Inter](https://github.com/rsms/inter) · [SIL Open Font License 1.1](assets/licenses/inter_ofl.txt) |
 | Lucide | 界面图标与矢量路径 | [Lucide](https://github.com/lucide-icons/lucide) · [ISC 与适用的 MIT 声明](assets/licenses/lucide-license.txt) |
-| Open-Unmix UMX-HQ | 本地分离人声、鼓、贝斯和其他伴奏。仓库提供四个转换并量化的 ONNX 模型 | [UMX-HQ 模型记录](https://zenodo.org/records/3370489) · [上游项目](https://github.com/sigsep/open-unmix-pytorch) · [MIT](assets/licenses/open-unmix-license.txt) |
+| Open-Unmix UMX-HQ | 仓库保留四个转换并量化的 ONNX 模型，Flutter 安装包不含这些模型 | [UMX-HQ 模型记录](https://zenodo.org/records/3370489) · [上游项目](https://github.com/sigsep/open-unmix-pytorch) · [MIT](assets/licenses/open-unmix-license.txt) |
 
 ## 构建时取得的依赖
 
 Flutter、Dart、CocoaPods 和 Rust 依赖的具体版本分别见 [pubspec.lock](pubspec.lock)、[Podfile.lock](macos/Podfile.lock) 和 [Cargo.lock](native/Cargo.lock)。源码许可不改变第三方组件的使用条件。分发编译产物前，请按实际链接的版本检查并随附所需声明、许可和对应源码。
 
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime) 负责本地模型推理，适用 [MIT 许可](assets/licenses/onnxruntime-license.txt)。
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) 仅保留原有许可记录，Flutter 客户端已移除运行库。原版本适用 [MIT 许可](assets/licenses/onnxruntime-license.txt)。
 - 音频变速与变调使用 [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) 和 Signalsmith Linear，见 [Stretch](assets/licenses/signalsmith-stretch.txt)、[Linear](assets/licenses/signalsmith-linear.txt) 及 [Rust 封装](assets/licenses/signalsmith-stretch-rs.txt) 的许可。
 - [Symphonia](https://github.com/pdeljanov/Symphonia) 负责音频解码，适用 [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/)。各组件的源码和版本可按 Cargo.lock 中的包名及版本在 [crates.io](https://crates.io/) 查阅。
 - Flutter SDK、Flutter 插件及其原生组件的许可证随相应依赖提供。可通过 [pub.dev](https://pub.dev/) 查阅插件的来源与许可。

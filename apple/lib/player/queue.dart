@@ -815,18 +815,17 @@ class _QueueListState extends State<_QueueList> {
           actions: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (track.provider != 'apple')
-                _PlayerButton(
-                  liked ? '取消喜欢${track.title}' : '喜欢${track.title}',
-                  _favoriteRequests.contains(track.key)
-                      ? null
-                      : () => unawaited(_favorite(track)),
-                  color: liked ? const Color(0xffff4d67) : Colors.white,
-                  glyph: _Glyph.heart,
-                  filled: liked,
-                  size: 29,
-                  glyphSize: 17,
-                ),
+              _PlayerButton(
+                liked ? '取消喜欢${track.title}' : '喜欢${track.title}',
+                _favoriteRequests.contains(track.key)
+                    ? null
+                    : () => unawaited(_favorite(track)),
+                color: liked ? const Color(0xffff4d67) : Colors.white,
+                glyph: _Glyph.heart,
+                filled: liked,
+                size: 29,
+                glyphSize: 17,
+              ),
               if (position == null)
                 _playButton(app, Colors.white, size: 30, glyphSize: 17)
               else
@@ -929,16 +928,15 @@ class _QueueListState extends State<_QueueList> {
                 ),
               ),
             ),
-            if (track.provider != 'apple')
-              _PlayerButton(
-                liked ? '取消喜欢$title' : '喜欢$title',
-                _favoriteRequests.contains(track.key)
-                    ? null
-                    : () => unawaited(_favorite(track)),
-                glyph: _Glyph.heart,
-                color: liked ? const Color(0xffff4d67) : muted,
-                filled: liked,
-              ),
+            _PlayerButton(
+              liked ? '取消喜欢$title' : '喜欢$title',
+              _favoriteRequests.contains(track.key)
+                  ? null
+                  : () => unawaited(_favorite(track)),
+              glyph: _Glyph.heart,
+              color: liked ? const Color(0xffff4d67) : muted,
+              filled: liked,
+            ),
             if (current)
               _playButton(app, mint)
             else if (position != null)

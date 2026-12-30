@@ -86,7 +86,6 @@ class BrowsePage extends StatelessWidget {
 String _sourceName(String provider) => switch (provider) {
   'netease' => '网易云音乐',
   'qq' => 'QQ 音乐',
-  'apple' => 'Apple Music',
   'local' => '本机',
   _ => provider,
 };
@@ -102,7 +101,6 @@ class _SourceIcon extends StatelessWidget {
     final resource = switch (provider) {
       'netease' => 'netease',
       'qq' => 'qq_music',
-      'apple' => 'apple_music',
       _ => null,
     };
     if (resource == null) {
@@ -354,10 +352,19 @@ class _Notice extends StatelessWidget {
             ),
             child: Text(action!),
           );
-    if (inline) return Row(children: [Flexible(child: message), ?button]);
+    if (inline) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: message),
+          ?button,
+        ],
+      );
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [message, ?button],
       ),
@@ -634,7 +641,9 @@ class _CoverImage extends StatelessWidget {
 }
 
 class _ArtworkTint extends StatefulWidget {
-  const _ArtworkTint(this.url, this.fallback, {
+  const _ArtworkTint(
+    this.url,
+    this.fallback, {
     required this.builder,
     this.retainWhileLoading = false,
   });
@@ -686,6 +695,7 @@ class _ArtworkTintState extends State<_ArtworkTint> {
         setState(() => _sample = null);
       }
     }
+
     _stream = ResizeImage(
       coverProvider(url),
       width: 32,

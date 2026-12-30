@@ -5,7 +5,6 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
@@ -18,7 +17,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import 'apple_music.dart';
 import 'bridge.dart';
 import 'core.dart';
 import 'desktop_artwork.dart';
@@ -36,8 +34,6 @@ part 'assistant/mixtape.dart';
 part 'assistant/playlist_card.dart';
 part 'assistant/recovery.dart';
 part 'assistant/studio_projects.dart';
-part 'assistant/studio_project_render.dart';
-part 'assistant/studio_project_ops.dart';
 part 'assistant/surfaces.dart';
 part 'assistant/tools.dart';
 part 'assistant/voice.dart';
@@ -59,7 +55,6 @@ Future<void> startAssistantServices(Pipo app) async {
   final assistant = _assistant(app);
   assistant._accountChanged();
   unawaited(assistant.resume());
-  unawaited(assistant._studioProjects.resume().catchError((Object _) {}));
   if (app.pref('localMcpEnabled', false)) {
     await assistant.mcp.enable(true);
   }

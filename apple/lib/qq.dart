@@ -26,7 +26,8 @@ part 'qq_phone_login.dart';
 /// Artist, playlist and audio requests use the same typed IDs as QqMusicProvider.
 /// The provider handles user approval. Both entry points share the same account exchange.
 abstract final class Qq {
-  // Keep pagination separate from authorization, playback and lyric requests.
+  // Catalogue pages and recommendation lookups can reuse connections without
+  // consuming the playback, authorization or lyric request slots.
   static final _catalogClient = IOClient(
     io.HttpClient()
       ..maxConnectionsPerHost = 3
@@ -184,13 +185,12 @@ abstract final class Qq {
     int? type,
   }) async {
     final account = type == null ? (auth ?? _session) : null;
-    final catalog =
-        isDesktop &&
-        const {
-          'GetPlaylistByUin',
-          'CgiGetPlaylistFavInfo',
-          'CgiGetDiss',
-        }.contains(method);
+    final catalog = const {
+      'GetPlaylistByUin',
+      'CgiGetPlaylistFavInfo',
+      'CgiGetDiss',
+      'DoSearchForQQMusicMobile',
+    }.contains(method);
     final abort = Completer<void>();
     final req =
         http.AbortableRequest(
@@ -229,7 +229,7 @@ abstract final class Qq {
     }
     if (response.statusCode != 200) throw StateError('暂时无法连接 QQ 音乐');
     final bytes = response.bodyBytes;
-    if (isDesktop && bytes.length >= 32768) {
+    if (bytes.length >= 32768) {
       return compute(_decodeResponse, bytes);
     }
     return _decodeResponse(bytes);
@@ -260,6 +260,7 @@ abstract final class Qq {
               : 'https://y.gtimg.cn/music/photo_new/T002R300x300M000${s['album']['mid']}.jpg',
           extra: {
             'numericId': s['id'],
+            if (isTrialAudio(s)) 'isTrial': true,
             'songType': s['type'] ?? 0,
             'mediaFileId': s['file']?['media_mid'],
           },
@@ -284,9 +285,14 @@ abstract final class Qq {
     return _tracks(result['body']['item_song']);
   }
 
-  static Future<ResolvedAudio> resolve(Track t) async {
+  static Future<ResolvedAudio> resolve(
+    Track t, {
+    bool allowTrial = false,
+  }) async {
     if (_id.isEmpty) throw StateError('请先登录 QQ 音乐');
     final mid = t.extra['mediaFileId'] ?? t.id;
+    ResolvedAudio? preview;
+    var matched = false;
     for (final format in [
       ('F000', '.flac'),
       ('M800', '.mp3'),
@@ -302,17 +308,25 @@ abstract final class Qq {
         'ctx': 0,
       });
       final urls = (response['midurlinfo'] as List?) ?? [];
-      final path = urls.where((r) => r['songmid'] == t.id).firstOrNull?['purl'];
-      if (path is! String || path.isEmpty) continue;
+      final row = urls.where((r) => r['songmid'] == t.id).firstOrNull;
+      if (row is! Json) continue;
+      matched = true;
+      final path = row['purl'];
+      if (path is! String || path.trim().isEmpty) continue;
       final root =
           (response['sip'] as List?)?.whereType<String>().firstOrNull ??
           'https://dl.stream.qqmusic.qq.com/';
-      return (
+      final audio = (
         url: Uri.parse(root).replace(scheme: 'https').resolve(path).toString(),
         dolby: false,
         fileType: format.$2.substring(1),
+        trial: isTrialAudio(row),
       );
+      if (!audio.trial) return audio;
+      if (allowTrial) preview ??= audio;
     }
+    if (preview != null) return preview;
+    if (matched) throw SongUnavailable('QQ 音乐未返回可播放链接');
     throw StateError('QQ 音乐未返回可播放链接');
   }
 
@@ -438,7 +452,10 @@ abstract final class Qq {
     return all.values.toList();
   }
 
-  static Future<List<Track>> tracks(Playlist list) async {
+  static Future<List<Track>> tracks(
+    Playlist list, {
+    bool firstPageOnly = false,
+  }) async {
     final owner = _owner;
     if (!_dirs.containsKey(list.id)) await playlists();
     _checkOwner(owner);
@@ -450,7 +467,7 @@ abstract final class Qq {
         'dirid': _dirs[list.id],
         'tag': true,
         'song_begin': offset,
-        'song_num': 100,
+        'song_num': firstPageOnly ? 24 : 100,
         'userinfo': true,
         'orderlist': true,
         'onlysonglist': false,
@@ -459,6 +476,7 @@ abstract final class Qq {
       _checkOwner(owner);
       final rows = response['songlist'] as List;
       songs.addAll(_tracks(rows));
+      if (firstPageOnly) return songs;
       offset += rows.length;
       final total = int.tryParse("${response['total_song_num']}");
       if (total != null) expected = max(expected, total);

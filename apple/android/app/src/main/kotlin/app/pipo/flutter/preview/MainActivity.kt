@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.view.OrientationEventListener
+import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -24,6 +25,7 @@ import java.util.concurrent.Executors
 class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
     private var systemUi: MethodChannel? = null
+    private var addedKeepScreenOn = false
     private var statusBarHidden: Boolean? = null
     private var previousBarsBehavior: Int? = null
     private var voice: VoiceOutput? = null
@@ -38,17 +40,21 @@ class MainActivity : AudioServiceActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         systemUi = MethodChannel(messenger, "app.pipo.flutter/system_ui").also { channel ->
             channel.setMethodCallHandler { call, result ->
-                if (call.method != "setStatusBarHidden") {
+                if (call.method != "setStatusBarHidden" && call.method != "setKeepScreenOn") {
                     result.notImplemented()
                     return@setMethodCallHandler
                 }
-                val hidden = call.arguments as? Boolean
-                if (hidden == null) {
+                val enabled = call.arguments as? Boolean
+                if (enabled == null) {
                     result.error("invalid_arguments", "Expected a boolean", null)
                     return@setMethodCallHandler
                 }
-                statusBarHidden = hidden
-                applyStatusBar(hidden)
+                if (call.method == "setKeepScreenOn") {
+                    setKeepScreenOn(enabled)
+                } else {
+                    statusBarHidden = enabled
+                    applyStatusBar(enabled)
+                }
                 result.success(null)
             }
         }
@@ -84,9 +90,23 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onPause() {
         resumed = false
+        setKeepScreenOn(false)
         portraitObserver?.disable()
         lyricHdr?.setResumed(false)
         super.onPause()
+    }
+
+    private fun setKeepScreenOn(enabled: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (enabled && resumed) {
+            if ((window.attributes.flags and flag) == 0) {
+                window.addFlags(flag)
+                addedKeepScreenOn = true
+            }
+        } else if (addedKeepScreenOn) {
+            window.clearFlags(flag)
+            addedKeepScreenOn = false
+        }
     }
 
     // The Flutter window is temporarily locked upright. Wait for the phone
@@ -227,6 +247,7 @@ class MainActivity : AudioServiceActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         systemUi?.setMethodCallHandler(null)
         systemUi = null
+        setKeepScreenOn(false)
         if (statusBarHidden == true && !isFinishing && !isDestroyed) applyStatusBar(false)
         statusBarHidden = null
         previousBarsBehavior = null

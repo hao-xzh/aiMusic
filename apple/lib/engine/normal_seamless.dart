@@ -34,6 +34,7 @@ class _NormalTransition {
   final _Segment active, next;
   final int owner, revision;
   bool busy = false;
+  bool canUseStructure = true;
   int nextCheck = 0;
   int attempts = 0;
   int warmups = 0, nextWarmup = 0;
@@ -48,6 +49,8 @@ extension _NormalSeamless on PlaybackEngine {
             ? active.nativeSource == null || active.queueCut != null
             : _pcm == null) ||
         active.bridge != null ||
+        active.input.trial ||
+        next.input.trial ||
         active.input.dolby ||
         next.input.dolby ||
         active.entry.track.key == next.entry.track.key ||
@@ -194,9 +197,16 @@ extension _NormalSeamless on PlaybackEngine {
         final request = 'pipo-normal-${DateTime.now().microsecondsSinceEpoch}';
         _renderRequest = request;
         try {
+          job.canUseStructure = true;
           final tracks = await Future.wait([
-            _normalTrack(outgoing, durationMs, request, 'a'),
-            _normalTrack(incoming, incoming.track.durationMs, request, 'b'),
+            _normalTrack(job, outgoing, durationMs, request, 'a'),
+            _normalTrack(
+              job,
+              incoming,
+              incoming.track.durationMs,
+              request,
+              'b',
+            ),
           ]);
           if (!_currentPair(job)) return;
           final plan = _planNormal(
@@ -286,6 +296,7 @@ extension _NormalSeamless on PlaybackEngine {
   }
 
   Future<_NormalTrack> _normalTrack(
+    _NormalTransition job,
     _MediaInput input,
     int duration,
     String request,
@@ -305,16 +316,30 @@ extension _NormalSeamless on PlaybackEngine {
       return null;
     }
 
-    // Bound simultaneous full-file decodes to one per track. Unknown lyrics
-    // cannot pass the structured planner, but the short fade is still valid.
-    final (features, words) = await (
+    // Neither side waits for the other. Once either lyric rules out a
+    // structured plan, the other side needn't decode its whole file for
+    // bars. The natural-fade planner still receives both feature sets.
+    final (features, timing) = await (
       _audioFeatures(input, '$request-$side'),
       lyrics(input.track)
           .timeout(const Duration(seconds: 3))
-          .catchError((Object _) => <String, dynamic>{}),
+          .catchError((Object _) => <String, dynamic>{})
+          .then((words) {
+            final timing = _mixtapeTimedLyrics(words);
+            if (Platform.isAndroid &&
+                !timing.instrumental &&
+                !_normalHasVocalRoom(
+                  timing.spans,
+                  duration,
+                  incoming: side == 'b',
+                )) {
+              job.canUseStructure = false;
+            }
+            return timing;
+          }),
     ).wait;
-    final timing = _mixtapeTimedLyrics(words);
     final needsBars =
+        job.canUseStructure &&
         (timing.instrumental || timing.spans.isNotEmpty) &&
         _renderRequest == request &&
         durationMs - positionMs > 12000;

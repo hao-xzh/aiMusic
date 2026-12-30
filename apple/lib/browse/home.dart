@@ -196,6 +196,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         _focus = null;
         _hero = null;
       }
+      final dismissedKey = _dismissed?.key;
+      final removing =
+          dismissedKey != null && _trackKeys.contains(dismissedKey);
       _trackKeys = next.map((track) => track.key).toSet();
       final count = math.min(_outgoing.length, _tracks.length);
       var changed = 0;
@@ -205,7 +208,9 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       _cascade = _outgoing.length != _tracks.length || changed > 1;
       if (_cases) {
         _previousOrigin = _wallOrigin;
-        if (_cascade && _dismissed == null) _wallOrigin = _step;
+        if (_cascade && (!removing || _trackKeys.contains(dismissedKey))) {
+          _wallOrigin = _step;
+        }
       }
       if (_tracks.isEmpty ||
           _outgoing.isEmpty ||

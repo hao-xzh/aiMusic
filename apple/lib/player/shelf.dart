@@ -674,7 +674,7 @@ class _QueueShelfState extends State<_QueueShelf>
       );
     }
 
-    final cover = _app.current?.cover ?? '';
+    final cover = _app.artworkTrack?.cover ?? '';
     final surface =
         context
             .dependOnInheritedWidgetOfExactType<_AlbumGlassTone>()
@@ -759,6 +759,13 @@ class _QueueShelfState extends State<_QueueShelf>
                   menu: _menu,
                   rushing: catalog,
                   tracks: queue,
+                  // A portrait dock stays interactive while sliding. Defer
+                  // only speculative blur work until the live route settles.
+                  paletteMotion: phone && !full && !phoneLandscape(context)
+                      ? (widget.lift != null
+                            ? kAlwaysDismissedAnimation
+                            : ModalRoute.of(context)?.animation)
+                      : null,
                   focusKey: full ? null : _rackKey,
                   focusHeroTag: full ? (track) => 'mini:${track.key}' : null,
                   surface: surface,

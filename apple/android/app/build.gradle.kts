@@ -42,18 +42,6 @@ flutter {
     source = "../.."
 }
 
-// The package's old prebuilt arm64 binary only supports 4 KiB pages. Keep
-// the same Dart C API and use the runtime already used by Pipo on Android.
-val ort = project(":onnxruntime")
-ort.pluginManager.withPlugin("com.android.library") {
-    ort.extensions.configure<com.android.build.api.dsl.LibraryExtension> {
-        sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<String>())
-    }
-}
-dependencies {
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
-}
-
 // Keep just_audio's player and channel. Adapt only the Java input in this
 // checkout's build directory, never the package shared by other Flutter apps.
 val justAudio = project(":just_audio")

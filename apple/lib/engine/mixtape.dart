@@ -57,14 +57,6 @@ class _MixtapeTake {
 
   bool matches(Track a, Track b) => _matches(from, a) && _matches(to, b);
 
-  static Json trackVersion(Track track) => {
-    'key': track.key,
-    'durationMs': track.durationMs,
-    'recordingId': track.extra['recordingId'],
-    'versionKey': track.extra['versionKey'],
-    if (track.provider == 'local') 'source': track.url,
-  };
-
   static bool _matches(Json version, Track track) {
     return version['key'] == track.key &&
         (_integer(version['durationMs']) == 0 ||
@@ -93,108 +85,8 @@ class _MixtapeTakes {
             'Mixtape',
             _accountStorageKey(account),
           ),
-        ).create(recursive: true);
+        );
       });
-
-  Future<_MixtapeTake> create({
-    required String request,
-    required String account,
-    required _LocalMixtapeSource outgoing,
-    required _LocalMixtapeSource incoming,
-    required int cut,
-    required int cue,
-    required int overlap,
-    required num? tempo,
-    required void Function() check,
-    _LayeredTake? layered,
-  }) async {
-    final from = outgoing.audio;
-    final to = incoming.audio;
-    final root = await _directory(account);
-    final temporary = await root.createTemp('.render-');
-    try {
-      check();
-      final id =
-          'take-${path.basename(temporary.path).substring('.render-'.length)}';
-      final output = File(path.join(temporary.path, 'bridge.wav'));
-      final reply = await Bridge.call('audio_render_splice', {
-        'requestId': request,
-        'outgoing': {
-          ...from.deck(cut, gapless: false),
-          'stem': ?layered?.outgoingStem,
-        },
-        'incoming': {
-          ...to.deck(cue, gapless: true),
-          'stem': ?layered?.incomingStem,
-        },
-        'durationMs': overlap,
-        'bridgeOnly': true,
-        'outputPath': output.path,
-        'style':
-            layered?.method.style ??
-            (tempo == null ? _EngineMedia._plain : app._withTempo()),
-        ...?layered?.extras,
-        if (tempo != null) 'incomingRecoveryMs': 1200,
-        'tempoRatio': ?tempo,
-      });
-      check();
-      if (reply is! Json) throw const BridgeException('invalid_response');
-      final quality = layered?.assess(reply);
-      if (!await _sameMixFile(outgoing.identity) ||
-          !await _sameMixFile(incoming.identity)) {
-        throw StateError('本地素材在分析或渲染期间发生变化。');
-      }
-      final measure = Json.of(reply)..remove('path');
-      final evidence = {
-        'version': 1,
-        'takeId': id,
-        'from': {
-          ..._MixtapeTake.trackVersion(from.track),
-          'fileIdentity': outgoing.identity,
-        },
-        'to': {
-          ..._MixtapeTake.trackVersion(to.track),
-          'fileIdentity': incoming.identity,
-        },
-        'requested': {
-          'outgoingStartMs': cut,
-          'incomingStartMs': cue,
-          'overlapMs': overlap,
-          'tempoRatio': tempo,
-          'method': ?layered?.method.key,
-        },
-        'rendered': measure,
-        'quality': ?quality,
-      };
-      final artifact = _read(evidence, output, id);
-      if (artifact == null ||
-          (from.track.durationMs > 0 &&
-              artifact.bridge.cut >= from.track.durationMs) ||
-          (to.track.durationMs > 0 &&
-              artifact.bridge.incomingEnd >= to.track.durationMs) ||
-          !await _validFile(artifact)) {
-        throw StateError('已渲染接缝的真实时间轴超出选定歌曲。');
-      }
-      await File(
-        path.join(temporary.path, 'take.json'),
-      ).writeAsString(jsonEncode(evidence), flush: true);
-      check();
-      final published = await temporary.rename(path.join(root.path, id));
-      try {
-        check();
-        return _read(
-          evidence,
-          File(path.join(published.path, 'bridge.wav')),
-          id,
-        )!;
-      } catch (_) {
-        await published.delete(recursive: true);
-        rethrow;
-      }
-    } finally {
-      if (await temporary.exists()) await temporary.delete(recursive: true);
-    }
-  }
 
   Future<_MixtapeTake?> lookup(Json reference) async {
     final id = reference['takeId'];
@@ -314,8 +206,18 @@ class _MixtapeTakes {
   }
 }
 
-extension _StudioMixtape on _Studio {
-  Future<Json> _publishableMixtape(Json args, {required bool playNow}) async {
+extension _SavedMixtape on PlaybackEngine {
+  Future<Json> _playSavedMixtape(Json args) async {
+    try {
+      return await _restoreSavedMixtape(args);
+    } on StateError catch (error) {
+      return {'ok': false, 'message': error.message};
+    } on ArgumentError catch (error) {
+      return {'ok': false, 'message': error.message?.toString() ?? '混音曲序参数无效。'};
+    }
+  }
+
+  Future<Json> _restoreSavedMixtape(Json args) async {
     final trackPayload = args['tracks'];
     final takePayload = args['takes'];
     if (trackPayload is! List ||
@@ -326,20 +228,19 @@ extension _StudioMixtape on _Studio {
         takePayload.length != trackPayload.length - 1) {
       throw ArgumentError('曲序须包含 1–80 首曲目，并为每对相邻歌曲提供过渡或明确的空项。');
     }
-    if (playNow && app.externalPlayback) {
+    if (externalPlayback) {
       throw StateError('请在本机播放器中播放这条混音曲序。');
     }
-    final owner = app._playbackAccount;
-    final selection = app.playbackSelectionRevision;
-    final navigation = app.navigationRevision;
+    final owner = _playbackAccount;
+    final selection = playbackSelectionRevision;
+    final navigation = navigationRevision;
     final tracks = trackPayload
         .cast<Json>()
         .map(Track.fromJson)
         .map(_withoutMixtape)
         .toList();
     // Dropping a song here would attach its transitions to different tracks.
-    if (isPhoneDevice &&
-        tracks.any((track) => !AppleMusic.supportsProvider(track.provider))) {
+    if (tracks.any((track) => !supportsMusicSource(track.provider))) {
       throw StateError('当前音源暂不可用');
     }
     if (tracks.length == 1 && args['allowUnmixed'] != true) {
@@ -377,9 +278,7 @@ extension _StudioMixtape on _Studio {
           mixed.add({...entry, 'status': 'natural'});
           previous = null;
         } else {
-          final take = selected is Json
-              ? await app._takes.lookup(selected)
-              : null;
+          final take = selected is Json ? await _takes.lookup(selected) : null;
           if (take == null || !take.matches(track, next)) {
             throw StateError('保存的过渡与相邻曲目或音源版本不匹配。');
           }
@@ -417,53 +316,47 @@ extension _StudioMixtape on _Studio {
       }
       output.add(_trackWithExtra(track, marked));
     }
-    if (owner != app._playbackAccount ||
-        owner != _playbackOwner(app.accounts)) {
+    if (owner != _playbackAccount || owner != _playbackOwner(accounts)) {
       throw StateError('账号已切换，请重新选择混音。');
     }
-    if (playNow) {
-      final current = args['playbackCurrent'];
-      if (app.externalPlayback ||
-          selection != app.playbackSelectionRevision ||
-          navigation != app.navigationRevision ||
-          current is bool Function() && !current()) {
-        throw StateError('已停止当前操作。');
-      }
-      final applied = await app._replaceQueue(
-        output,
-        start: 0,
-        mix: true,
-        confirmed: true,
-      );
-      if (!applied ||
-          app.playbackError != null ||
-          app.externalPlayback ||
-          owner != app._playbackAccount ||
-          app._localQueue.length != output.length ||
-          !listEquals(
-            app._localQueue.map((track) => track.key).toList(),
-            output.map((track) => track.key).toList(),
-          ) ||
-          app._playingEntry?.track.key != output.first.key) {
-        throw StateError(app.playbackError ?? '混音曲序未成功装配。');
-      }
-      final first = output.first.extra[_mixtapeTakeKey];
-      if (first is Json &&
-          !app._segments.any(
-            (part) => part.bridge?.takeId == first['takeId'],
-          )) {
-        throw StateError('首个已确认过渡未成功装配。');
-      }
+    final current = args['playbackCurrent'];
+    if (externalPlayback ||
+        selection != playbackSelectionRevision ||
+        navigation != navigationRevision ||
+        current is bool Function() && !current()) {
+      throw StateError('已停止当前操作。');
+    }
+    final applied = await _replaceQueue(
+      output,
+      start: 0,
+      mix: true,
+      confirmed: true,
+    );
+    if (!applied ||
+        playbackError != null ||
+        externalPlayback ||
+        owner != _playbackAccount ||
+        _localQueue.length != output.length ||
+        !listEquals(
+          _localQueue.map((track) => track.key).toList(),
+          output.map((track) => track.key).toList(),
+        ) ||
+        _playingEntry?.track.key != output.first.key) {
+      throw StateError(playbackError ?? '混音曲序未成功装配。');
+    }
+    final first = output.first.extra[_mixtapeTakeKey];
+    if (first is Json &&
+        !_segments.any((part) => part.bridge?.takeId == first['takeId'])) {
+      throw StateError('首个已确认过渡未成功装配。');
     }
     final count = mixed.where((pair) => pair['status'] == 'verified').length;
     return {
       'ok': true,
       'mixed_count': count,
       'unmixed_count': mixed.length - count,
-      if (playNow)
-        'staged_take_count': app._segments
-            .where((part) => part.bridge?.takeId != null)
-            .length,
+      'staged_take_count': _segments
+          .where((part) => part.bridge?.takeId != null)
+          .length,
       'pairs': mixed,
     };
   }

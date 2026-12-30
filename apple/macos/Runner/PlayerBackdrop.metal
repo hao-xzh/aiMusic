@@ -40,6 +40,19 @@ kernel void pipoSleeves(texture2d<half, access::sample> previous [[texture(0)]],
     light.write(half4(mix(half3(.4h), pixel.rgb, pixel.a), 1.h), p);
 }
 
+// Only on an interrupted fade. Keep the same straight-alpha, normalized
+// sampling as pipoSleeves, before motion, blur, grading or EDR.
+kernel void pipoSleeveBlend(texture2d<half, access::sample> previous [[texture(0)]],
+                            texture2d<half, access::sample> current [[texture(1)]],
+                            texture2d<half, access::write> output [[texture(2)]],
+                            constant float4 &frame [[buffer(0)]],
+                            uint2 p [[thread_position_in_grid]]) {
+    constexpr sampler linearEdge(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(p) + .5f) / float2(output.get_width(), output.get_height());
+    output.write(mix(previous.sample(linearEdge, uv), current.sample(linearEdge, uv),
+                     half(frame.w)), p);
+}
+
 static float3 linearRGB(float3 srgb) {
     return select(srgb / 12.92f, pow((srgb + .055f) / 1.055f, float3(2.4f)),
                   srgb > .04045f);

@@ -8,7 +8,7 @@
 //!   - 跑 Rust 比 JS 快 5-10×，整库 200 首扫描从 30s+ 降到 5-8s。
 //!
 //! 算法：
-//!   - 解码：Symphonia → 全部 sample 拼成单声道 Float32 (mono mix down)，按需重采样到 22050Hz
+//!   - 解码：Symphonia → 分包混成单声道 Float32，按全曲采样位置重采样到 22050Hz
 //!   - BPM：低通 200Hz → onset envelope（spectral flux 简化版：能量差正部分）→
 //!          自相关在 60-200 BPM 区间找最大峰
 //!   - 响度：整曲 RMS（dBFS），头 8s / 尾 8s 单独算，给 mix-planner 用
@@ -146,26 +146,9 @@ pub fn analyze_file_controlled(
     let outro_energy = rms_lin(&samples[outro_start..]);
 
     let lowband = lowpass(&samples, TARGET_SR as f32, 200.0, control)?;
-    let vocal_highpass = biquad_filter(
-        &samples,
-        TARGET_SR as f32,
-        BiquadKind::Highpass,
-        250.0,
-        0.707,
-        control,
-    )?;
-    let vocal_band = biquad_filter(
-        &vocal_highpass,
-        TARGET_SR as f32,
-        BiquadKind::Lowpass,
-        3500.0,
-        0.707,
-        control,
-    )?;
-    drop(vocal_highpass);
     let energy_per_sec = rms_per_second(&samples, TARGET_SR, control)?;
     let low_energy_per_sec = rms_per_second(&lowband, TARGET_SR, control)?;
-    let vocal_energy_per_sec = rms_per_second(&vocal_band, TARGET_SR, control)?;
+    let vocal_energy_per_sec = vocal_energy_per_second(&samples, control)?;
     control.check("dsp vocal probability")?;
     let vocal_per_sec =
         compute_vocal_prob(&energy_per_sec, &vocal_energy_per_sec, &low_energy_per_sec);
@@ -178,9 +161,10 @@ pub fn analyze_file_controlled(
     let vocal_entry_s = detect_vocal_entry(&vocal_per_sec);
     let outro_start_s = detect_outro_start(&vocal_per_sec, total_sec);
     let (bpm, bpm_conf, first_beat_s) = detect_bpm(&lowband, control)?;
+    drop(lowband);
 
-    let spectral_centroid_hz = spectral_centroid(&samples, TARGET_SR, control)?;
-    let (tonal_key, tonal_confidence) = estimate_tonal_key(&samples, TARGET_SR, control)?;
+    let (spectral_centroid_hz, tonal_key, tonal_confidence) =
+        spectral_features(&samples, TARGET_SR, control)?;
     let (head_silence_s, tail_silence_s) = silence_boundaries(&samples, TARGET_SR, control)?;
 
     Ok(Acoustics {
@@ -305,7 +289,14 @@ pub(crate) fn decode_to_mono(path: &Path, control: &AnalysisControl) -> Result<V
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!("symphonia decoder: {e}"))?;
 
-    let mut mono: Vec<f32> = Vec::new();
+    anyhow::ensure!(src_sr > 0, "invalid sample rate");
+    let ratio = src_sr as f64 / TARGET_SR as f64;
+    // Treat the file's frame count as a bounded allocation hint only.
+    let reserve = (track.codec_params.n_frames.unwrap_or(0) as f64 / ratio)
+        .min((TARGET_SR * 300) as f64) as usize;
+    let mut mono = Vec::with_capacity(reserve);
+    let mut pending = Vec::new();
+    let mut base = 0;
 
     loop {
         control.check("decode packets")?;
@@ -329,14 +320,18 @@ pub(crate) fn decode_to_mono(path: &Path, control: &AnalysisControl) -> Result<V
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
             Err(e) => return Err(anyhow!("symphonia decode: {e}")),
         };
-        append_mono(decoded, &mut mono);
+        if src_sr == TARGET_SR {
+            append_mono(decoded, &mut mono);
+        } else {
+            append_mono(decoded, &mut pending);
+            base = resample_packet(&mut pending, base, ratio, &mut mono, false, control)?;
+        }
     }
 
-    if src_sr == TARGET_SR {
-        Ok(mono)
-    } else {
-        resample_linear(&mono, src_sr, TARGET_SR, control)
+    if !pending.is_empty() {
+        resample_packet(&mut pending, base, ratio, &mut mono, true, control)?;
     }
+    Ok(mono)
 }
 
 /// 任意 channel layout / 任意 sample type → 单声道 f32。
@@ -365,6 +360,21 @@ fn mix_with_conv<S: symphonia::core::sample::Sample + Copy>(
     let frames = buf.frames();
     let chans = buf.spec().channels.count().max(1);
     out.reserve(frames);
+    // Resolve the channel slices once per packet for the common layouts.
+    if chans == 2 {
+        let left = buf.chan(0);
+        let right = buf.chan(1);
+        out.extend(
+            left.iter()
+                .zip(right)
+                .map(|(&l, &r)| (0.0 + conv(l) + conv(r)) / 2.0),
+        );
+        return;
+    }
+    if chans == 1 {
+        out.extend(buf.chan(0).iter().map(|&x| 0.0 + conv(x)));
+        return;
+    }
     for f in 0..frames {
         let mut sum = 0.0f32;
         for c in 0..chans {
@@ -374,35 +384,37 @@ fn mix_with_conv<S: symphonia::core::sample::Sample + Copy>(
     }
 }
 
-/// 线性插值重采样 —— 不做 anti-aliasing。仅用于分析，听感无所谓。
-fn resample_linear(
-    input: &[f32],
-    src_sr: u32,
-    dst_sr: u32,
+/// Keep only the packet tail needed by the next interpolation. Both the
+/// length and the phase use absolute sample indices, not packet rounding.
+fn resample_packet(
+    input: &mut Vec<f32>,
+    base: usize,
+    ratio: f64,
+    out: &mut Vec<f32>,
+    finished: bool,
     control: &AnalysisControl,
-) -> Result<Vec<f32>> {
-    if input.is_empty() || src_sr == dst_sr {
-        return Ok(input.to_vec());
-    }
-    let ratio = src_sr as f64 / dst_sr as f64;
-    let dst_len = ((input.len() as f64) / ratio).floor() as usize;
-    let mut out = Vec::with_capacity(dst_len);
-    for i in 0..dst_len {
+) -> Result<usize> {
+    let total = base + input.len();
+    let dst_len = (total as f64 / ratio).floor() as usize;
+    for i in out.len()..dst_len {
         if i % 16_384 == 0 {
             control.check("resample")?;
         }
         let pos = i as f64 * ratio;
         let idx = pos.floor() as usize;
+        // Only EOF repeats the last sample. At an ordinary packet boundary
+        // wait for the real right neighbour, including for low-rate inputs.
+        if !finished && idx + 1 >= total {
+            break;
+        }
         let frac = (pos - idx as f64) as f32;
-        let a = input[idx];
-        let b = if idx + 1 < input.len() {
-            input[idx + 1]
-        } else {
-            a
-        };
+        let a = input[idx - base];
+        let b = input.get(idx + 1 - base).copied().unwrap_or(a);
         out.push(a + (b - a) * frac);
     }
-    Ok(out)
+    let next = ((out.len() as f64 * ratio).floor() as usize).min(total);
+    input.drain(..next - base);
+    Ok(next)
 }
 
 // ---------- 算法 ----------
@@ -470,14 +482,7 @@ enum BiquadKind {
     Highpass,
 }
 
-fn biquad_filter(
-    input: &[f32],
-    sr: f32,
-    kind: BiquadKind,
-    fc: f32,
-    q: f32,
-    control: &AnalysisControl,
-) -> Result<Vec<f32>> {
+fn biquad_filter(sr: f32, kind: BiquadKind, fc: f32, q: f32) -> impl FnMut(f32) -> f32 {
     let w0 = std::f32::consts::TAU * fc / sr;
     let cosw = w0.cos();
     let sinw = w0.sin();
@@ -497,18 +502,34 @@ fn biquad_filter(
     };
     let a1 = (-2.0 * cosw) / a0;
     let a2 = (1.0 - alpha) / a0;
-    let mut out = Vec::with_capacity(input.len());
     let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for (i, &x0) in input.iter().enumerate() {
-        if i % 16_384 == 0 {
-            control.check("dsp biquad")?;
-        }
+    move |x0| {
         let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        out.push(y0);
         x2 = x1;
         x1 = x0;
         y2 = y1;
         y1 = y0;
+        y0
+    }
+}
+
+// Only the complete seconds' RMS values are consumed. Carry both filter
+// histories across chunks instead of storing two full-length audio buffers.
+fn vocal_energy_per_second(samples: &[f32], control: &AnalysisControl) -> Result<Vec<f32>> {
+    let mut high = biquad_filter(TARGET_SR as f32, BiquadKind::Highpass, 250.0, 0.707);
+    let mut low = biquad_filter(TARGET_SR as f32, BiquadKind::Lowpass, 3500.0, 0.707);
+    let sr = TARGET_SR as usize;
+    let mut out = Vec::with_capacity(samples.len() / sr);
+    for second in samples.chunks_exact(sr) {
+        let mut sum = 0.0f64;
+        for (i, &sample) in second.iter().enumerate() {
+            if i % 16_384 == 0 {
+                control.check("dsp biquad")?;
+            }
+            let value = low(high(sample)) as f64;
+            sum += value * value;
+        }
+        out.push((sum / sr as f64).sqrt() as f32);
     }
     Ok(out)
 }
@@ -723,26 +744,46 @@ fn detect_bpm(
     Ok((Some(bpm), confidence, Some(peak_i as f32 / frame_rate)))
 }
 
-/// 谱重心：取曲中中段的 N 帧 FFT，频率加权均值。
-/// 不做 hann 窗也行 —— 我们要的是粗略亮度，不是 mastering 级精度。
-fn spectral_centroid(samples: &[f32], sr: u32, control: &AnalysisControl) -> Result<f32> {
-    const FFT_SIZE: usize = 2048;
+const FFT_SIZE: usize = 2048;
+
+fn spectral_features(
+    samples: &[f32],
+    sr: u32,
+    control: &AnalysisControl,
+) -> Result<(f32, Option<i32>, f32)> {
     if samples.len() < FFT_SIZE * 4 {
-        return Ok(0.0);
+        return Ok((0.0, None, 0.0));
     }
-    // 取曲子中间 1/3 区域采样，避免开头静音 / 结尾 outro 拉偏
+    // 两组保持各自的抽帧边界和顺序，只共享 DFT 的三角系数。
     let mid = samples.len() / 2;
     let win_start = mid.saturating_sub(FFT_SIZE * 8);
     let win_end = (mid + FFT_SIZE * 8).min(samples.len());
+    let mut frames = Vec::with_capacity(32);
+    frames.extend(samples[win_start..win_end].chunks_exact(FFT_SIZE));
+    let centroid_frames = frames.len();
+    if samples.len() >= FFT_SIZE * 8 {
+        let start = samples.len() / 4;
+        let end = (samples.len() * 3 / 4).min(samples.len());
+        let frames_available = (end - start) / FFT_SIZE;
+        let step = (frames_available / 12).max(1);
+        for f in (0..frames_available).step_by(step).take(16) {
+            let frame_start = start + f * FFT_SIZE;
+            frames.push(&samples[frame_start..frame_start + FFT_SIZE]);
+        }
+    }
 
+    let spectra = fft_mag_dft(&frames, control)?;
+    let (centroid, tonal) = spectra.split_at(centroid_frames);
+    let hz = spectral_centroid(centroid, sr, control)?;
+    let (key, confidence) = estimate_tonal_key(tonal, sr, control)?;
+    Ok((hz, key, confidence))
+}
+
+fn spectral_centroid(spectra: &[Vec<f32>], sr: u32, control: &AnalysisControl) -> Result<f32> {
     let mut acc_num = 0.0f64;
     let mut acc_den = 0.0f64;
-    let frames = (win_end - win_start) / FFT_SIZE;
-    for f in 0..frames {
+    for bins in spectra {
         control.check("dsp spectral centroid")?;
-        let start = win_start + f * FFT_SIZE;
-        let frame = &samples[start..start + FFT_SIZE];
-        let bins = fft_mag_dft(frame, control)?;
         let bin_hz = sr as f32 / FFT_SIZE as f32;
         for (i, &mag) in bins.iter().enumerate().skip(1) {
             let hz = (i as f32) * bin_hz;
@@ -758,27 +799,16 @@ fn spectral_centroid(samples: &[f32], sr: u32, control: &AnalysisControl) -> Res
 }
 
 fn estimate_tonal_key(
-    samples: &[f32],
+    spectra: &[Vec<f32>],
     sr: u32,
     control: &AnalysisControl,
 ) -> Result<(Option<i32>, f32)> {
-    const FFT_SIZE: usize = 2048;
-    if samples.len() < FFT_SIZE * 8 {
+    if spectra.is_empty() {
         return Ok((None, 0.0));
     }
-    let start = samples.len() / 4;
-    let end = (samples.len() * 3 / 4).min(samples.len());
-    let frames_available = (end - start) / FFT_SIZE;
-    if frames_available == 0 {
-        return Ok((None, 0.0));
-    }
-    let step = (frames_available / 12).max(1);
     let mut chroma = [0.0f64; 12];
-    let mut used = 0usize;
-    for f in (0..frames_available).step_by(step).take(16) {
+    for bins in spectra {
         control.check("dsp tonal key")?;
-        let frame_start = start + f * FFT_SIZE;
-        let bins = fft_mag_dft(&samples[frame_start..frame_start + FFT_SIZE], control)?;
         let bin_hz = sr as f32 / FFT_SIZE as f32;
         for (i, &mag) in bins.iter().enumerate().skip(5) {
             let hz = i as f32 * bin_hz;
@@ -791,10 +821,6 @@ fn estimate_tonal_key(
             let weight = (1.0 / (1.0 + hz / 1600.0)) as f64;
             chroma[pc] += mag as f64 * weight;
         }
-        used += 1;
-    }
-    if used == 0 {
-        return Ok((None, 0.0));
     }
     let total: f64 = chroma.iter().sum();
     if total <= 1e-9 {
@@ -812,26 +838,30 @@ fn estimate_tonal_key(
     }
 }
 
-/// 朴素 DFT，FFT_SIZE=2048 时 ~4M 乘加，调用一次开销 ~10-20ms。
-/// 对几帧合适；要对全曲做才换 rustfft。
-fn fft_mag_dft(input: &[f32], control: &AnalysisControl) -> Result<Vec<f32>> {
-    let n = input.len();
+/// 每次只保存一个频点的系数。各帧仍按原始样本顺序做 f32 累加，
+/// 结果按帧存放，保证后续谱重心和调性统计的归约顺序不变。
+fn fft_mag_dft(frames: &[&[f32]], control: &AnalysisControl) -> Result<Vec<Vec<f32>>> {
+    let n = FFT_SIZE;
     let half = n / 2;
-    let mut out = Vec::with_capacity(half);
+    let mut out = vec![vec![0.0f32; half]; frames.len()];
+    let mut coefficients = vec![(0.0f32, 0.0f32); n];
     let two_pi = std::f32::consts::TAU;
     for k in 0..half {
-        if k % 16 == 0 {
-            control.check("dsp fft")?;
-        }
-        let mut re = 0.0f32;
-        let mut im = 0.0f32;
+        control.check("dsp fft")?;
         let coef = two_pi * (k as f32) / (n as f32);
-        for (j, &x) in input.iter().enumerate() {
+        for (j, pair) in coefficients.iter_mut().enumerate() {
             let angle = coef * (j as f32);
-            re += x * angle.cos();
-            im -= x * angle.sin();
+            *pair = (angle.cos(), angle.sin());
         }
-        out.push((re * re + im * im).sqrt());
+        for (frame, bins) in frames.iter().zip(&mut out) {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (&x, &(cos, sin)) in frame.iter().zip(&coefficients) {
+                re += x * cos;
+                im -= x * sin;
+            }
+            bins[k] = (re * re + im * im).sqrt();
+        }
     }
     Ok(out)
 }

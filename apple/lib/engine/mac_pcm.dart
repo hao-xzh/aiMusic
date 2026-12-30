@@ -338,15 +338,12 @@ extension _MacPcmPlayback on PlaybackEngine {
     } else {
       pcm.clearUpcoming();
     }
-    if (!live() ||
-        next == null ||
-        next == active.entry ||
-        _isAppleTrack(next.track)) {
+    if (!live() || next == null || next == active.entry) {
       return;
     }
     try {
       final input = await _source(next.track, entry: next, isCurrent: live);
-      if (!live()) return;
+      if (!live() || input.trial) return;
       final segment = _Segment(next, input);
       pcm.next = segment;
       final audio = segment.audio;

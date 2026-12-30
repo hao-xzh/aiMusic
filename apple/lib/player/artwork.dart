@@ -11,10 +11,10 @@ class _ArtworkPixels {
   final double aspect;
   late final _MiniCoverTone squareTone = _sampleCoverTone(this, 1);
   late final _CoverPalette roomPalette = _sampleRoom(this);
-  late final Color shelfTint = _CoverPalette.fromSample(this, 1, false).surface;
+  late final Color shelfTint = _sampleShelfTint(this);
 }
 
-// The desktop room spans the whole sleeve. Preserve the location and hue
+// The player room spans the whole sleeve. Preserve the location and hue
 // of coloured regions instead of extending one narrow edge of the artwork.
 const _emptyRoom = _CoverPalette(
   Color(0xff425b7f),
@@ -87,8 +87,15 @@ _CoverPalette _sampleRoom(_ArtworkPixels art) {
 }
 
 class _ArtworkSampleEntry {
-  _ArtworkSampleEntry(Future<_ArtworkPixels?> read) {
-    pending = read.then((sample) => pixels = sample);
+  _ArtworkSampleEntry(String url, Future<_ArtworkPixels?> read) {
+    pending = read.then((sample) {
+      // All consumers share this entry, including the dock and the shelf.
+      // A failed thumbnail must not block a later frame or a new request.
+      if (sample == null && identical(_artworkSamples[url], this)) {
+        _artworkSamples.remove(url);
+      }
+      return pixels = sample;
+    });
   }
 
   late final Future<_ArtworkPixels?> pending;
@@ -118,6 +125,7 @@ Future<_ArtworkPixels?> _samplePlayerArtwork(String url, ui.Image source) {
   );
   final picture = recorder.endRecording();
   final sample = _ArtworkSampleEntry(
+    url,
     _readArtworkSample(picture, width, height, source.width / source.height),
   );
   _artworkSamples[url] = sample;
@@ -153,13 +161,6 @@ class _CoverPalette {
     this.surface, [
     this.accent = Colors.transparent,
   ]);
-
-  static const empty = _CoverPalette(
-    _coverBase,
-    _coverBase,
-    _coverBase,
-    _coverBase,
-  );
 
   final Color first, middle, last, surface, accent;
 
@@ -197,150 +198,52 @@ class _CoverPalette {
       mix(a.accent, b.accent),
     );
   }
-
-  static _CoverPalette fromSample(
-    _ArtworkPixels artwork,
-    double aspect,
-    bool horizontal, {
-    bool lyricAccent = false,
-  }) {
-    final pixels = artwork.bytes;
-    final width = artwork.width, height = artwork.height;
-    final desktop = _macPlayer;
-    final sourceAspect = width / height;
-    final cropWidth = math.min(1.0, aspect / sourceAspect);
-    final cropHeight = math.min(1.0, sourceAspect / aspect);
-    final x0 = (1 - cropWidth) / 2;
-    final y0 = (1 - cropHeight) / 2;
-
-    Color? sample(
-      double across,
-      double down,
-      double crossRadius,
-      double depthRadius,
-      double coverage,
-    ) {
-      final left = (x0 + (across - crossRadius) * cropWidth) * width;
-      final right = (x0 + (across + crossRadius) * cropWidth) * width;
-      final top = (y0 + (down - depthRadius) * cropHeight) * height;
-      final bottom = (y0 + (down + depthRadius) * cropHeight) * height;
-      var r = 0;
-      var g = 0;
-      var b = 0;
-      var total = 0, count = 0;
-      for (
-        var y = top.floor().clamp(0, height - 1);
-        y <= bottom.floor().clamp(0, height - 1);
-        y++
-      ) {
-        for (
-          var x = left.floor().clamp(0, width - 1);
-          x <= right.floor().clamp(0, width - 1);
-          x++
-        ) {
-          final i = (y * width + x) * 4;
-          // Transparent pixels contain no edge color. Match CoverColorSample's
-          // opacity cutoff and fall back to the cached body tone on sparse edges.
-          final alpha = desktop ? pixels.getUint8(i + 3) : 255;
-          count++;
-          if (alpha < 32) continue;
-          r += pixels.getUint8(i) * alpha;
-          g += pixels.getUint8(i + 1) * alpha;
-          b += pixels.getUint8(i + 2) * alpha;
-          total += alpha;
-        }
-      }
-      if (total < count * 255 * coverage || total == 0) return null;
-      return Color.fromARGB(255, r ~/ total, g ~/ total, b ~/ total);
-    }
-
-    final rawSurface =
-        (horizontal
-            ? sample(.935, .5, .065, .4, 1 / 3)
-            : sample(.5, .93, .4, .065, 1 / 3)) ??
-        artwork.squareTone.surface;
-    final chroma =
-        math.max(rawSurface.r, math.max(rawSurface.g, rawSurface.b)) -
-        math.min(rawSurface.r, math.min(rawSurface.g, rawSurface.b));
-    final neutral =
-        rawSurface.r * .213 + rawSurface.g * .715 + rawSurface.b * .072;
-    final gray = Color.from(
-      alpha: 1,
-      red: neutral,
-      green: neutral,
-      blue: neutral,
-    );
-    final surface = Color.lerp(
-      rawSurface,
-      gray,
-      ((chroma - .32) / .68).clamp(0.0, 1.0) * .2,
-    )!;
-    Color seam(double across) =>
-        (horizontal
-            ? sample(.896, across, .044, .13, .5)
-            : sample(across, .85, .13, .044, .5)) ??
-        surface;
-    final tone = lyricAccent && desktop
-        ? (aspect == 1 ? artwork.squareTone : _sampleCoverTone(artwork, aspect))
-        : null;
-    return _CoverPalette(
-      seam(.16),
-      seam(.50),
-      seam(.84),
-      surface,
-      tone?.accent ?? Colors.transparent,
-    );
-  }
 }
 
-class _CoverBackdrop extends CustomPainter {
-  const _CoverBackdrop(this.palette, this.horizontal, this.extent);
-
-  final _CoverPalette palette;
-  final bool horizontal;
-  final double extent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (extent <= 0 || size.isEmpty) return;
-    final rect = Offset.zero & size;
-    final edge = LinearGradient(
-      begin: horizontal ? Alignment.topCenter : Alignment.centerLeft,
-      end: horizontal ? Alignment.bottomCenter : Alignment.centerRight,
-      colors: [
-        palette.first,
-        palette.first,
-        palette.middle,
-        palette.last,
-        palette.last,
-      ],
-      stops: const [0, .16, .5, .84, 1],
-    );
-    canvas.drawRect(rect, Paint()..shader = edge.createShader(rect));
-
-    final seam = extent * (horizontal ? .896 : .85);
-    final end = extent + math.min(extent * .42, 180.0);
-    final join = ((extent - seam) / (end - seam)).clamp(.05, .92);
-    final surface = palette.surface;
-    final backdrop = ui.Gradient.linear(
-      horizontal ? Offset(seam, 0) : Offset(0, seam),
-      horizontal ? Offset(end, 0) : Offset(0, end),
-      [
-        surface.withValues(alpha: 0),
-        surface.withValues(alpha: .3),
-        surface.withValues(alpha: horizontal ? .92 : .84),
-        surface,
-      ],
-      [0, join * .5, join, 1],
-    );
-    canvas.drawRect(rect, Paint()..shader = backdrop);
+// Use the lower edge of the square sleeve for the shelf, independent of the
+// animated player's full-cover palette.
+Color _sampleShelfTint(_ArtworkPixels artwork) {
+  final pixels = artwork.bytes;
+  final width = artwork.width, height = artwork.height;
+  final side = math.min(width, height);
+  final left = (width - side) / 2;
+  final top = (height - side) / 2;
+  final x0 = (left + side * .10).floor().clamp(0, width - 1);
+  final x1 = (left + side * .90).floor().clamp(0, width - 1);
+  final y0 = (top + side * .865).floor().clamp(0, height - 1);
+  final y1 = (top + side * .995).floor().clamp(0, height - 1);
+  var r = 0, g = 0, b = 0, total = 0;
+  for (var y = y0; y <= y1; y++) {
+    for (var x = x0; x <= x1; x++) {
+      final i = (y * width + x) * 4;
+      final alpha = _macPlayer ? pixels.getUint8(i + 3) : 255;
+      if (alpha < 32) continue;
+      r += pixels.getUint8(i) * alpha;
+      g += pixels.getUint8(i + 1) * alpha;
+      b += pixels.getUint8(i + 2) * alpha;
+      total += alpha;
+    }
   }
-
-  @override
-  bool shouldRepaint(_CoverBackdrop oldDelegate) =>
-      oldDelegate.palette != palette ||
-      oldDelegate.horizontal != horizontal ||
-      oldDelegate.extent != extent;
+  final count = (x1 - x0 + 1) * (y1 - y0 + 1);
+  final rawSurface = total < count * 255 / 3
+      ? artwork.squareTone.surface
+      : Color.fromARGB(255, r ~/ total, g ~/ total, b ~/ total);
+  final chroma =
+      math.max(rawSurface.r, math.max(rawSurface.g, rawSurface.b)) -
+      math.min(rawSurface.r, math.min(rawSurface.g, rawSurface.b));
+  final neutral =
+      rawSurface.r * .213 + rawSurface.g * .715 + rawSurface.b * .072;
+  final gray = Color.from(
+    alpha: 1,
+    red: neutral,
+    green: neutral,
+    blue: neutral,
+  );
+  return Color.lerp(
+    rawSurface,
+    gray,
+    ((chroma - .32) / .68).clamp(0.0, 1.0) * .2,
+  )!;
 }
 
 LinearGradient _coverGradient(bool horizontal) => LinearGradient(

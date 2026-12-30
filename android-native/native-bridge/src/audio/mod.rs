@@ -233,8 +233,14 @@ impl NativeAudioStore {
         let incoming = self
             .ensure_audio_file(args.incoming.track_id, &args.incoming.source(), control)
             .await?;
-        let outgoing_beats = self.cached_structure_beats(args.outgoing.track_id);
-        let incoming_beats = self.cached_structure_beats(args.incoming.track_id);
+        let (outgoing_beats, incoming_beats) = if args.tempo_ratio.is_some() {
+            (
+                self.cached_structure_beats(args.outgoing.track_id),
+                self.cached_structure_beats(args.incoming.track_id),
+            )
+        } else {
+            (None, None)
+        };
         let result = splice::render_splice(
             &outgoing.path,
             &incoming.path,

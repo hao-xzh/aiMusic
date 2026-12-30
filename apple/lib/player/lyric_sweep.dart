@@ -45,7 +45,36 @@ class _SweepBand {
   final bool rtl;
   final double feather;
   final List<_LyricInk> ink;
+  late final bool hasSlow = ink.any((piece) => piece.slowStart != null);
   final steps = <_SweepStep>[];
+  late final (int, int) _motion = _motionWindow();
+
+  // The sweep, the lift of an entire word and the staggered long-note
+  // emphasis have independent clocks. Bound all three, including the tail
+  // after the last syllable. Keep the original sampler inside that window.
+  (int, int) _motionWindow() {
+    var start = steps.first.start;
+    var end = steps.last.end;
+    for (final step in steps) {
+      end = math.max(end, step.end);
+    }
+    for (final piece in ink) {
+      final word = piece.word;
+      start = math.min(start, word.start);
+      end = math.max(end, math.max(word.start + 1000, word.end));
+      if (piece.slowStart case final slow?) {
+        start = math.min(start, slow);
+        final stagger = piece.duration * .4 * piece.ordinal / piece.units;
+        final tail = slow + stagger + piece.duration * 1.4;
+        end = math.max(end, tail.ceil() + 1);
+      }
+    }
+    return (start, end);
+  }
+
+  bool movesBetween(int before, int position) =>
+      before < _motion.$2 && position >= _motion.$1;
+
   double get rest => rtl ? -bounds.right : bounds.left;
   double get finish => rtl ? -bounds.left : bounds.right;
 
@@ -148,6 +177,11 @@ class _LyricInk {
   final int? slowStart;
   final int duration, ordinal, units;
   late Rect source, target;
+
+  (Rect, double) placed(int time, bool animate, Offset origin) {
+    final (bounds, emphasis) = pose(time, animate);
+    return (bounds.shift(origin), emphasis);
+  }
 
   // Return the transformed mask bounds and the independent glow/HDR envelope.
   (Rect, double) pose(int time, bool animate) {
@@ -427,27 +461,37 @@ void _paintTimedLine(
         _sweepStops,
       );
     }
-    final poses = <(Rect, double)>[];
-    for (final piece in band.ink) {
-      final (target, emphasis) = piece.pose(position, animate);
-      final dst = target.shift(origin);
-      poses.add((dst, emphasis));
-      final glow = .4 * emphasis * focus;
-      if (glow > .004) {
-        canvas.drawImageRect(
-          image,
-          piece.source,
-          dst,
-          (glowPaint ??= Paint()..imageFilter = _sweepGlowBlur)
-            ..color = Colors.white.withValues(alpha: glow),
-        );
+    // Only a long note can emit glow before the glyph pass. Keep sampling
+    // every pose, including a word whose lift precedes this part's sweep.
+    final noGlow =
+        _androidLyrics &&
+        (!animate ||
+            focus <= 0 ||
+            position <= band.steps.first.start ||
+            !band.hasSlow);
+    final poses = noGlow ? null : <(Rect, double)>[];
+    if (poses != null) {
+      for (final piece in band.ink) {
+        final pose = piece.placed(position, animate, origin);
+        poses.add(pose);
+        final glow = .4 * pose.$2 * focus;
+        if (glow > .004) {
+          canvas.drawImageRect(
+            image,
+            piece.source,
+            pose.$1,
+            (glowPaint ??= Paint()..imageFilter = _sweepGlowBlur)
+              ..color = Colors.white.withValues(alpha: glow),
+          );
+        }
       }
     }
     final ramp = coating.shader != null;
     if (ramp) canvas.saveLayer(rect, Paint());
     for (var i = 0; i < band.ink.length; i++) {
       final piece = band.ink[i];
-      final (dst, emphasis) = poses[i];
+      final (dst, emphasis) =
+          poses?[i] ?? piece.placed(position, animate, origin);
       canvas.drawImageRect(image, piece.source, dst, ramp ? paint : coating);
       if (glyphs == null ||
           focus <= .001 ||

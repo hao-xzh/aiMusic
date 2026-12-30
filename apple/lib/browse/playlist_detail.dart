@@ -252,10 +252,13 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
     final count = busy ? '正在加载…' : '${_tracks.length} 首歌曲';
     final name = group?.lead.name ?? '我的云盘';
     final error = _error ?? _catalog?.errors.firstOrNull;
-    final Widget? notice;
+    final phone = phoneLayout(context);
+    final inlineNotice = phone && (tracks.isNotEmpty || busy);
+    final _Notice? notice;
     if (error != null) {
       notice = _Notice(
         error,
+        inline: inlineNotice,
         action: cloud ? '重试' : '查看详情',
         onAction: _loading
             ? null
@@ -264,13 +267,14 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
     } else if (_catalog?.pending.isNotEmpty ?? false) {
       notice = _Notice(
         '有歌曲待同步',
+        inline: inlineNotice,
         action: '查看详情',
         onAction: _loading ? null : _details,
       );
     } else if (!busy && _tracks.isEmpty) {
       notice = _Notice(cloud ? '云盘暂无歌曲' : '暂无歌曲');
     } else if (matches != null && matches.isEmpty) {
-      notice = const _Notice('没有匹配的歌曲');
+      notice = _Notice('没有匹配的歌曲', inline: inlineNotice);
     } else {
       notice = null;
     }
@@ -289,7 +293,7 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
       onChanged: () => _load(refresh: true),
     );
 
-    if (isDesktop || phoneLayout(context)) {
+    if (isDesktop || phone) {
       return _DesktopPlaylist(
         group: group,
         cover: cover,

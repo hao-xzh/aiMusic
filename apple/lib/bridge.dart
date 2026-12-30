@@ -20,6 +20,22 @@ class Bridge {
 
   static dynamic _identity(dynamic value) => value;
 
+  // One independent worker can signal a whole transition, even when both
+  // track analyses are occupying their own workers. Use the same native
+  // cancellation path for active requests and jobs that have yet to start.
+  static Future<void> cancelAudioRequests(List<String> ids) => Isolate.run(() {
+    for (final id in ids) {
+      try {
+        _invokeAndDecode(
+          'audio_cancel_features',
+          jsonEncode({'requestId': id}),
+        );
+      } on BridgeException {
+        // Cancellation is best effort. Still signal the remaining requests.
+      }
+    }
+  });
+
   // Use a static projector so no UI state is sent to the bridge isolate.
   static Future<T> callMapped<T>(
     String command,

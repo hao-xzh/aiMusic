@@ -33,19 +33,22 @@ class _LyricsView extends StatefulWidget {
 }
 
 class _LyricsViewState extends State<_LyricsView>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final _time = Stopwatch()..start();
   final _repaint = ValueNotifier<int>(0);
   final _hdr = PipoHdrLyricsController();
   late final Ticker _ticker;
   late ValueNotifier<int> _clock;
+  bool _tickerEnabled = true, _clockSuspended = false;
   List<_LyricSlot> _slots = [];
   Object? _measureKey;
+  bool _measuredFromClock = false;
   late double _typeWindow = widget.typeWindow;
   Rect? _maskedDisc;
   List<List<double>> _discRings = const [];
   late bool _hdrEligible;
   Set<_LyricSlot> _painted = {};
+  (int, int, int)? _lastInk;
   final _expansions = <(int, int)>[];
   bool _clockRunning = false;
   int _lastLayoutPosition = 0, _enterAt = -1000, _fadeUntil = 0;
@@ -80,9 +83,6 @@ class _LyricsViewState extends State<_LyricsView>
   Pipo get _app => widget.app;
   int get _now => _time.elapsedMilliseconds;
   int get _position => _rawPosition;
-  List<_Lyric> get _desktopLines => identical(_timing?._document, widget.lines)
-      ? _timing!._lines
-      : widget.lines;
 
   @override
   void initState() {
@@ -94,8 +94,48 @@ class _LyricsViewState extends State<_LyricsView>
     _clock = _app.clock;
     _updateLyricTiming();
     _resetClock();
+    if (_androidLyrics) WidgetsBinding.instance.addObserver(this);
     _clock.addListener(_readClock);
     _updateTicker();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_androidLyrics) return;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncClockListener();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (mounted && _syncClockListener()) setState(() {});
+  }
+
+  // Muting the ticker alone leaves progress notifications running. A stale
+  // frame position would turn ordinary background progress into repeated seeks.
+  bool _syncClockListener() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final suspend =
+        widget.centered &&
+        (!widget.visible ||
+            !_tickerEnabled ||
+            (lifecycle != null && lifecycle != AppLifecycleState.resumed));
+    if (_clockSuspended == suspend) return false;
+    _clockSuspended = suspend;
+    if (suspend) {
+      _clock.removeListener(_readClock);
+    } else {
+      _clock.addListener(_readClock);
+      _resetClock();
+      if (widget.centered) _reflow(_mediaAt);
+      if (!_app.lyricSeekPending && _active != _focusAt(_position)) {
+        _follow(_mediaAt, direct: true);
+      }
+      _fadeUntil = _mediaAt + 260;
+    }
+    _updateTicker();
+    return !suspend;
   }
 
   void _resetClock() {
@@ -135,7 +175,7 @@ class _LyricsViewState extends State<_LyricsView>
     if (changedClock) {
       _clock.removeListener(_readClock);
       _clock = _app.clock;
-      _clock.addListener(_readClock);
+      if (!_clockSuspended) _clock.addListener(_readClock);
       _resetClock();
       _holdUntil = 0;
       _seekTarget = null;
@@ -158,11 +198,13 @@ class _LyricsViewState extends State<_LyricsView>
       }
       if (widget.lines.isNotEmpty && oldWidget.lines.isEmpty) _enterAt = _now;
     }
+    if (_androidLyrics) _syncClockListener();
     _updateTicker();
   }
 
   @override
   void dispose() {
+    if (_androidLyrics) WidgetsBinding.instance.removeObserver(this);
     _timing?.removeListener(_onLyricTiming);
     _clock.removeListener(_readClock);
     _ticker.dispose();
@@ -183,6 +225,7 @@ class _LyricsViewState extends State<_LyricsView>
   void _updateTicker() {
     final motion =
         widget.visible &&
+        !_clockSuspended &&
         (_playingLyrics ||
             _transition ||
             _fling != null ||
@@ -375,10 +418,56 @@ class _LyricsViewState extends State<_LyricsView>
         oldAnchor != _active ||
         oldSeekSlot != _macSeekSlot) {
       setState(() {});
-    } else if (oldPosition != _position || widget.centered) {
+    } else if (widget.centered ? _inkChanged() : oldPosition != _position) {
       _repaint.value++;
     }
     _updateTicker();
+  }
+
+  (int, int, int) _readInkTime() {
+    final position = _position;
+    final now = _now;
+    final current = widget.centered ? _timeline.current(position) : -1;
+    final sample = (position, now, current);
+    if (_androidLyrics && widget.centered) _lastInk = sample;
+    return sample;
+  }
+
+  // Keep sampling the clock and following every frame. Only skip repainting
+  // an unchanged viewport between vocal boundaries or at a frozen position.
+  bool _inkChanged() {
+    final last = _lastInk;
+    if (last == null || _painted.isEmpty) return true;
+    final (before, at, current) = last;
+    final position = _position;
+    final moved = position != before;
+    if (moved &&
+        (position < before || _timeline.current(position) != current)) {
+      return true;
+    }
+    for (final slot in _painted) {
+      final line = slot.line;
+      if (line.interlude) {
+        if (moved && position >= line.start && before < line.end) return true;
+        continue;
+      }
+      if (slot.focusFade.changingAt(at) || slot.blurFade.changingAt(at)) {
+        return true;
+      }
+      for (final vocal in slot.vocals) {
+        if (moved &&
+            ((vocal.height > 0 && vocal.text.movesBetween(before, position)) ||
+                (before < vocal.start && position >= vocal.start) ||
+                (before <= vocal.end && position > vocal.end))) {
+          return true;
+        }
+        if (vocal.height > 0 &&
+            (vocal.color.changingAt(at) || vocal.past.changingAt(at))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   double get _minOffset => -math.min(_height * .18, 70.0);
@@ -728,10 +817,10 @@ class _LyricsViewState extends State<_LyricsView>
     final typeHeight = box.maxHeight * (phone ? _typeWindow : 1);
     final inset = portraitPhone ? 24.0 : 0.0;
     final available = math.max(1.0, box.maxWidth - 2 * inset);
+    final scale = widget.horizontal ? (phone ? .88 * 32 / 34 : .88) : 1.0;
     final font = widget.centered && _macPlayer
         ? math.min(box.maxWidth / 13.5, box.maxHeight / 16.2).clamp(20.0, 40.0)
-        : math.min(available / 10, typeHeight / 6).clamp(28.0, 34.0) *
-              (widget.horizontal ? .88 : 1.0);
+        : math.min(available / 10, typeHeight / 6).clamp(28.0, 34.0) * scale;
     // Landscape focus grows rightward from the fixed left edge. Portrait
     // can still use both side gutters for the same 5% zoom.
     final lineWidth = leftAligned
@@ -740,8 +829,17 @@ class _LyricsViewState extends State<_LyricsView>
         ? math.min(available, (available + inset - 2 / density) / 1.05)
         : (box.maxWidth - 4) / 1.05;
     final artist = widget.centered ? _app.current?.artist ?? '' : '';
+    final fromClock = identical(_timing?._document, widget.lines);
+    final android = phone && _androidLyrics;
+    final layout = fromClock
+        ? _timing!._lines
+        : android
+        ? _layoutLyrics(widget.lines, artist)
+        : null;
     final key = (
-      _desktopLines,
+      layout ?? widget.lines,
+      android ? _clock : null,
+      android ? _app.lyricVersion : null,
       artist,
       box.maxWidth,
       box.maxHeight,
@@ -753,9 +851,35 @@ class _LyricsViewState extends State<_LyricsView>
       widget.centered,
       leftAligned,
     );
-    if (_measureKey == key) return;
+    final changedSource = _measuredFromClock != fromClock;
+    _measuredFromClock = fromClock;
+    final reuse = _measureKey == key;
+    if (reuse && !(android && changedSource)) return;
     _measureKey = key;
     _height = box.maxHeight;
+    _lastLayoutPosition = _position;
+    if (widget.centered) {
+      _entry = _reduced
+          ? 1
+          : _lineSwitch.transform(((_now - _enterAt) / 90).clamp(0.0, 1.0));
+    }
+    if (reuse) {
+      // Queue entry/exit used to rebuild every paragraph. Reset the same
+      // transient state and recompute voice heights, keeping shaped glyphs.
+      var top = 0.0;
+      for (final slot in _slots) {
+        slot.focusFade.reset();
+        slot.blurFade.reset();
+        for (final vocal in slot.vocals) {
+          vocal.color.reset();
+          vocal.past.reset();
+        }
+        slot.reflow(top, _position, _translationProgress);
+        top += slot.height;
+      }
+      _resetFollow();
+      return;
+    }
     final padding = widget.centered
         ? (box.maxHeight * .044).clamp(9.0, 31.0)
         : widget.horizontal
@@ -763,18 +887,12 @@ class _LyricsViewState extends State<_LyricsView>
         : 7.75;
     final replacement = <_LyricSlot>[];
     _expansions.clear();
-    _lastLayoutPosition = _position;
-    if (widget.centered) {
-      _entry = _reduced
-          ? 1
-          : _lineSwitch.transform(((_now - _enterAt) / 90).clamp(0.0, 1.0));
-    }
     var top = 0.0;
-    final layoutLines = widget.centered
-        ? identical(_timing?._document, widget.lines)
-              ? _desktopLines
-              : _LyricTimeline.layoutLines(_desktopLines, artist)
-        : widget.lines;
+    final layoutLines =
+        layout ??
+        (widget.centered
+            ? _LyricTimeline.layoutLines(widget.lines, artist)
+            : widget.lines);
     for (final line in layoutLines) {
       final row = _LyricSlot(
         line,
@@ -814,14 +932,20 @@ class _LyricsViewState extends State<_LyricsView>
         : supportsStaticLyricHdr;
     if (widget.centered) {
       _timeline = _LyricTimeline(replacement);
-      _macSeekSlot = -1;
-      _pendingSeek = -1;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       for (final slot in previous) {
         slot.dispose();
       }
     });
+    _resetFollow();
+  }
+
+  void _resetFollow() {
+    if (widget.centered) {
+      _macSeekSlot = -1;
+      _pendingSeek = -1;
+    }
     _active = _focusAt(_position);
     _cascade.clear();
     _held = const {};
@@ -998,7 +1122,7 @@ class _LyricsViewState extends State<_LyricsView>
             focusY: _anchor,
             entry: widget.rowReveal * _entry,
             selected: _selectedRow(now),
-            readTime: () => (_position, _now),
+            readTime: _readInkTime,
             repaint: _repaint,
             hdr: hdrActive ? _hdr : null,
             scale: scale,
@@ -1216,6 +1340,17 @@ class _LyricFragment {
   final selections = <_TimedSelection>[];
   List<_SweepBand>? _bands;
   List<_SweepBand> get bands => _bands ??= _sweepBands(this);
+  bool movesBetween(int before, int position) {
+    if (selections.isEmpty) return false;
+    // Never force paragraph shaping for a hidden or not-yet-painted row.
+    final prepared = _bands;
+    if (prepared == null) return true;
+    for (final band in prepared) {
+      if (band.movesBetween(before, position)) return true;
+    }
+    return false;
+  }
+
   final _tints = <Color, TextPainter>{};
   final _maskId = Object();
 
@@ -1469,7 +1604,7 @@ class _LyricsPainter extends CustomPainter {
   final int anchor;
   final bool browsing;
   final _CoverPalette palette;
-  final (int, int) Function() readTime;
+  final (int, int, int) Function() readTime;
   final PipoHdrLyricsController? hdr;
   final double scale;
   final bool centered, animateFocus;
@@ -1516,8 +1651,7 @@ class _LyricsPainter extends CustomPainter {
     // Clip before applying the edge fade, including partially visible rows.
     canvas.save();
     canvas.clipRect(Offset.zero & size, doAntiAlias: false);
-    final (position, now) = readTime();
-    final current = centered ? timeline.current(position) : -1;
+    final (position, now, current) = readTime();
     final glyphs = hdr?.enabled == true ? <PipoHdrLyricGlyph>[] : null;
     for (final (slot, top, index) in rows) {
       final line = slot.line;

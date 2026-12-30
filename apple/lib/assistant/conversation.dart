@@ -8,10 +8,18 @@ const _personas = {
   'jianghu': '仗义老炮儿，放歌讲味道。带一点江湖气。',
 };
 
-const _systemPrompt = '''
+const _queuePrompt =
+    '自动推荐优先选首选平台的歌曲，其他平台补齐。尊重用户指定的平台、曲目、歌单和曲序。'
+    '排歌时只选歌、安排顺序并使用普通播放队列，由播放器按用户设置自动衔接。'
+    '不要分析或编辑音频，也不要分轨、制作混音、渲染或选择过渡。';
+
+const _systemPrompt =
+    '''
 你是 Pipo，应用里的音乐助理。用用户的语言自然回答。
 用户自然说出想听歌、推荐歌或指定歌单时，默认帮用户选曲、排队和播放。
 用户明确只想讨论、查看推荐或暂不播放时，遵从限制。
+$_queuePrompt
+自动推荐使用 select_tracks。用户指定平台时用 search_tracks 的 platform 限定来源，按真实曲目键排歌。
 使用工具读取真实音乐数据、当前播放、历史和歌单，执行用户要求的动作。
 依据真实工具回执回答。找不到、失败或仅已受理时，明确当前结果。
 不要虚构曲目 ID、播放状态、工具能力、听感、记忆或操作成功。仅用工具返回的真实引用。
@@ -126,12 +134,10 @@ class _Assistant extends ChangeNotifier {
   Future<void> _saved = Future.value();
   File? _historyFile;
   _AgentTask? _checkpoint;
-  late final _studioProjects = _StudioProjects(app);
   _MixtapeBook _mixtape = _MixtapeBook();
   int _backgroundToken = -1;
   static const _lifecycle = MethodChannel('pipo/assistant_lifecycle');
   int _sequence = 0;
-  _ToolTurn? _taskTools;
   bool hydrated = false;
   bool pending = false;
   bool starting = false;
@@ -150,9 +156,6 @@ class _Assistant extends ChangeNotifier {
     _accountScope = next;
     _sequence++;
     _releaseBackground();
-    final activeTool = _taskTools;
-    _taskTools = null;
-    if (activeTool != null) unawaited(activeTool.cancelStudio());
     if (live.active) unawaited(live.end(saveTranscript: false));
     unawaited(dictation.cancel());
     _captionTimer?.cancel();
@@ -392,6 +395,11 @@ class _Assistant extends ChangeNotifier {
     await ready;
     final task = _checkpoint;
     if (task == null || load != _loadEpoch || pending || starting) return;
+    if (task.containsProduction) {
+      // Preserve any previously delivered cards without resuming the job.
+      stop();
+      return;
+    }
     final token = _begin();
     try {
       await _holdInBackground(token);
@@ -453,9 +461,6 @@ class _Assistant extends ChangeNotifier {
     _releaseBackground();
     if (!pending || _checkpoint == null) return;
     _sequence++;
-    final tools = _taskTools;
-    _taskTools = null;
-    if (tools != null) unawaited(tools.cancelStudio());
     pending = false;
     activeSteps.clear();
     notice = '后台任务已暂停，返回对话后可恢复';
@@ -488,7 +493,6 @@ class _Assistant extends ChangeNotifier {
     if (!_current(token)) return;
     _releaseBackground();
     activeSteps.clear();
-    _taskTools = null;
     pending = false;
     notifyListeners();
   }
@@ -502,7 +506,6 @@ class _Assistant extends ChangeNotifier {
   }) async {
     final turn = tools.createTurn(task).._remember(task.found);
     final checkpoint = task;
-    _taskTools = turn;
     var reply = '';
     while (task.round < 12 && _current(token)) {
       if (task.stage.isEmpty) {
@@ -556,9 +559,7 @@ class _Assistant extends ChangeNotifier {
         activeSteps.add(step);
         notifyListeners();
 
-        final effect =
-            args == null ||
-                !(_isEffect(name, args) || name == 'refresh_studio_metadata')
+        final effect = args == null || !_isEffect(name, args)
             ? null
             : _effectKey(name, {
                 ...args,
@@ -597,7 +598,6 @@ class _Assistant extends ChangeNotifier {
             args,
             userText: task.text,
             valid: () => _current(token),
-            cards: task.cards,
           );
           if (!_current(token)) return;
           if (effect != null) {
@@ -610,14 +610,6 @@ class _Assistant extends ChangeNotifier {
         step.active = false;
         step.failed = result['ok'] == false || result['status'] == 'partial';
         step.detail = _string(result['message']);
-        if (name == 'publish_mixtape_workbench' &&
-            result['published'] == true) {
-          final mix = _MixtapeResult.fromJson(result);
-          if (mix.id.isNotEmpty &&
-              !task.mixes.any((item) => item.id == mix.id)) {
-            task.mixes.add(mix);
-          }
-        }
         task.found = turn.found.values.toList();
         task.record(call, result);
         notifyListeners();
@@ -735,9 +727,6 @@ class _Assistant extends ChangeNotifier {
     if (!pending && _checkpoint == null) return;
     final token = ++_sequence;
     _releaseBackground();
-    final tools = _taskTools;
-    _taskTools = null;
-    if (tools != null) unawaited(tools.cancelStudio());
     final task = _checkpoint;
     final unknown = task?.inFlight == true;
     final steps = List<_Step>.of(task?.steps ?? activeSteps);
@@ -748,7 +737,9 @@ class _Assistant extends ChangeNotifier {
       }
     }
     _checkpoint = null;
-    if (steps.isNotEmpty) {
+    if (steps.isNotEmpty ||
+        task?.cards.isNotEmpty == true ||
+        task?.mixes.isNotEmpty == true) {
       messages.add(
         _Turn(
           'assistant',

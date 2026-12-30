@@ -70,7 +70,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       previewStart = null;
       previewing.value = null;
     }
-    _cover.value = app.current?.cover ?? '';
+    _cover.value = app.artworkTrack?.cover ?? '';
     if (key != _printKey) {
       _printKey = key;
       _spin.reset();
@@ -151,7 +151,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   Track? displayedTrack(Pipo app) =>
       app.page == PageId.queue && _waitingCover != null
       ? _waitingCover
-      : app.current;
+      : app.artworkTrack;
 
   Future<void> play(
     Pipo app,
@@ -177,9 +177,9 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       _clearFlight();
     }
     final viewport = _viewport;
-    final previous = target.currentContext != null ? app.current : null;
+    final previous = target.currentContext != null ? app.artworkTrack : null;
     final angle = _spin.value * 2 * math.pi;
-    _waitingCover = animate ? app.current : null;
+    _waitingCover = animate ? app.artworkTrack : null;
     _awaitingJump = true;
     try {
       if (index == app.index) {
@@ -350,6 +350,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
                 animation: _progress,
                 child: DiscFace(
                   incoming,
+                  inFlight: !_macPlayer,
                   resolution: _fromDisc
                       ? DiscFace.rackSize
                       : DiscFace.gallerySize,

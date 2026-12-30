@@ -84,9 +84,7 @@ bool _matchesObject(Json schema, Json value) {
 const _taskOnlyTools = {'get_execution_context', 'get_tool_result'};
 
 final _tools = <String, _Tool>{
-  for (final tool in _workbenchTools) tool.name: tool,
   _retryFavoriteTool.name: _retryFavoriteTool,
-  _refreshStudioMetadataTool.name: _refreshStudioMetadataTool,
   _onlineMediaTool.name: _onlineMediaTool,
   _selectTracksTool.name: _selectTracksTool,
 
@@ -259,38 +257,6 @@ final _tools = <String, _Tool>{
       },
       ['tool_call_id'],
     ),
-    const _Tool(
-      'get_studio_capabilities',
-      '查看音乐编辑能力',
-      'Read Apple Studio tools for analysis or editing an existing authorized audio recording.',
-      {},
-    ),
-    const _Tool(
-      'studio_tool',
-      '处理音频',
-      'Use an available Studio operation returned by get_studio_capabilities. Use track_key from Pipo. '
-          'Editing delivers a playable result card. Only edit when explicitly requested. '
-          'time_stretch adjusts speed and pitch. list_models reports installed source separation models. '
-          'separate_stems separates a local or cached track into vocals, drums, bass and other. '
-          'For project operations use an actual project_id with expected_revision, operation_id and arguments. '
-          'For a project audio input use arguments.asset_id from that project. '
-          'Tools that accept arguments.path require the exact registered artifact reference from a Studio receipt, never a device path. '
-          'Poll get_job for accepted jobs and apply them explicitly using apply_job_result.',
-      {
-        'tool': _text,
-        'track_key': _text,
-        'speed': {'type': 'number'},
-        'pitch_semitones': {'type': 'number'},
-        'preserve_formants': _boolean,
-        'start_ms': _integer,
-        'end_ms': _integer,
-        'project_id': _text,
-        'expected_revision': _integer,
-        'operation_id': _text,
-        'arguments': {'type': 'object'},
-      },
-      ['tool'],
-    ),
     _Tool(
       'taste_memory',
       '读取或更新偏好',
@@ -368,7 +334,6 @@ class _AssistantTools {
   String _queue = '';
   String _mode = '';
   bool mutating = false;
-  bool studioBusy = false;
   _FavoriteRetry? favoriteRetry;
   final selectionDrafts = <String, _SelectionDraft>{};
 
@@ -429,7 +394,6 @@ class _ToolTurn {
   Pipo get app => _shared.owner.app;
   bool get _localAssistantQueue => isDesktop && !app.externalPlayback;
   final found = <String, Track>{};
-  String? _studioRequestId;
 
   List<Json> get schemas => [
     for (final tool in _tools.values)
@@ -441,14 +405,16 @@ class _ToolTurn {
     ...app.library,
     ...app.history,
     ...app.home,
-    ..._shared.owner._mixtape.knownTracks,
     ..._shared.owner.messages.reversed.take(40).expand((turn) => turn.tracks),
     ...found.values,
-  ].where((song) => AppleMusic.supportsProvider(song.provider));
+  ].where(_availableToAssistant);
+
+  bool _availableToAssistant(Track track) =>
+      supportsMusicSource(track.provider) && !_isSavedRecording(track);
 
   Track? _find(String key) {
     final cached = found[key];
-    if (cached != null && AppleMusic.supportsProvider(cached.provider)) {
+    if (cached != null && _availableToAssistant(cached)) {
       return cached;
     }
     return _known.where((song) => song.key == key).firstOrNull;
@@ -456,7 +422,10 @@ class _ToolTurn {
 
   List<Track> _distinct(Iterable<Track> tracks) => {
     for (final track in tracks.where(
-      (song) => song.id.isNotEmpty && song.id != 'null',
+      (song) =>
+          song.id.isNotEmpty &&
+          song.id != 'null' &&
+          _availableToAssistant(song),
     ))
       track.key: track,
   }.values.toList();
@@ -486,6 +455,7 @@ class _ToolTurn {
 
   void _remember(Iterable<Track> tracks) {
     for (final track in tracks) {
+      if (!_availableToAssistant(track)) continue;
       found.remove(track.key);
       found[track.key] = track;
     }
@@ -499,10 +469,12 @@ class _ToolTurn {
     Json args, {
     String userText = '',
     bool Function()? valid,
-    List<Track>? cards,
   }) async {
     final tool = _tools[name];
     if (tool == null || !tool.validates(args)) return _failed('工具或参数不可用。');
+    if (!supportsMusicSource(_string(args['platform']))) {
+      return _failed('当前音源暂不可用');
+    }
     if (valid?.call() == false) return _failed('任务已停止。');
     Future<Json> mutate(Future<Json> Function() run) =>
         _shared.mutate(args, name, run, valid);
@@ -565,8 +537,6 @@ class _ToolTurn {
           return await mutate(() => _favorite(args, name, valid));
         case 'retry_favorite':
           return await mutate(() => _retryFavorite(valid));
-        case 'refresh_studio_metadata':
-          return await _refreshStudioMetadata(args, valid);
         case 'analyze_online_media':
           return await _onlineMediaMetadata(args, valid);
         case 'modify_playlist_current':
@@ -576,48 +546,6 @@ class _ToolTurn {
           return _readTask(args);
         case 'get_tool_result':
           return _readReceipt(args);
-        case 'get_studio_capabilities':
-          return {
-            'ok': true,
-            'tools': [
-              {
-                'name': 'time_stretch',
-                'speed_range': [.25, 4],
-                'pitch_semitones_range': [-24, 24],
-                'produces_audio': true,
-              },
-              {'name': 'analyze_audio', 'produces_audio': false},
-              {'name': 'list_models', 'produces_audio': false},
-              {
-                'name': 'separate_stems',
-                'produces_audio': true,
-                'source': 'local_or_cached',
-                'stems': ['vocals', 'drums', 'bass', 'other'],
-              },
-              for (final tool in _StudioProjects.directTools)
-                {'name': tool, 'scope': 'studio_project'},
-              for (final tool in _StudioProjects.jobTools)
-                {'name': tool, 'scope': 'studio_project_job'},
-            ],
-          };
-        case 'studio_tool':
-          if (_usesStudioProject(args)) {
-            return await _studioProject(args, cards, valid);
-          }
-          return await _studio(args, cards, valid);
-        case 'load_production_tools':
-        case 'prepare_mixtape_audio':
-        case 'open_mixtape_workbench':
-        case 'get_mixtape_workbench':
-        case 'check_mixtape_order':
-        case 'publish_mixtape_workbench':
-        case 'inspect_mixtape_audio':
-        case 'analyze_mixtape_pair':
-        case 'try_mixtape_transition':
-        case 'get_mixtape_quality':
-        case 'deliver_studio_mixtape':
-        case 'play_studio_mixtape':
-          return await _workbench(name, args, cards, valid);
         case 'taste_memory':
           if (args['operation'] == 'search') {
             return await _shared.owner.taste(args, userText, valid);
@@ -791,6 +719,18 @@ class _ToolTurn {
         (operation == 'replace' ||
             operation == 'play' && (queued < 0 || tracks.length > 1));
     String? appliedContinuation;
+    int? selectionRevision;
+    String switchedTo(Track requested) {
+      // Automatic skips keep this selection. A later user action owns its own.
+      final current =
+          !app.externalPlayback &&
+              selectionRevision == app.playbackSelectionRevision &&
+              (app.playing || app.loading)
+          ? app.current
+          : null;
+      return '已切换到 ${(current ?? requested).title}';
+    }
+
     if (local &&
         selected != null &&
         (newLocalQueue || operation == 'insert' || operation == 'append')) {
@@ -823,7 +763,7 @@ class _ToolTurn {
         final goal = policy == null
             ? _continuationGoal(args, _namedArtists(args, userText))
             : _json(policy['goal']);
-        final applied = await app.playAssistantQueue(
+        final playback = app.playAssistantQueue(
           tracks,
           continuation: continuation,
           goal: goal,
@@ -831,7 +771,8 @@ class _ToolTurn {
           preserveCurrent:
               operation == 'replace' && args['preserve_current'] == true,
         );
-        if (!applied) {
+        selectionRevision = app.playbackSelectionRevision;
+        if (!await playback) {
           return _failed(app.playbackError ?? '新播放队列未应用，请重新查询播放状态。');
         }
         appliedContinuation = continuation;
@@ -857,8 +798,10 @@ class _ToolTurn {
           }
         }
         if (args['jump'] == true) {
-          await app.jump(at + 1);
-          message = '已切换到 ${selected!.title}';
+          final playback = app.jump(at + 1);
+          selectionRevision = app.playbackSelectionRevision;
+          await playback;
+          message = switchedTo(selected!);
         }
       case 'append':
         if (tracks.isEmpty) return _failed('需要指定歌曲。');
@@ -879,13 +822,11 @@ class _ToolTurn {
       case 'play':
         if (selected != null) {
           if (!newLocalQueue) {
-            if (queued >= 0) {
-              await app.jump(queued);
-            } else {
-              await app.play(tracks);
-            }
+            final playback = queued >= 0 ? app.jump(queued) : app.play(tracks);
+            selectionRevision = app.playbackSelectionRevision;
+            await playback;
           }
-          message = '已切换到 ${selected.title}';
+          message = switchedTo(selected);
         } else {
           if (app.current == null) return _failed('当前没有可播放的曲目。');
           await app.setPlaying(true);
@@ -991,7 +932,6 @@ class _ToolTurn {
       'tracks',
       'tool_results',
       'user_inputs',
-      'drafts',
       'history',
     ].contains(section)) {
       return _failed('当前未提供此任务记录范围。');
@@ -1007,13 +947,6 @@ class _ToolTurn {
         },
       ),
       'user_inputs' => [task.text],
-      'drafts' => _book.drafts.values.map(
-        (draft) => {
-          'workbench_id': draft['id'],
-          'scene': draft['scene'],
-          'published': draft['published'],
-        },
-      ),
       'history' => _shared.owner.messages.map(
         (message) => {'role': message.role, 'text': message.text},
       ),
@@ -1074,188 +1007,6 @@ class _ToolTurn {
       'result': page?.rows ?? data,
       'next_offset': page?.next,
     };
-  }
-
-  Future<Json> _studioJob(
-    String name,
-    bool Function()? valid,
-    Future<Json> Function(String request) run,
-  ) async {
-    if (_shared.studioBusy) return _failed('正在处理另一条音频，请稍后再试。');
-    if (valid?.call() == false) return _failed('任务已停止。');
-    final request = _localId(name);
-    _shared.studioBusy = true;
-    _studioRequestId = request;
-    try {
-      return await run(request);
-    } on ArgumentError {
-      return _failed('该音频或参数无法用于此操作。');
-    } on StateError {
-      return _failed('无法读取可编辑的音频。');
-    } finally {
-      _shared.studioBusy = false;
-      _studioRequestId = null;
-    }
-  }
-
-  Future<Json> _studioProject(
-    Json args,
-    List<Track>? cards,
-    bool Function()? valid,
-  ) async {
-    final key = _string(args['track_key']);
-    final track = key.isEmpty ? null : _find(key);
-    if (key.isNotEmpty && track == null) return _failed('找不到指定曲目。');
-    final projects = _shared.owner._studioProjects;
-    final receipt = await projects.execute(args, track: track);
-    if (valid?.call() == false) return _failed('任务已停止。');
-    if (receipt['ok'] == true) {
-      for (final artifact in await projects.artifactTracks(receipt)) {
-        _showAudio(artifact, cards);
-      }
-    }
-    return receipt;
-  }
-
-  Future<Json> _studio(
-    Json args,
-    List<Track>? cards,
-    bool Function()? valid,
-  ) async {
-    final tool = _string(args['tool']);
-    if (tool == 'list_models') return app.studio({'command': 'list_models'});
-    final track = _find(_string(args['track_key']));
-    if (track == null) return _failed('找不到指定曲目，请重新选择。');
-    if (!['time_stretch', 'analyze_audio', 'separate_stems'].contains(tool)) {
-      return _failed('请选择 Studio 支持的操作。');
-    }
-    if (_shared.studioBusy) return _failed('正在处理另一条音频，请稍后再试。');
-    _shared.studioBusy = true;
-    final request = 'assistant-${DateTime.now().microsecondsSinceEpoch}';
-    _studioRequestId = request;
-    try {
-      if (tool == 'separate_stems') {
-        final start = args['start_ms'] as int?;
-        final end = args['end_ms'] as int?;
-        if ((start ?? 0) < 0 || (end != null && end - (start ?? 0) < 186)) {
-          return _failed('需要有效的分轨时间范围。');
-        }
-        final result = await app.studio({
-          'command': 'separate_stems',
-          'track': track.toJson(),
-          'request_id': request,
-          'startMs': ?start,
-          'endMs': ?end,
-        });
-        if (valid?.call() == false) return _failed('任务已停止。');
-        final rows = result['stems'];
-        if (result['ok'] != true || rows is! List) {
-          return _failed(
-            _string(result['message']).isEmpty
-                ? '未生成分轨音频。'
-                : _string(result['message']),
-          );
-        }
-        final outputs = <Json>[];
-        final tracks = <Track>[];
-        for (final row in rows.map(_json)) {
-          final output = _json(row['track']);
-          if (output.isEmpty) continue;
-          final stem = Track.fromJson(output);
-          tracks.add(stem);
-          outputs.add({
-            'stem': row['stem'],
-            'asset_id': row['asset_id'],
-            'track': _trackRow(stem),
-          });
-        }
-        if (tracks.length != 4) return _failed('未生成完整的四条声部。');
-        _remember(tracks);
-        cards?.addAll(tracks);
-        return {
-          'ok': true,
-          'backend': result['backend'],
-          'message': '已分离人声、鼓、贝斯和其他乐器',
-          'stems': outputs,
-        };
-      }
-      if (tool == 'analyze_audio') {
-        final result = await app.studio({
-          'command': 'audio_get_features',
-          'track': track.toJson(),
-          'requestId': request,
-        });
-        if (valid?.call() == false) return _failed('任务已停止。');
-        final summary = <String, dynamic>{};
-        // Keep Acoustics units intact: seconds and RMS dBFS are distinct
-        // from the optional millisecond and LUFS fields.
-        for (final key in [
-          'bpm',
-          'bpmConfidence',
-          'tonalKey',
-          'tonalConfidence',
-          'durationS',
-          'rmsDb',
-          'tempo',
-          'key',
-          'durationMs',
-          'loudnessLufs',
-          'confidence',
-          'beatCount',
-        ]) {
-          if (result[key] != null) summary[key] = result[key];
-        }
-        if (result['ok'] == false || summary.isEmpty) {
-          final message = _string(result['message']);
-          return _failed(message.isEmpty ? '未能读取音频分析。' : message);
-        }
-        return {
-          'ok': true,
-          'message': '已读取音频分析',
-          'track': _trackRow(track),
-          'features': summary,
-        };
-      }
-      final speed = args['speed'] as num? ?? 1;
-      final pitch = args['pitch_semitones'] as num? ?? 0;
-      if (speed < .25 || speed > 4 || pitch < -24 || pitch > 24) {
-        return _failed('变速或移调超出支持范围。');
-      }
-      final result = await app.studio({
-        'command': 'studio_transform',
-        'track': track.toJson(),
-        'request_id': request,
-        'speed': speed,
-        'pitch_semitones': pitch,
-        'preserve_formants': args['preserve_formants'] ?? true,
-      });
-      if (valid?.call() == false) return _failed('任务已停止。');
-      final output = _json(result['track']);
-      if (result['ok'] != true || output.isEmpty) {
-        return _failed('音频编辑没有生成可播放的结果。');
-      }
-      final edited = Track.fromJson(output);
-      _remember([edited]);
-      cards?.add(edited);
-      return {'ok': true, 'message': '已生成可播放的音频', 'track': _trackRow(edited)};
-    } on ArgumentError {
-      return _failed('该音频或参数无法用于此编辑操作。');
-    } on StateError {
-      return _failed('无法读取可编辑的音频。');
-    } finally {
-      _studioRequestId = null;
-      _shared.studioBusy = false;
-    }
-  }
-
-  Future<void> cancelStudio() async {
-    final active = _studioRequestId;
-    if (active == null) return;
-    try {
-      await app.studio({'command': 'studio_cancel', 'request_id': active});
-    } on Exception {
-      // A finished native operation may have already released its request.
-    }
   }
 
   Future<Json> _favorite(Json args, String tool, bool Function()? valid) async {

@@ -12,7 +12,6 @@ import 'package:just_audio/just_audio.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
-import 'apple_music.dart';
 import 'core.dart';
 import 'player.dart' show roomLyricRows;
 
@@ -487,7 +486,7 @@ class RoomController extends ChangeNotifier {
     final items = <String, Track>{};
     for (final track in tracks) {
       final key = _trackId(track);
-      if (key == null || AppleMusic.isProvider(track.provider)) return false;
+      if (key == null) return false;
       items[key] = track;
     }
     final existing = {for (final t in queue) _trackId(t): t};

@@ -1,28 +1,8 @@
 part of '../browse.dart';
 
-final _songSeparators = RegExp(r'[\s\p{P}]', unicode: true);
-final _songSignatures = Expando<String>();
-
-String _normalizedSongField(String value) =>
-    value.toLowerCase().replaceAll(_songSeparators, '');
-
-String _songSignature(Track track) => _songSignatures[track] ??=
-    '${_normalizedSongField(track.title)}|${_normalizedSongField(track.artist)}';
-
-bool _sameRecording(Track left, Track right) {
-  if (left.key == right.key) return true;
-  if (left.provider == right.provider ||
-      left.artist.isEmpty ||
-      right.artist.isEmpty) {
-    return false;
-  }
-  if (_songSignature(left) != _songSignature(right)) return false;
-  if (left.durationMs <= 0 || right.durationMs <= 0) {
-    return left.album.isNotEmpty &&
-        _normalizedSongField(left.album) == _normalizedSongField(right.album);
-  }
-  return (left.durationMs - right.durationMs).abs() < 2400;
-}
+bool _sameRecording(Track left, Track right) =>
+    left.key == right.key ||
+    left.provider != right.provider && sameMusicRecording(left, right);
 
 class _PlaylistPending {
   const _PlaylistPending(
@@ -87,7 +67,7 @@ class _GroupCatalog {
       );
 
   String _targetSignature(Track track, Playlist target) =>
-      '${target.key}>${_songSignature(track)}';
+      '${target.key}>${recordingSignature(track)}';
 
   String _removedMember(String key, Playlist target) =>
       'pair:${group.key}>${target.key}>$key';
@@ -208,7 +188,7 @@ class _GroupCatalog {
     final manualPairs = _manualPairs(confirmed.values);
     for (final playlist in group.playlists) {
       for (final track in _byPlaylist[playlist.key] ?? <Track>[]) {
-        final signature = _songSignature(track);
+        final signature = recordingSignature(track);
         final same = firstBySignature[signature];
         if (sourceKeys.contains(track.key) ||
             (same?.any((item) => _sameRecording(item, track)) ?? false) ||
@@ -261,7 +241,7 @@ class _GroupCatalog {
         final targetTracks = <String, List<Track>>{};
         final targetKeys = <String>{};
         for (final track in snapshots[target.key]!) {
-          (targetTracks[_songSignature(track)] ??= []).add(track);
+          (targetTracks[recordingSignature(track)] ??= []).add(track);
           if (pairs.isNotEmpty) targetKeys.add(track.key);
         }
         for (final origin in group.playlists.where(
@@ -272,7 +252,7 @@ class _GroupCatalog {
                 (pairs[track.key]?.any(targetKeys.contains) ?? false)) {
               continue;
             }
-            final matched = targetTracks[_songSignature(track)];
+            final matched = targetTracks[recordingSignature(track)];
             if (matched?.any((item) => _sameRecording(track, item)) ?? false) {
               continue;
             }
@@ -397,11 +377,11 @@ class _GroupCatalog {
           if (matching.length == 1) {
             candidate = matching.single;
           } else {
-            final title = _normalizedSongField(track.title);
+            final title = normalizedSongField(track.title);
             final choices = matching.isNotEmpty
                 ? matching
                 : results.where(
-                    (item) => _normalizedSongField(item.title) == title,
+                    (item) => normalizedSongField(item.title) == title,
                   );
             return _PlaylistPending(
               track,

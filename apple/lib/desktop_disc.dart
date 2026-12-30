@@ -192,34 +192,28 @@ class _DiscCamera {
 class DiscPlane extends StatelessWidget {
   const DiscPlane.playing({super.key, required this.child})
     : _view = _View.player,
-      diameter = null,
-      lift = null,
-      projection = null,
-      dx = 0,
-      dy = 0;
+      _movingRim = false,
+      diameter = null;
   const DiscPlane._(
     this._view, {
     required this.child,
     this.diameter,
-    this.lift,
-    this.projection,
-    this.dx = 0,
-    this.dy = 0,
-  });
+    bool movingRim = false,
+  }) : _movingRim = movingRim;
   factory DiscPlane.flight({
     required Widget child,
     required double progress,
     required bool fromDisc,
+    bool movingRim = false,
   }) => DiscPlane._(
     _View.mix(fromDisc ? _View.focused : _View.flat, _View.player, progress),
+    movingRim: movingRim,
     child: child,
   );
+  final bool _movingRim;
   final Widget child;
   final _View _view;
-  final double dx, dy;
   final double? diameter;
-  final LayerLink? lift;
-  final Matrix4? projection;
 
   static Matrix4 playingProjection(double d) => _View.player.project(d);
   // The innermost band is centered at .066d with a stroke width of .002d.
@@ -257,21 +251,29 @@ class DiscPlane extends StatelessWidget {
     return [ring(frame.width / 2), ring(frame.width * _hubRadius)];
   }
 
-  Widget _plane(double d, {bool hitMetal = false}) => Transform(
+  Widget _plane(double d, {bool hitMetal = false, bool fitRim = false}) =>
+      _project(
+        _view.project(d),
+        _surface(child, hitDiameter: hitMetal ? d : null, fitRim: fitRim),
+      );
+
+  static Widget _project(
+    Matrix4 projection,
+    Widget surface, {
+    LayerLink? lift,
+  }) => Transform(
     alignment: Alignment.center,
-    transform: projection ?? _view.project(d, dx: dx, dy: dy),
+    transform: projection,
     child: lift == null
-        ? _surface(child, hitDiameter: hitMetal ? d : null)
-        : CompositedTransformTarget(
-            link: lift!,
-            child: const SizedBox.expand(),
-          ),
+        ? surface
+        : CompositedTransformTarget(link: lift, child: const SizedBox.expand()),
   );
 
   static Widget _surface(
     Widget child, {
     bool raised = false,
     double? hitDiameter,
+    bool fitRim = false,
   }) => Stack(
     fit: StackFit.expand,
     clipBehavior: Clip.none,
@@ -282,11 +284,18 @@ class DiscPlane extends StatelessWidget {
       child,
       IgnorePointer(
         ignoring: hitDiameter == null,
-        child: RepaintBoundary(
-          child: CustomPaint(
-            painter: _DiscFinish(raised: raised, hitDiameter: hitDiameter),
-          ),
-        ),
+        child: fitRim
+            ? const _FlightLayer(
+                CustomPaint(painter: _DiscFinish(raised: false)),
+              )
+            : RepaintBoundary(
+                child: CustomPaint(
+                  painter: _DiscFinish(
+                    raised: raised,
+                    hitDiameter: hitDiameter,
+                  ),
+                ),
+              ),
       ),
     ],
   );
@@ -296,9 +305,34 @@ class DiscPlane extends StatelessWidget {
     if (size != null) return _plane(size);
     final hitMetal = identical(_view, _View.player) && phoneLayout(context);
     return LayoutBuilder(
-      builder: (_, box) => _plane(box.maxWidth, hitMetal: hitMetal),
+      builder: (_, box) => _plane(
+        box.maxWidth,
+        hitMetal: hitMetal,
+        fitRim: _movingRim && _squareFlight(box),
+      ),
     );
   }
+}
+
+// Hero interpolates window-space edges independently. Keep the original
+// BoxFit.cover and circle geometry for a genuinely non-square source.
+bool _squareFlight(BoxConstraints box) =>
+    box.isTight && (box.maxWidth - box.maxHeight).abs() < 1e-7;
+
+// Reuse a display list at the print's existing design size. No bitmap is
+// captured, so the current transform and device scale still drive sampling.
+class _FlightLayer extends StatelessWidget {
+  const _FlightLayer(this.child);
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => FittedBox(
+    fit: BoxFit.fill,
+    child: SizedBox.square(
+      dimension: 400,
+      child: RepaintBoundary(child: child),
+    ),
+  );
 }
 
 class DiscFace extends StatelessWidget {
@@ -307,6 +341,7 @@ class DiscFace extends StatelessWidget {
     super.key,
     this.artwork,
     this.resolution = gallerySize,
+    this.inFlight = false,
   });
   // Keep the shuttle on the same image-cache key as the departing face.
   static const gallerySize = 896;
@@ -314,6 +349,24 @@ class DiscFace extends StatelessWidget {
   final Track track;
   final Widget? artwork;
   final int resolution;
+  final bool inFlight;
+
+  Widget _print({required List<Widget> layers}) {
+    const grain = IgnorePointer(child: CustomPaint(painter: FilmGrain()));
+    if (!inFlight) {
+      return Stack(fit: StackFit.expand, children: layers..add(grain));
+    }
+    // Grain has a fixed logical pitch. Keep it and the shadow in the real
+    // frame while the image, ink and lettering move as one retained layer.
+    final content = Stack(fit: StackFit.expand, children: layers);
+    final scaled = _FlightLayer(content);
+    return LayoutBuilder(
+      builder: (_, box) => Stack(
+        fit: StackFit.expand,
+        children: [_squareFlight(box) ? scaled : content, grain],
+      ),
+    );
+  }
 
   static Widget _art(ImageProvider image, int width, {VoidCallback? onReady}) =>
       Image(
@@ -335,9 +388,8 @@ class DiscFace extends StatelessWidget {
     child: ExcludeSemantics(
       child: ClipPath(
         clipper: const _DiscPrint(),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
+        child: _print(
+          layers: [
             artwork ??
                 _art(
                   ResizeImage(coverProvider(track.cover), width: resolution),
@@ -428,7 +480,6 @@ class DiscFace extends StatelessWidget {
                 ),
               ),
             ),
-            const IgnorePointer(child: CustomPaint(painter: FilmGrain())),
           ],
         ),
       ),
@@ -1036,6 +1087,7 @@ class DiscFan extends StatefulWidget {
     this.focusKey,
     this.focusHeroTag,
     this.departure,
+    this.paletteMotion,
     this.arrival,
     this.extraction,
     this.caseRect,
@@ -1051,6 +1103,7 @@ class DiscFan extends StatefulWidget {
   final GlobalKey? focusKey;
   final String Function(Track)? focusHeroTag;
   final ValueListenable<String?>? departure;
+  final Animation<double>? paletteMotion;
   final Animation<double>? arrival, loading, extraction;
   final Rect? caseRect;
   final int pendingCount;
@@ -1086,6 +1139,7 @@ class _DiscFanState extends State<DiscFan> {
   void initState() {
     super.initState();
     widget.rushing.artwork.addListener(_warmLanding);
+    widget.paletteMotion?.addStatusListener(_paletteStatus);
     _queuePalette();
   }
 
@@ -1115,10 +1169,22 @@ class _DiscFanState extends State<DiscFan> {
     );
   }
 
+  void _paletteStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      _queuePalette();
+    } else {
+      _paletteDelay?.cancel();
+    }
+  }
+
   // Collect the actual prints after the visible covers arrive. Never
   // replace a palette in the middle of a gesture or its fading tail.
   void _queuePalette() {
-    if (!mounted || widget.rushing.value) return;
+    if (!mounted ||
+        widget.rushing.value ||
+        widget.paletteMotion?.isCompleted == false) {
+      return;
+    }
     _paletteDelay?.cancel();
     _paletteDelay = Timer(
       Duration(milliseconds: _textures.needsNeighbours ? 36 : 155),
@@ -1206,11 +1272,17 @@ class _DiscFanState extends State<DiscFan> {
       oldWidget.rushing.artwork.removeListener(_warmLanding);
       widget.rushing.artwork.addListener(_warmLanding);
     }
+    if (widget.paletteMotion != oldWidget.paletteMotion) {
+      oldWidget.paletteMotion?.removeStatusListener(_paletteStatus);
+      widget.paletteMotion?.addStatusListener(_paletteStatus);
+      _paletteDelay?.cancel();
+    }
     if (widget.busy || !identical(oldWidget.tracks, widget.tracks)) {
       _clearPress();
     }
     if (oldWidget.tracks != widget.tracks ||
         oldWidget.busy != widget.busy ||
+        oldWidget.paletteMotion != widget.paletteMotion ||
         oldWidget.surface != widget.surface) {
       _queuePalette();
     }
@@ -1224,6 +1296,7 @@ class _DiscFanState extends State<DiscFan> {
   void dispose() {
     _wheelEnd?.cancel();
     widget.rushing.artwork.removeListener(_warmLanding);
+    widget.paletteMotion?.removeStatusListener(_paletteStatus);
     _paletteDelay?.cancel();
     _textures.dispose();
     super.dispose();
@@ -2310,28 +2383,33 @@ class _RackDiscState extends State<_RackDisc>
     final projection = widget.view.project(diameter);
     final visual = AnimatedBuilder(
       animation: menu == null ? _sway : Listenable.merge([_sway, menu]),
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(end: _hover ? 1 : 0),
-        curve: Curves.easeOut,
-        duration: _reduce ? Duration.zero : const Duration(milliseconds: 330),
-        child: _face,
-        builder: (_, amount, disc) => CustomPaint(
-          foregroundPainter: amount > 0 ? _PencilRing(amount) : null,
-          child: disc,
+      // The whole surface sways together, including both fixed light layers.
+      child: DiscPlane._surface(
+        TweenAnimationBuilder<double>(
+          tween: Tween(end: _hover ? 1 : 0),
+          curve: Curves.easeOut,
+          duration: _reduce ? Duration.zero : const Duration(milliseconds: 330),
+          child: _face,
+          builder: (_, amount, disc) => CustomPaint(
+            foregroundPainter: amount > 0 ? _PencilRing(amount) : null,
+            child: disc,
+          ),
         ),
       ),
-      builder: (_, disc) {
+      builder: (_, surface) {
         final phase = widget.active && !_reduce && !widget.busy
             ? _sway.value * math.pi * 2
             : 0;
-        return DiscPlane._(
-          widget.view,
-          diameter: diameter,
+        return DiscPlane._project(
+          phase == 0 && _pointer == Offset.zero
+              ? projection
+              : widget.view.project(
+                  diameter,
+                  dx: math.sin(phase) * .022 + _pointer.dy,
+                  dy: math.sin(phase * 2) * .014 + _pointer.dx,
+                ),
+          surface!,
           lift: menu?.value == track.key ? menu!._link : null,
-          projection: phase == 0 && _pointer == Offset.zero ? projection : null,
-          dx: math.sin(phase) * .022 + _pointer.dy,
-          dy: math.sin(phase * 2) * .014 + _pointer.dx,
-          child: disc!,
         );
       },
     );
