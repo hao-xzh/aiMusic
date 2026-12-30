@@ -109,12 +109,11 @@ extension _PhonePlayerLayout on _PlayerPageState {
                 diameter,
                 diameter,
               );
-              // Match the horizontal Hero's final arc at the transport edge.
-              // In portrait the print extends under the two rounded corners.
-              // The lyric canvas always runs behind the foreground record.
+              // Paint the actual print under the glass. The transport's
+              // rounded mask, rather than a rectangular stage, reveals it.
               return Stack(
                 fit: StackFit.expand,
-                clipBehavior: wide ? Clip.hardEdge : Clip.none,
+                clipBehavior: Clip.none,
                 children: [
                   AnimatedBuilder(
                     animation: turns,
@@ -157,12 +156,16 @@ extension _PhonePlayerLayout on _PlayerPageState {
                       builder: (context, _) {
                         final visible = arc();
                         final landed = clear();
+                        final preview = transition.previewing.value == art.key;
+                        final inQueue =
+                            app.page == PageId.queue ||
+                            (transition.phoneCatalogue != null &&
+                                (_coveringRoute?.isAnimating ?? false));
                         return Positioned.fromRect(
                           rect: discFrame(visible),
                           child: Opacity(
                             opacity:
-                                transition.previewing.value == art.key ||
-                                    _menuTrackKey == art.key
+                                (!wide && preview) || _menuTrackKey == art.key
                                 ? 0
                                 : 1,
                             child: Semantics(
@@ -182,6 +185,8 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                   track: art,
                                   tag: _discTag(art),
                                   visible: visible,
+                                  underTransportOnly:
+                                      wide && (preview || inQueue),
                                   playing: app.playing,
                                   active: landed && !reduce,
                                   hdrActive: landed && !_content.isAnimating,
@@ -630,8 +635,21 @@ class _PhoneTransport extends StatelessWidget {
   }
 }
 
-// Only the cover background overflows the rack. Let it show through both
-// corners without drawing over the player or intercepting its controls.
+// The shuttle owns the area above the seam. Keep the rest of the same
+// print under the glass, including during a drag that may be cancelled.
+class _UnderPhoneTransport extends CustomClipper<Rect> {
+  const _UnderPhoneTransport(this.visible);
+  final double visible;
+
+  @override
+  Rect getClip(Size size) =>
+      Rect.fromLTRB(0, visible * size.height, size.width, size.height);
+
+  @override
+  bool shouldReclip(_UnderPhoneTransport old) => visible != old.visible;
+}
+
+// Keep the rack clear of the live controls underneath the queue.
 class _AbovePhoneTransport extends CustomClipper<Path> {
   const _AbovePhoneTransport(this.panel, this.corners);
   final Rect panel;
@@ -687,7 +705,9 @@ extension _PhoneQueueLayout on _QueuePageState {
     return ClipPath(
       clipper: _AbovePhoneTransport(
         origin & panel,
-        wide ? _landscapePanelCorners : _portraitPanelCorners,
+        // In landscape the room and CD already paint behind the glass.
+        // Stop the queue cover at the seam so it cannot fill those corners.
+        wide ? BorderRadius.zero : _portraitPanelCorners,
       ),
       child: Padding(
         padding: EdgeInsets.only(bottom: panel.height),

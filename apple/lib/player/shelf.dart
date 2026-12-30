@@ -652,6 +652,16 @@ class _QueueShelfState extends State<_QueueShelf>
     final catalog = _catalog!;
     final full = widget.fullScreen;
     final phone = phoneLayout(context);
+    final wideQueue = full && phoneLandscape(context);
+    final leadingSize = wideQueue ? 44.0 : 36.0;
+    final overlayInsets = !full
+        ? EdgeInsets.zero
+        : phone
+        ? MediaQuery.paddingOf(context).copyWith(bottom: 0) +
+              (wideQueue
+                  ? const EdgeInsets.symmetric(horizontal: 14)
+                  : EdgeInsets.zero)
+        : const EdgeInsets.only(top: desktopTitleInset, bottom: 10);
     final motion = full ? _catalogueMotion : null;
     final locked = _selecting || _transitioning;
     Widget reveal(Widget child, double start, double end) {
@@ -770,14 +780,7 @@ class _QueueShelfState extends State<_QueueShelf>
         ],
         reveal(
           Padding(
-            padding: full
-                ? phone
-                      ? MediaQuery.paddingOf(context).copyWith(bottom: 0)
-                      : const EdgeInsets.only(
-                          top: desktopTitleInset,
-                          bottom: 10,
-                        )
-                : EdgeInsets.zero,
+            padding: overlayInsets,
             child: ValueListenableBuilder<int>(
               valueListenable: catalog.selection,
               builder: (_, index, _) {
@@ -785,6 +788,7 @@ class _QueueShelfState extends State<_QueueShelf>
                 final current = track != null && index == _app.index;
                 return DiscCatalogOverlay(
                   track: track,
+                  landscapeQueueLeadingWidth: wideQueue ? leadingSize : null,
                   motion: catalog,
                   name: widget.roomPlayback ? '房间队列' : '播放队列',
                   index: index,
@@ -802,7 +806,7 @@ class _QueueShelfState extends State<_QueueShelf>
                       color: discInk,
                       glyph: full ? _Glyph.down : null,
                       icon: full ? null : Icons.keyboard_arrow_down_rounded,
-                      size: 36,
+                      size: leadingSize,
                       glyphSize: 24,
                     ),
                     if (current || track == null)

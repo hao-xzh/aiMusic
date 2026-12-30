@@ -660,6 +660,7 @@ class DiscCatalogOverlay extends StatelessWidget {
     required this.beforeIndex,
     required this.afterIndex,
     this.landscapeDetail = false,
+    this.landscapeQueueLeadingWidth,
     this.reveal,
     this.emptyCount = '0 / 0',
     this.onMore,
@@ -668,6 +669,7 @@ class DiscCatalogOverlay extends StatelessWidget {
   final Track? track;
   final String name, emptyCount;
   final bool landscapeDetail;
+  final double? landscapeQueueLeadingWidth;
   final Animation<double>? reveal;
   final DiscCatalogMotion motion;
   final int index, length;
@@ -684,14 +686,16 @@ class DiscCatalogOverlay extends StatelessWidget {
     builder: (context, box) {
       final track = this.track;
       final phone = phoneLayout(context);
-      final widePhone = phone && (landscapeDetail || _wide(box.biggest));
-      final inlineInfo = landscapeDetail
+      final groupedQueue = landscapeQueueLeadingWidth != null;
+      final besideBack = landscapeDetail || groupedQueue;
+      final widePhone = phone && (besideBack || _wide(box.biggest));
+      final inlineInfo = besideBack
           ? box.maxHeight < 264
           : phone && _inlineInfo(box.biggest);
       final small = !phone && box.maxWidth < 665;
       final short = box.maxHeight < 520;
       final left = (box.maxWidth * .013).clamp(10.0, 22.0);
-      final infoWidth = landscapeDetail
+      final infoWidth = besideBack
           ? math.min(
               box.maxWidth * .36,
               (box.maxWidth * .24).clamp(152.0, 285.0),
@@ -747,9 +751,9 @@ class DiscCatalogOverlay extends StatelessWidget {
 
       // The landscape title shares the back button's row. Only metadata
       // occupies the clear area above the left branch of the disc fan.
-      const metadataTop = 40.0;
+      final metadataTop = landscapeQueueLeadingWidth ?? 40.0;
       Widget trackInfo(Widget child) {
-        if (!landscapeDetail) return details(child);
+        if (!besideBack) return details(child);
         return details(
           ConstrainedBox(
             constraints: BoxConstraints(
@@ -771,10 +775,13 @@ class DiscCatalogOverlay extends StatelessWidget {
         children: [
           if (phone) ...[
             beforeIndex.first,
-            if (landscapeDetail && track != null)
-              Expanded(
+            if (besideBack && track != null)
+              // Keep queue actions beside the title, off the raised discs.
+              Flexible(
+                fit: groupedQueue ? FlexFit.loose : FlexFit.tight,
                 child: Align(
                   alignment: Alignment.centerLeft,
+                  widthFactor: groupedQueue ? 1 : null,
                   heightFactor: 1,
                   child: SizedBox(
                     width: infoWidth,
@@ -795,7 +802,7 @@ class DiscCatalogOverlay extends StatelessWidget {
                   ),
                 ),
               )
-            else
+            else if (!groupedQueue)
               const Spacer(),
             for (final button in beforeIndex.skip(1)) details(button),
           ] else
@@ -861,14 +868,14 @@ class DiscCatalogOverlay extends StatelessWidget {
         children: [
           if (track != null)
             Positioned(
-              top: landscapeDetail
+              top: besideBack
                   ? metadataTop
                   : phone
                   ? 49
                   : short
                   ? 6
                   : 12,
-              left: left,
+              left: landscapeQueueLeadingWidth ?? left,
               width: infoWidth,
               child: trackInfo(
                 AnimatedSwitcher(
@@ -878,8 +885,8 @@ class DiscCatalogOverlay extends StatelessWidget {
                     key: ValueKey(track.key),
                     compact: short || (phone && box.maxHeight < 595),
                     inlineMetadata: inlineInfo,
-                    metadataOnly: landscapeDetail,
-                    end: landscapeDetail ? null : more(track),
+                    metadataOnly: besideBack,
+                    end: besideBack ? null : more(track),
                   ),
                 ),
               ),

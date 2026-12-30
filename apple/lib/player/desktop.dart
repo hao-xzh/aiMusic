@@ -495,9 +495,10 @@ class _PlayingDisc extends StatefulWidget {
     required this.hdrActive,
     required this.tag,
     required this.visible,
+    this.underTransportOnly = false,
   });
   final Track track;
-  final bool playing, active, hdrActive;
+  final bool playing, active, hdrActive, underTransportOnly;
   final String tag;
   final double visible;
 
@@ -571,12 +572,20 @@ class _PlayingDiscState extends State<_PlayingDisc> {
             ),
             child: _disc,
           );
-    final child =
+    final print =
         _queueTransition(context)?.landing(enhanced, track) ?? enhanced;
+    final child = widget.underTransportOnly
+        ? ClipRect(clipper: _UnderPhoneTransport(visible), child: print)
+        : print;
     if (reduce) return child;
     return Hero(
       tag: widget.tag,
       transitionOnUserGestures: phone,
+      // The default outgoing placeholder hides the entire source until pop.
+      // Only the strip below the shuttle can remain in the phone player.
+      placeholderBuilder: widget.underTransportOnly
+          ? (_, _, strip) => strip
+          : null,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
       flightShuttleBuilder: (_, animation, direction, from, to) {
         final pushing = direction == HeroFlightDirection.push;
