@@ -77,7 +77,20 @@ justAudio.pluginManager.withPlugin("com.android.library") {
             }
             val method = "public void onMethodCall(final MethodCall call, final Result result) {"
             val addSource = "mediaSources.add(getAudioSource(audioSources.get(i)));"
+            val observer = "public class ObserverRenderer extends NoSampleRenderer {"
             val patched = playerFile.readText()
+                // just_audio's clock observer consumes no samples. Its inherited EOS
+                // makes Media3 seek back to the current position whenever a splice
+                // shortens the playing period, even with the decoder far from the
+                // cut. Keep the clock callbacks and let real streams set the high
+                // water mark. No cached clock position can leak across a seek.
+                .patchOnce(observer, """
+                    $observer
+                            @Override
+                            public long getReadingPositionUs() {
+                                return useLazyPreparation ? super.getReadingPositionUs() : 0L;
+                            }
+                """.trimIndent())
                 .patchOnce(method, """
                     $method
                             if ("pipoSetEnd".equals(call.method) || "pipoCanSetEnd".equals(call.method)) {

@@ -6,7 +6,7 @@ enum _QqScanState { waiting, scanned, approved, expired, rejected }
 // app's QqHttpQrLogin. Each attempt owns its network client and an in-memory
 // cookie jar. It never reads a browser's account or opens another application.
 final class _QqPhoneLogin {
-  _QqPhoneLogin(this._state);
+  _QqPhoneLogin(this._state, this._canSubmit);
 
   static const _app = '716027609';
   static const _jump = 'https://graph.qq.com/oauth2.0/login_jump';
@@ -20,6 +20,7 @@ final class _QqPhoneLogin {
   static String get _clientId => _AuthorizeState.qqClientId;
 
   final String _state;
+  final bool Function() _canSubmit;
   final _cookies = CookieJar();
   io.HttpClient _http = _newClient();
   static io.HttpClient _newClient() => io.HttpClient()
@@ -27,8 +28,21 @@ final class _QqPhoneLogin {
     ..maxConnectionsPerHost = 1;
 
   bool _closed = false;
+  bool _sentApproval = false;
+  bool _confirmed = false;
   String? _qr;
   Uri? _approval;
+
+  // A foreground transition can leave an idle socket unusable. Replace only
+  // the transport between requests, keeping this scan's cookie jar and state.
+  void reconnect() {
+    if (_closed) return;
+    _http.close(force: true);
+    _http = _newClient();
+  }
+
+  bool get canReconnect => !_closed && !_sentApproval;
+  bool get needsConfirmation => _approval != null;
 
   void close() {
     if (_closed) return;
@@ -58,6 +72,18 @@ final class _QqPhoneLogin {
       request.followRedirects = false;
       request.cookies.addAll(await _cookies.loadForRequest(uri));
       checkActive();
+      // Until this point no one-time request has left the device. After it
+      // has, a transport failure is ambiguous and must not trigger a replay.
+      if (allowRedirect) {
+        if (!_canSubmit()) {
+          // The lifecycle can change while establishing TLS. Drop the unsent
+          // request and use a fresh connection on the next foreground poll.
+          request.done.ignore();
+          request.abort();
+          throw const io.HttpException('QQ login suspended');
+        }
+        _sentApproval = true;
+      }
       if (form == null) {
         request.headers.set(
           io.HttpHeaders.refererHeader,
@@ -78,12 +104,18 @@ final class _QqPhoneLogin {
         throw const FormatException();
       }
       final bytes = BytesBuilder(copy: false);
-      await for (final chunk in response) {
-        checkActive();
-        if (bytes.length + chunk.length > 512 * 1024) {
-          throw const FormatException();
+      if (allowRedirect) {
+        // Both approval steps use only response headers. A truncated HTML
+        // redirect body on app suspension must not discard a valid response.
+        await response.listen(null).cancel();
+      } else {
+        await for (final chunk in response) {
+          checkActive();
+          if (bytes.length + chunk.length > 512 * 1024) {
+            throw const FormatException();
+          }
+          bytes.add(chunk);
         }
-        bytes.add(chunk);
       }
       checkActive();
       final cookies = <io.Cookie>[];
@@ -213,7 +245,9 @@ final class _QqPhoneLogin {
       'has_onekey': '1',
     });
     final response = await _request(uri);
-    final result = _callback.firstMatch(utf8.decode(response.bytes));
+    // Optional display fields can contain legacy-encoded names. Only the
+    // matched callback participates in login and it must decode strictly.
+    final result = _callback.firstMatch(latin1.decode(response.bytes));
     switch (result?.group(1)) {
       case '66':
         return _QqScanState.waiting;
@@ -224,19 +258,19 @@ final class _QqPhoneLogin {
       case '68':
         return _QqScanState.rejected;
       case '0':
-        _approval = _validate(result?.group(2), _check);
+        final raw = result!.group(2)!;
+        _approval = _validate(utf8.decode(latin1.encode(raw)), _check);
+        _qr = null;
         return _QqScanState.approved;
       default:
         throw const FormatException();
     }
   }
 
-  // The provider reports approval only after the user confirms the scan in
-  // QQ. Consume that approval once and bind the OAuth response to this scan.
-  Future<String> authorizationCode() async {
+  // Split the two one-time steps so QQ can return to Pipo between them.
+  Future<void> confirmScan() async {
     final approved = _approval;
-    _approval = null;
-    if (approved == null || _closed) throw const FormatException();
+    if (approved == null || !canReconnect) throw const FormatException();
     final check = _check.replace(
       queryParameters: {
         'uin': _required(approved, 'uin'),
@@ -259,8 +293,15 @@ final class _QqPhoneLogin {
       },
     );
     await _request(check, allowRedirect: true);
+    _approval = null;
+    _sentApproval = false;
+    _confirmed = true;
+  }
+
+  Future<String> authorizationCode() async {
+    if (!_confirmed || !canReconnect) throw const FormatException();
     final redirect = _AuthorizeState._redirect;
-    final token = _requestTag(await _value(check, 'p_skey'), 5381);
+    final token = _requestTag(await _value(_check, 'p_skey'), 5381);
     final now = DateTime.now().millisecondsSinceEpoch;
     final response = await _request(
       _authorize,

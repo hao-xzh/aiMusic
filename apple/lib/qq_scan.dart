@@ -3,12 +3,13 @@ part of 'qq.dart';
 // One scan owns one provider session. The image does not live in a WebView
 // that can navigate or regenerate its contents when QQ comes to the front.
 class _QqScan {
-  _QqScan(String state, {required this.onChanged, required this.onAuthorized})
-    : _login = _QqPhoneLogin(state);
+  _QqScan(String state, {required this.onChanged, required this.onAuthorized}) {
+    _login = _QqPhoneLogin(state, () => _foreground && !_reconnect && !_closed);
+  }
 
   static const _expired = '二维码已过期，请刷新';
   static const _lifetime = Duration(minutes: 3);
-  final _QqPhoneLogin _login;
+  late final _QqPhoneLogin _login;
   DateTime? _deadline;
   final VoidCallback onChanged;
   final ValueChanged<String> onAuthorized;
@@ -18,6 +19,8 @@ class _QqScan {
   Timer? _timer, _expiry;
   bool _closed = false, _pending = false;
   bool _pollAgain = false, _connecting = false;
+  bool _reconnect = false;
+  int _connectionRetries = 0;
   bool get connecting => !_closed && _connecting;
 
   bool _foreground =
@@ -63,7 +66,12 @@ class _QqScan {
     if (_closed || value == _foreground) return;
     _foreground = value;
     _timer?.cancel();
-    if (!value || _expireIfNeeded()) return;
+    if (!value) {
+      // Do not interrupt a response already on its way back from QQ.
+      _reconnect = true;
+      return;
+    }
+    if (_expireIfNeeded()) return;
     final code = _confirmed;
     if (code != null) {
       _complete(code);
@@ -107,7 +115,21 @@ class _QqScan {
     if (_closed || !_foreground || _pending || _expireIfNeeded()) return;
     _pending = true;
     try {
+      if (_reconnect) {
+        _login.reconnect();
+        _reconnect = false;
+      }
       if (_connecting) {
+        if (_login.needsConfirmation) {
+          await _login.confirmScan();
+          if (_closed || _expireIfNeeded()) return;
+          _connectionRetries = 0;
+          // Scheduling again also checks foreground state. Don't submit the
+          // authorization while iOS is suspending the app after confirmation.
+          _pollAgain = true;
+          _setStatus('已授权，正在连接 QQ 音乐…');
+          return;
+        }
         final code = await _login.authorizationCode();
         _login.close();
         if (!_closed && !_expireIfNeeded()) _complete(code);
@@ -135,12 +157,22 @@ class _QqScan {
           _end('已取消登录，请刷新二维码后重试');
       }
     } catch (e) {
-      // A short interruption while switching apps must not replace the QR.
-      // Once approved, never replay an authorization request automatically.
-      if (!_connecting &&
-          (e is io.SocketException ||
-              e is io.HttpException ||
-              e is TimeoutException)) {
+      if (_closed || _expireIfNeeded()) return;
+      final interrupted =
+          e is io.SocketException ||
+          e is io.HttpException ||
+          e is io.HandshakeException ||
+          e is TimeoutException;
+      if (interrupted && _reconnect && _login.canReconnect) {
+        // A lifecycle interruption doesn't consume a network retry.
+        _pollAgain = true;
+        return;
+      }
+      if (interrupted &&
+          _login.canReconnect &&
+          (!_connecting || ++_connectionRetries <= 2)) {
+        _reconnect = true;
+        _pollAgain = false;
         _setStatus('网络已断开，恢复后将继续登录…');
       } else {
         _end('登录状态获取失败，请刷新二维码');

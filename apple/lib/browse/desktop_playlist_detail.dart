@@ -770,18 +770,23 @@ class DiscCatalogOverlay extends StatelessWidget {
         );
       }
 
+      // Equal flex on both sides centres the whole action group. Balance
+      // the collapse button and asymmetric cutout insets outside that flex
+      // so the centre stays on the screen axis in either landscape rotation.
+      final safe = groupedQueue
+          ? MediaQuery.paddingOf(context)
+          : EdgeInsets.zero;
+      final balance =
+          (landscapeQueueLeadingWidth ?? 0) + safe.left - safe.right;
       final toolbar = Row(
         mainAxisSize: phone ? MainAxisSize.max : MainAxisSize.min,
         children: [
           if (phone) ...[
             beforeIndex.first,
             if (besideBack && track != null)
-              // Keep queue actions beside the title, off the raised discs.
-              Flexible(
-                fit: groupedQueue ? FlexFit.loose : FlexFit.tight,
+              Expanded(
                 child: Align(
                   alignment: Alignment.centerLeft,
-                  widthFactor: groupedQueue ? 1 : null,
                   heightFactor: 1,
                   child: SizedBox(
                     width: infoWidth,
@@ -802,13 +807,18 @@ class DiscCatalogOverlay extends StatelessWidget {
                   ),
                 ),
               )
-            else if (!groupedQueue)
+            else
               const Spacer(),
+            if (balance < 0) SizedBox(width: -balance),
             for (final button in beforeIndex.skip(1)) details(button),
           ] else
             ...beforeIndex,
           details(DiscIndexButton(onPressed: onIndex, above: small)),
           if (afterIndex != null) details(afterIndex!),
+          if (groupedQueue) ...[
+            if (balance > 0) SizedBox(width: balance),
+            const Spacer(),
+          ],
         ],
       );
       late final count = details(

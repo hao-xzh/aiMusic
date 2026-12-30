@@ -308,9 +308,26 @@ private final class EDRRenderer {
         }
         """
 
+    // The phone reuses a line atlas for independently moving syllables.
+    // Enforce the glyph's destination inside the kernel as well as its
+    // extent, even when Core Image fuses successive source-over operations.
+    #if os(iOS)
+        static let clipLyricAtlas = UIDevice.current.userInterfaceIdiom == .phone
+    #else
+        static let clipLyricAtlas = false
+    #endif
+    private static let lyricClip = """
+        vec2 p = destCoord();
+        if (p.x < tile.x || p.y < tile.y || p.x >= tile.z || p.y >= tile.w) {
+            return vec4(0.0);
+        }
+        """
+
     private static let lyricSource = """
         kernel vec4 pipoLyric(__sample mask, float headroom, float edge, float feather,
-                              float rtl, float swept, float emphasis, vec3 tint, float opacity) {
+                              float rtl, float swept, float emphasis, vec3 tint,
+                              float opacity\(clipLyricAtlas ? ", vec4 tile" : "")) {
+            \(clipLyricAtlas ? lyricClip : "")
             float direction = mix(1.0, -1.0, rtl);
             float progress = clamp(((destCoord().x - edge) * direction + feather)
                               / max(0.001, feather * 2.0), 0.0, 1.0) * swept;
@@ -600,6 +617,8 @@ private final class EDRLayer {
             image.extent.width <= 4096, image.extent.height <= 2048
         {
             masks[key] = image
+        } else if EDRRenderer.clipLyricAtlas {
+            masks.removeValue(forKey: key)
         }
     }
 
@@ -681,14 +700,17 @@ private final class EDRLayer {
                 swept: Bool, emphasis: Double, tint: CIVector
             ) {
                 let part = pixelRect(clip).intersection(rect).intersection(pixelBounds)
-                guard !part.isNull, part.width > 0, part.height > 0,
-                    let result = renderer.lyricKernel.apply(
-                        extent: part,
-                        arguments: [
-                            mask, headroom, edge * scale, feather * scale,
-                            rtl ? 1 : 0, swept ? 1 : 0, max(0, min(1, emphasis)), tint,
-                            max(0, min(1, opacity)),
-                        ])
+                guard !part.isNull, part.width > 0, part.height > 0 else { return }
+                var arguments: [Any] = [
+                    EDRRenderer.clipLyricAtlas ? mask.cropped(to: part) : mask,
+                    headroom, edge * scale, feather * scale,
+                    rtl ? 1 : 0, swept ? 1 : 0, max(0, min(1, emphasis)), tint,
+                    max(0, min(1, opacity)),
+                ]
+                if EDRRenderer.clipLyricAtlas {
+                    arguments.append(CIVector(x: part.minX, y: part.minY, z: part.maxX, w: part.maxY))
+                }
+                guard let result = renderer.lyricKernel.apply(extent: part, arguments: arguments)
                 else { return }
                 merged = result.composited(over: merged)
             }
