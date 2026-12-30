@@ -7,6 +7,83 @@ const _phoneLandscapeLyricInset = 4.0;
 const _landscapeRowGap = 6.0 * 4;
 const _landscapeRowMin = 52.0;
 
+typedef _MeasuredLyrics = ({
+  List<_LyricSlot> slots,
+  List<(int, int)> expansions,
+  bool hdrEligible,
+});
+
+// Only a disposed Android phone view can hand off its shaped paragraphs.
+// The playback token identifies its clock without retaining the notifier.
+class _RecentLyricLayout with WidgetsBindingObserver {
+  final _sessions = Expando<Object>();
+  Object sessionOf(ValueNotifier<int> clock) => _sessions[clock] ??= Object();
+
+  Object? _key;
+  _MeasuredLyrics? _layout;
+  Timer? _expiry;
+
+  bool store(Object key, _MeasuredLyrics layout) {
+    _clear();
+    final binding = WidgetsBinding.instance;
+    final slots = layout.slots;
+    if (slots.isEmpty ||
+        slots.length > 320 ||
+        !playerWindowVisible(binding.lifecycleState)) {
+      return false;
+    }
+    var count = 0, length = 0;
+    for (final row in slots) {
+      for (final fragment in row.fragments) {
+        length += fragment.displayText.length;
+        if (++count > 640 || length > 24000) return false;
+      }
+    }
+    for (final row in slots) {
+      for (final fragment in row.fragments) {
+        fragment.releaseInk();
+      }
+    }
+    _key = key;
+    _layout = layout;
+    binding.addObserver(this);
+    PaintingBinding.instance.systemFonts.addListener(_fontsChanged);
+    _expiry = Timer(const Duration(seconds: 20), _clear);
+    return true;
+  }
+
+  _MeasuredLyrics? take(Object key) {
+    final hit = _key == key ? _layout : null;
+    if (hit != null) _layout = null;
+    _clear();
+    return hit;
+  }
+
+  // The system font notifier iterates its listener set directly.
+  void _fontsChanged() => scheduleMicrotask(_clear);
+
+  void _clear() {
+    if (_expiry == null) return;
+    _expiry!.cancel();
+    _expiry = null;
+    WidgetsBinding.instance.removeObserver(this);
+    PaintingBinding.instance.systemFonts.removeListener(_fontsChanged);
+    for (final slot in _layout?.slots ?? const <_LyricSlot>[]) {
+      slot.dispose();
+    }
+    _key = null;
+    _layout = null;
+  }
+
+  @override
+  void didHaveMemoryPressure() => _clear();
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!playerWindowVisible(state)) _clear();
+  }
+}
+
 class _LyricsView extends StatefulWidget {
   const _LyricsView({
     super.key,
@@ -38,6 +115,7 @@ class _LyricsView extends StatefulWidget {
 
 class _LyricsViewState extends State<_LyricsView>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static final _recent = _RecentLyricLayout();
   final _time = Stopwatch()..start();
   final _repaint = ValueNotifier<int>(0);
   final _hdr = PipoHdrLyricsController();
@@ -100,8 +178,17 @@ class _LyricsViewState extends State<_LyricsView>
     _updateLyricTiming();
     _resetClock();
     if (_manageClock) WidgetsBinding.instance.addObserver(this);
+    if (_androidLyrics) {
+      PaintingBinding.instance.systemFonts.addListener(_invalidateFonts);
+    }
     _clock.addListener(_readClock);
     _updateTicker();
+  }
+
+  void _invalidateFonts() {
+    // Fonts may change without a change of size or text scale. Disqualify
+    // the old paragraphs immediately, including a pop before the next build.
+    if (mounted && _measureKey != null) setState(() => _measureKey = null);
   }
 
   @override
@@ -208,14 +295,28 @@ class _LyricsViewState extends State<_LyricsView>
   @override
   void dispose() {
     if (_manageClock) WidgetsBinding.instance.removeObserver(this);
+    if (_androidLyrics) {
+      PaintingBinding.instance.systemFonts.removeListener(_invalidateFonts);
+    }
     _timing?.removeListener(_onLyricTiming);
     _clock.removeListener(_readClock);
     _ticker.dispose();
     _hdr.removeListener(_repaintGlyphs);
     _hdr.dispose();
     _repaint.dispose();
-    for (final slot in _slots) {
-      slot.dispose();
+    final key = _measureKey;
+    if (!_androidLyrics ||
+        !widget.centered ||
+        widget.loading ||
+        key == null ||
+        !_recent.store(key, (
+          slots: _slots,
+          expansions: _expansions,
+          hdrEligible: _hdrEligible,
+        ))) {
+      for (final slot in _slots) {
+        slot.dispose();
+      }
     }
     super.dispose();
   }
@@ -841,7 +942,14 @@ class _LyricsViewState extends State<_LyricsView>
         : null;
     final key = (
       layout ?? widget.lines,
-      android ? _clock : null,
+      android
+          ? (
+              _recent.sessionOf(_clock),
+              _app.current?.key,
+              widget.lines,
+              density,
+            )
+          : null,
       android ? _app.lyricVersion : null,
       artist,
       box.maxWidth,
@@ -858,6 +966,7 @@ class _LyricsViewState extends State<_LyricsView>
     _measuredFromClock = fromClock;
     final reuse = _measureKey == key;
     if (reuse && !(android && changedSource)) return;
+    final restored = android && _measureKey == null ? _recent.take(key) : null;
     _measureKey = key;
     _height = box.maxHeight;
     _lastLayoutPosition = _position;
@@ -866,9 +975,15 @@ class _LyricsViewState extends State<_LyricsView>
           ? 1
           : _lineSwitch.transform(((_now - _enterAt) / 90).clamp(0.0, 1.0));
     }
-    if (reuse) {
-      // Queue entry/exit used to rebuild every paragraph. Reset the same
-      // transient state and recompute voice heights, keeping shaped glyphs.
+    if (restored != null) {
+      _slots = restored.slots;
+      _expansions.addAll(restored.expansions);
+      _hdrEligible = restored.hdrEligible;
+      _timeline = _LyricTimeline(_slots);
+    }
+    if (reuse || restored != null) {
+      // Queue dismissal and reopening the same song both need fresh visual
+      // state at the current media time, even when the paragraphs still fit.
       var top = 0.0;
       for (final slot in _slots) {
         slot.focusFade.reset();
@@ -889,6 +1004,8 @@ class _LyricsViewState extends State<_LyricsView>
         ? 6.0
         : 7.75;
     final replacement = <_LyricSlot>[];
+    // Keep measurements local to this pass, outside retained lyric slots.
+    final groupWidths = android ? _LyricGroupWidths() : null;
     _expansions.clear();
     var top = 0.0;
     final layoutLines =
@@ -906,6 +1023,7 @@ class _LyricsViewState extends State<_LyricsView>
         scaler,
         widget.translation,
         widget.centered,
+        groupWidths: groupWidths,
         lineWidth: lineWidth,
         portraitPhone: portraitPhone,
         leftAligned: leftAligned,
@@ -1266,13 +1384,11 @@ class _TimedSelection {
     this.textEnd, {
     this.boxes = const [],
     this.width = 0,
-    this.parts = const [],
   });
   final _Word word;
   final List<ui.TextBox> boxes;
   final double width;
   final int textStart, textEnd;
-  final List<_TimedSelection> parts;
   String get sourceText => word.text;
 }
 
@@ -1287,6 +1403,7 @@ class _LyricFragment {
     this.role = 0,
     this.voice,
     this.useTimeline = false,
+    _LyricGroupWidths? groupWidths,
   }) {
     final vocal = voice;
     final words = vocal?.words ?? const <_Word>[];
@@ -1297,26 +1414,12 @@ class _LyricFragment {
         width,
         inkStyle,
         scaler,
+        groupWidths,
       );
       displayText = layout.text;
       painter = _layout(Colors.white);
       for (final span in layout.words) {
-        final parts = _macLyricPronunciationParts(
-          span.word,
-          displayText.substring(span.start, span.end),
-          span.start,
-        );
-        selections.add(
-          _TimedSelection(
-            span.word,
-            span.start,
-            span.end,
-            parts: [
-              for (final part in parts)
-                _TimedSelection(part.word, part.start, part.end),
-            ],
-          ),
-        );
+        selections.add(_TimedSelection(span.word, span.start, span.end));
       }
       return;
     }
@@ -1426,12 +1529,17 @@ class _LyricFragment {
     }
   }
 
-  void dispose() {
+  void releaseInk() {
     releaseAtlases();
-    painter.dispose();
     for (final tint in _tints.values) {
       tint.dispose();
     }
+    _tints.clear();
+  }
+
+  void dispose() {
+    releaseInk();
+    painter.dispose();
   }
 }
 
@@ -1445,6 +1553,7 @@ class _LyricSlot {
     TextScaler scaler,
     bool translation,
     bool centered, {
+    required _LyricGroupWidths? groupWidths,
     required double lineWidth,
     required this.portraitPhone,
     required this.leftAligned,
@@ -1473,6 +1582,7 @@ class _LyricSlot {
             role: role,
             voice: role < 2 ? voice : null,
             useTimeline: true,
+            groupWidths: groupWidths,
           );
           fragments.add(fragment);
           return fragment;
@@ -1625,36 +1735,6 @@ class _LyricsPainter extends CustomPainter {
 
   @override
   bool? hitTest(Offset position) => centered ? false : null;
-
-  PipoHdrLyricGlyph _scaleGlyph(
-    PipoHdrLyricGlyph glyph,
-    Offset shift,
-    double zoom,
-  ) {
-    Rect scaleRect(Rect rect) => Rect.fromPoints(
-      rect.topLeft * zoom,
-      rect.bottomRight * zoom,
-    ).shift(shift);
-
-    return PipoHdrLyricGlyph(
-      id: glyph.id,
-      mask: glyph.mask,
-      opacity: glyph.opacity,
-      bounds: scaleRect(glyph.bounds),
-      completed: glyph.completed.map(scaleRect).toList(),
-      sweeps: [
-        for (final sweep in glyph.sweeps)
-          PipoHdrLyricSweep(
-            rect: scaleRect(sweep.rect),
-            edge: sweep.edge * zoom + shift.dx,
-            feather: sweep.feather * zoom,
-            rtl: sweep.rtl,
-            emphasis: sweep.emphasis,
-            tint: sweep.tint,
-          ),
-      ],
-    );
-  }
 
   @override
   void paint(Canvas canvas, Size size) {

@@ -4,14 +4,15 @@ part of '../player.dart';
 // blur use UI time. Pronunciation, lift and emphasis use media time only.
 class _LyricFade {
   int? _at;
+  int _duration = 0;
   double _from = 0, _to = 0;
 
   void reset() => _at = null;
 
   // Check the last rendered sample, not the next frame's wall time. Even a
-  // long frame must draw the final value of a fade (blur is the longest).
+  // long frame must draw the final value of each fade.
   bool changingAt(int sample) =>
-      _at == null || (_from != _to && sample - _at! < 250);
+      _at == null || (_from != _to && sample - _at! < _duration);
 
   double value(
     bool on,
@@ -19,6 +20,7 @@ class _LyricFade {
     Curve curve = _lyricEase,
     int duration = 100,
   }) {
+    _duration = duration;
     final target = on ? 1.0 : 0.0;
     final at = _at;
     if (at == null || duration == 0) {
@@ -186,7 +188,6 @@ extension _DesktopLyricPainting on _LyricsPainter {
     // Both phone compositors draw sharp glyph masks. During the transition
     // let the blurred Flutter row finish before adding native highlights.
     final rowGlyphs = blurred && !_macPlayer ? null : glyphs;
-    final firstGlyph = glyphs?.length ?? 0;
     canvas.save();
     canvas.translate(shift.dx, shift.dy);
     canvas.scale(zoom);
@@ -257,6 +258,8 @@ extension _DesktopLyricPainting on _LyricsPainter {
           strength,
           block.reveal < 1 ? null : rowGlyphs,
           scale,
+          shift: shift,
+          zoom: zoom,
           animate: animateFocus,
         );
       } else {
@@ -288,11 +291,6 @@ extension _DesktopLyricPainting on _LyricsPainter {
     }
     if (blurred) canvas.restore();
     canvas.restore();
-    if (glyphs != null && zoom != 1) {
-      for (var i = firstGlyph; i < glyphs.length; i++) {
-        glyphs[i] = _scaleGlyph(glyphs[i], shift, zoom);
-      }
-    }
   }
 
   void _paintStatic(

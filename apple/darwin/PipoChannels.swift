@@ -42,6 +42,16 @@ final class PipoChannels {
         voice = FlutterMethodChannel(name: "pipo/voice", binaryMessenger: messenger)
         #if os(iOS)
         systemUI.setMethodCallHandler { [weak self] call, result in
+            if call.method == "diagnosticVersion" {
+                let info = Bundle.main.infoDictionary
+                if let version = info?["CFBundleShortVersionString"] as? String,
+                   let build = info?["CFBundleVersion"] as? String {
+                    result("\(version) (\(build))")
+                } else {
+                    result(nil)
+                }
+                return
+            }
             guard call.method == "setKeepScreenOn" else {
                 result(FlutterMethodNotImplemented)
                 return

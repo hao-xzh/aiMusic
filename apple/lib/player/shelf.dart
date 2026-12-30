@@ -41,7 +41,10 @@ class _QueueShelfState extends State<_QueueShelf>
   final _rackKey = GlobalKey();
   DiscCatalogMotion? _catalog;
   bool get _fan => _macPlayer || phoneLayout(context);
-  late final _menu = DiscMenuLayer(context, queue: true);
+  late final _menu = DiscMenuLayer(
+    context,
+    queue: !widget.fullScreen || _macPlayer,
+  );
   Object? _sceneKey;
   (Size, int, int)? _textureWindow;
   int? _paintedFocus;

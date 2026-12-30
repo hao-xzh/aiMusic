@@ -28,7 +28,7 @@ class _RecordShelf extends StatefulWidget {
   final ValueChanged<String> onSelect;
   final ValueChanged<_PlaylistGroup> onPlay;
   final _OpenRecord onOpen;
-  final ValueChanged<BuildContext>? onReturnSlot;
+  final void Function(String groupKey, BuildContext slot)? onReturnSlot;
 
   @override
   State<_RecordShelf> createState() => _RecordShelfState();
@@ -288,14 +288,17 @@ class _RecordShelfState extends State<_RecordShelf>
             _touch = DiscScrollMotion();
             _scroll.addListener(_sampleGlide);
           }
-          if (phone &&
-              !widget.active &&
-              !_closed &&
-              widget.onReturnSlot != null) {
+          if (!widget.active && !_closed && widget.onReturnSlot != null) {
+            final groupKey = widget.groups[_index].key;
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || widget.active) return;
+              if (!mounted ||
+                  widget.active ||
+                  _closed ||
+                  widget.groups[_index].key != groupKey) {
+                return;
+              }
               final slot = _returnSlot.currentContext;
-              if (slot != null) widget.onReturnSlot?.call(slot);
+              if (slot != null) widget.onReturnSlot?.call(groupKey, slot);
             });
           }
           final compact = height < 460;
@@ -469,9 +472,7 @@ class _RecordShelfState extends State<_RecordShelf>
                                       ),
                             height: bottom * (.947 + .053 * f),
                             child: !widget.active && i == _index && !_closed
-                                ? (phone
-                                      ? SizedBox.expand(key: _returnSlot)
-                                      : const SizedBox.shrink())
+                                ? SizedBox.expand(key: _returnSlot)
                                 : f == 0 && widget.arrival.isCompleted
                                 ? _spines.putIfAbsent(i, () => jacketAt(i, 0))
                                 : jacketAt(i, f),

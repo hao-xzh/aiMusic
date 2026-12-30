@@ -37,6 +37,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   // Keep outgoing cases above their neighbours until the title has faded.
   final _liftOrder = <(int, int)>{};
   final _caseFaces = <(int, int), (Object, Widget, GlobalKey?)>{};
+  ({Object layout, List<(int, Track)> tracks, Widget tiles})? _restingWall;
   final _wallGlass = _WallGlass();
   final _wallFocus = FocusNode(debugLabel: '推荐 CD 盒墙');
   final _homeStage = GlobalKey();
@@ -190,6 +191,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
       if (_cases) {
         _hasWall = _canFillWall(next);
         _liftOrder.clear();
+        _restingWall = null;
         _caseFaces.clear();
         if (_phone) _sleeves.clear();
         _hover.value = null;
@@ -1148,6 +1150,54 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
 
   Widget _wallTiles(_WallGrid grid, {required bool exposeSongs}) {
     final step = _step;
+    final current = app.current;
+    final playing = app.playing;
+    // The fractional drift and playing badge have their own listeners.
+    // Reuse only the stationary grid below them across route notifications.
+    final resting =
+        _phone &&
+        grid.desktop &&
+        _flip.isCompleted &&
+        !_selecting &&
+        _openingIndex == null &&
+        _extracted == null &&
+        _focus == null &&
+        _hover.value == null &&
+        _preview == null &&
+        _selected == null &&
+        _liftOrder.isEmpty &&
+        !_showingMenu &&
+        !_wallUpdatePending &&
+        !_pointerDown &&
+        _pressedTile == null &&
+        !_dragging &&
+        _wallPointers.isEmpty &&
+        _velocity == Offset.zero;
+    final layout = resting
+        ? (
+            grid,
+            step,
+            _frames.value,
+            _tracks,
+            _tracks.length,
+            current,
+            playing,
+            _reduceMotion,
+            exposeSongs,
+            _viewport,
+            MediaQuery.devicePixelRatioOf(context),
+          )
+        : null;
+    final cached = _restingWall;
+    // A replacement with the same song key can change both the print and
+    // the semantics callbacks. Check only the records used by this grid.
+    if (cached != null &&
+        cached.layout == layout &&
+        cached.tracks.every((row) => identical(_tracks[row.$1], row.$2))) {
+      return cached.tiles;
+    }
+    _restingWall = null;
+    final records = resting ? <(int, Track)>[] : null;
     final seen = <String>{};
     final tiles = <Widget>[];
     final warm = <Widget>[];
@@ -1156,15 +1206,16 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     Widget? liftedTile;
     final fading = <(int, int), Widget>{};
     final side = grid.side;
-    final currentKey = app.current?.key;
-    final playing = app.playing;
+    final currentKey = current?.key;
     final flipping = _flip.isAnimating && _outgoing.isNotEmpty;
     for (final cellFrame in grid.cells(step.$2)) {
       final row = cellFrame.row, column = cellFrame.column;
       final left = cellFrame.left, top = cellFrame.top;
-      final incoming = _tracks.isEmpty
+      final index = _tracks.isEmpty
           ? null
-          : _tracks[grid.index(row, column, step, _tracks.length)];
+          : grid.index(row, column, step, _tracks.length);
+      final incoming = index == null ? null : _tracks[index];
+      if (index != null && incoming != null) records?.add((index, incoming));
       final outgoing = !flipping
           ? null
           : _outgoing[grid.index(
@@ -1269,7 +1320,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
     if (!grid.desktop) return Stack(clipBehavior: Clip.none, children: tiles);
     _caseFaces.removeWhere((slot, _) => !retained.contains(slot));
     _liftOrder.removeWhere((slot) => !retained.contains(slot));
-    return Stack(
+    final wall = Stack(
       clipBehavior: Clip.none,
       children: [
         Positioned.fill(
@@ -1288,6 +1339,10 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
         ...entries,
       ],
     );
+    if (layout != null && records != null) {
+      _restingWall = (layout: layout, tracks: records, tiles: wall);
+    }
+    return wall;
   }
 }
 

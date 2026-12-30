@@ -86,12 +86,12 @@ class _View {
   Matrix4 project(double diameter, {double dx = 0, double dy = 0}) {
     // Convert the two in-plane axes from a y-up perspective camera to a
     // Flutter homography. The bottom row retains the actual perspective divide.
-    final axes = Matrix4.identity()
-      ..rotateX(pitch)
-      ..rotateY(tilt)
-      ..rotateX(dx)
-      ..rotateY(yaw + dy)
-      ..rotateZ(bank);
+    final axes = Matrix4.identity();
+    if (pitch != 0) axes.rotateX(pitch);
+    if (tilt != 0) axes.rotateY(tilt);
+    if (dx != 0) axes.rotateX(dx);
+    if (yaw + dy != 0) axes.rotateY(yaw + dy);
+    if (bank != 0) axes.rotateZ(bank);
     final m = Matrix4.identity();
     final focal = lens / math.max(1.0, diameter);
     for (int j = 0; j < 2; j++) {
@@ -360,6 +360,7 @@ class PlayerHighRefresh extends StatefulWidget {
 
 class _PlayerHighRefreshState extends State<PlayerHighRefresh> {
   static int _requests = 0;
+  static Timer? _release;
   bool _active = false;
 
   @override
@@ -384,7 +385,22 @@ class _PlayerHighRefreshState extends State<PlayerHighRefresh> {
     if (_active == active) return;
     _active = active;
     _requests += active ? 1 : -1;
-    if (_requests == (active ? 1 : 0)) unawaited(_setRate(active));
+    if (active && _requests == 1) {
+      if (_release == null) {
+        unawaited(_setRate(true));
+      } else {
+        _release!.cancel();
+        _release = null;
+      }
+    } else if (_requests == 0) {
+      // A sleeve can finish in the same frame that its Hero or player mounts.
+      // Avoid two window changes between consecutive owners, even when the
+      // final release happens while no new frame is being scheduled.
+      _release = Timer(Duration.zero, () {
+        _release = null;
+        if (_requests == 0) unawaited(_setRate(false));
+      });
+    }
   }
 
   static Future<void> _setRate(bool active) async {
@@ -415,6 +431,7 @@ class DiscFace extends StatelessWidget {
     this.artwork,
     this.resolution = gallerySize,
     this.flight,
+    this.borrowPrint = false,
   });
   // Keep the shuttle on the same image-cache key as the departing face.
   static const gallerySize = 896;
@@ -423,6 +440,7 @@ class DiscFace extends StatelessWidget {
   final Widget? artwork;
   final int resolution;
   final Animation<double>? flight;
+  final bool borrowPrint;
 
   Widget _print({required List<Widget> layers}) {
     const grain = IgnorePointer(child: CustomPaint(painter: FilmGrain()));
@@ -483,7 +501,8 @@ class DiscFace extends StatelessWidget {
                 _art(
                   ResizeImage(coverProvider(track.cover), width: resolution),
                   resolution,
-                  pending: flight != null && phoneLayout(context)
+                  pending:
+                      (flight != null || borrowPrint) && phoneLayout(context)
                       ? pendingPrint(track.cover, decodingWidth: resolution)
                       : null,
                 ),
@@ -798,9 +817,33 @@ class DiscMenuOrigin {
     return Offset.lerp(start, edge, _lift(progress))!;
   }
 
+  Widget? _playingArtwork(Track track) {
+    if (turns == null || track.cover.isEmpty) return null;
+    // The player already loads the network original. Keep local decodes
+    // bounded and borrow the dock's resident print while the menu loads.
+    final cover = coverProvider(track.cover);
+    final original =
+        identical(_view, _View.player) &&
+        cover is! FileImage &&
+        cover is! AssetImage;
+    return DiscFace._art(
+      original ? cover : ResizeImage(cover, width: _resolution),
+      _resolution,
+      pending: DiscFace.pendingPrint(
+        track.cover,
+        decodingWidth: original ? null : _resolution,
+      ),
+    );
+  }
+
   Widget foreground(Track track, Rect target, Animation<double> animation) {
     final print = PlayerHighRefresh.wrap(
-      DiscFace(track, resolution: _resolution),
+      DiscFace(
+        track,
+        resolution: _resolution,
+        artwork: _playingArtwork(track),
+        borrowPrint: true,
+      ),
       motion: animation,
     );
     return Positioned.fromRect(
@@ -811,7 +854,10 @@ class DiscMenuOrigin {
           child: DiscMenuLayer._raised(
             turns == null
                 ? print
-                : RotationTransition(turns: turns!, child: print),
+                // Isolate the spinning print from the stationary pencil ring.
+                : RepaintBoundary(
+                    child: RotationTransition(turns: turns!, child: print),
+                  ),
           ),
           builder: (_, surface) {
             final t = _lift(animation.value);
@@ -1952,10 +1998,18 @@ class _PendingDiscPrintState extends State<_PendingDiscPrint> {
 
   Widget _resolve() {
     final provider = coverProvider(widget.cover);
-    Widget cached(int width, Widget smaller) {
+    Widget cached(int? width, Widget smaller) {
       if (width == widget.decodingWidth) return smaller;
+      final image = _ResidentPrint(provider, width: width);
+      // File and network cover keys resolve synchronously. Don't mount an
+      // Image, listener and observer for each missing size. Asset bundles
+      // can resolve asynchronously and still need the normal widget path.
+      if (provider is! AssetImage &&
+          image.resolve(ImageConfiguration.empty).completer == null) {
+        return smaller;
+      }
       return Image(
-        image: _ResidentPrint(provider, width: width),
+        image: image,
         excludeFromSemantics: true,
         fit: BoxFit.cover,
         frameBuilder: (_, print, frame, _) => frame == null ? smaller : print,
@@ -1963,10 +2017,20 @@ class _PendingDiscPrintState extends State<_PendingDiscPrint> {
       );
     }
 
-    return cached(
+    // The sleeve and list use Cover's buckets. The player can also have a
+    // full-size image alive after its smaller version has been evicted.
+    Widget print = const SizedBox.shrink();
+    for (final width in const <int?>[
+      128,
+      256,
+      512,
+      DiscFace.rackSize,
       DiscFace.gallerySize,
-      cached(DiscFace.rackSize, cached(128, const SizedBox.shrink())),
-    );
+      null,
+    ]) {
+      print = cached(width, print);
+    }
+    return print;
   }
 
   @override
@@ -1975,12 +2039,15 @@ class _PendingDiscPrintState extends State<_PendingDiscPrint> {
 
 // Never initiate a download or decode. A rush uses only synchronous frames,
 // while a landing can also follow a print already being decoded.
-class _ResidentPrint extends ResizeImage {
-  const _ResidentPrint(
-    super.imageProvider, {
-    required super.width,
-    super.height,
-  });
+class _ResidentPrint extends ImageProvider<Object> {
+  _ResidentPrint(ImageProvider provider, {required int? width, int? height})
+    : _provider = ResizeImage.resizeIfNeeded(width, height, provider);
+
+  final ImageProvider _provider;
+
+  @override
+  Future<Object> obtainKey(ImageConfiguration configuration) =>
+      _provider.obtainKey(configuration);
 
   static ImageInfo? nearby(String cover, int width) {
     final provider = coverProvider(cover);
@@ -1999,10 +2066,10 @@ class _ResidentPrint extends ResizeImage {
   void resolveStreamForKey(
     ImageConfiguration configuration,
     ImageStream stream,
-    ResizeImageKey key,
+    Object key,
     ImageErrorListener handleError,
   ) {
-    if (PaintingBinding.instance.imageCache.containsKey(key)) {
+    if (PaintingBinding.instance.imageCache.statusForKey(key).tracked) {
       super.resolveStreamForKey(configuration, stream, key, handleError);
     }
   }
@@ -2471,10 +2538,13 @@ class _RackDiscState extends State<_RackDisc>
     final track = widget.track;
     final diameter = widget.diameter;
     final menu = widget.menu;
+    final phoneLift = menu != null && phoneLayout(context);
     // During motion the print and hit surface use the very same matrix.
     final projection = widget.view.project(diameter);
     final visual = AnimatedBuilder(
-      animation: menu == null ? _sway : Listenable.merge([_sway, menu]),
+      animation: menu == null || phoneLift
+          ? _sway
+          : Listenable.merge([_sway, menu]),
       // The whole surface sways together, including both fixed light layers.
       child: DiscPlane._surface(
         TweenAnimationBuilder<double>(
@@ -2501,7 +2571,7 @@ class _RackDiscState extends State<_RackDisc>
                   dy: math.sin(phase * 2) * .014 + _pointer.dx,
                 ),
           surface!,
-          lift: menu?.value == track.key ? menu!._link : null,
+          lift: !phoneLift && menu?.value == track.key ? menu!._link : null,
         );
       },
     );
@@ -2516,7 +2586,18 @@ class _RackDiscState extends State<_RackDisc>
       fit: StackFit.expand,
       clipBehavior: Clip.none,
       children: [
-        IgnorePointer(child: visual),
+        IgnorePointer(
+          // The phone menu measures the rack, not a moving follower. Let
+          // the hidden source keep its phase without projecting empty frames.
+          child: phoneLift
+              ? ValueListenableBuilder(
+                  valueListenable: menu,
+                  child: visual,
+                  builder: (_, lifted, disc) =>
+                      lifted == track.key ? const SizedBox.expand() : disc!,
+                )
+              : visual,
+        ),
         // Hover and taps share the disc's base projection so the rim stays
         // stable as the artwork tilts under the pointer.
         Transform(

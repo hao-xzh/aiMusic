@@ -97,6 +97,7 @@ List<String> _macPlainLyricGroups(String text) {
 
 typedef _LyricGlyphSpan = ({_Word word, int start, int end});
 typedef _MacLyricLayout = ({String text, List<_LyricGlyphSpan> words});
+typedef _LyricGroupWidths = Map<(String, TextStyle, TextScaler), double>;
 
 _MacLyricLayout _macLyricLayout(
   String sourceText,
@@ -104,13 +105,14 @@ _MacLyricLayout _macLyricLayout(
   double width,
   TextStyle style,
   TextScaler scaler,
+  _LyricGroupWidths? groupWidths,
 ) {
   final words = _macLyricWordGroups(timings);
   final groups = words.isEmpty
       ? _macPlainLyricGroups(sourceText)
       : words.map((word) => _macSyllableText(word.text)).toList();
   final breaks = groups.length > 1 && !sourceText.contains('\n')
-      ? _macLyricBreaks(groups, width, style, scaler)
+      ? _macLyricBreaks(groups, width, style, scaler, groupWidths)
       : const <int>{};
   final text = StringBuffer();
   final spans = <_LyricGlyphSpan>[];
@@ -131,17 +133,28 @@ Set<int> _macLyricBreaks(
   double width,
   TextStyle style,
   TextScaler scaler,
+  _LyricGroupWidths? groupWidths,
 ) {
-  final measurer = TextPainter(
-    textDirection: TextDirection.ltr,
-    textScaler: scaler,
-  );
+  TextPainter? measurer;
+  double measure(String group) {
+    final painter = measurer ??= TextPainter(
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+    );
+    painter.text = TextSpan(text: group, style: style);
+    painter.layout();
+    return painter.maxIntrinsicWidth;
+  }
+
   final breaks = <int>{};
   var rowWidth = 0.0;
   for (var index = 0; index < groups.length; index++) {
-    measurer.text = TextSpan(text: groups[index], style: style);
-    measurer.layout();
-    final groupWidth = measurer.maxIntrinsicWidth;
+    // Only the unbounded measurement is shared. Keep spaces and accumulate
+    // the original group widths in order for this particular line.
+    final group = groups[index];
+    final groupWidth = groupWidths == null
+        ? measure(group)
+        : (groupWidths[(group, style, scaler)] ??= measure(group));
     if (rowWidth > 0 && rowWidth + groupWidth > width) {
       breaks.add(index);
       rowWidth = groupWidth;
@@ -149,7 +162,7 @@ Set<int> _macLyricBreaks(
       rowWidth += groupWidth;
     }
   }
-  measurer.dispose();
+  measurer?.dispose();
   return breaks;
 }
 

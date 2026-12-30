@@ -373,7 +373,7 @@ class PipoHdrLyricsController extends ChangeNotifier {
   var _nextKey = 0;
   int _binding = 0;
   _HdrLease? _lease;
-  List<PipoHdrLyricGlyph> _last = const [];
+  List<PipoHdrLyricGlyph>? _last = const [];
   List<PipoHdrLyricGlyph>? _pending;
   bool _scheduled = false;
   bool _sending = false;
@@ -426,8 +426,8 @@ class PipoHdrLyricsController extends ChangeNotifier {
     });
   }
 
-  bool _same(List<PipoHdrLyricGlyph> first, List<PipoHdrLyricGlyph> second) {
-    if (first.length != second.length) return false;
+  bool _same(List<PipoHdrLyricGlyph>? first, List<PipoHdrLyricGlyph> second) {
+    if (first == null || first.length != second.length) return false;
     for (var i = 0; i < first.length; i++) {
       final a = first[i];
       final b = second[i];
@@ -447,11 +447,25 @@ class PipoHdrLyricsController extends ChangeNotifier {
   Map<Object, PipoHdrLyricGlyph> _atlases(List<PipoHdrLyricGlyph> frame) {
     final atlases = <Object, PipoHdrLyricGlyph>{};
     for (final glyph in frame) {
-      if (glyph.bounds.isEmpty) continue;
+      if (glyph.bounds.isEmpty || (_androidHdr && _failed.contains(glyph.id))) {
+        continue;
+      }
       atlases[glyph.id] = glyph;
       if (atlases.length == _maxMasks) break;
     }
     return atlases;
+  }
+
+  // A moving line still needs its original mask. Abandon the batch only if
+  // the latest Android frame has no visible atlas in common with it.
+  bool _superseded(Map<Object, PipoHdrLyricGlyph>? batch) {
+    final latest = _pending;
+    return latest != null &&
+        _androidHdr &&
+        batch != null &&
+        !latest.any(
+          (glyph) => !glyph.bounds.isEmpty && batch.containsKey(glyph.id),
+        );
   }
 
   Future<void> _drain(int binding) async {
@@ -465,26 +479,47 @@ class PipoHdrLyricsController extends ChangeNotifier {
         var frame = _pending!;
         _pending = null;
         if (_same(_last, frame)) continue;
-        var atlases = _atlases(frame);
-        final newKeys = atlases.keys
-            .where((id) => !_keys.containsKey(id))
-            .length;
+        // A fully resident Android frame already fits the atlas limit. Pack
+        // its draws in paint order, including repeated uses of the same mask.
+        final cachedAndroid =
+            _androidHdr &&
+            (_keys.isNotEmpty || _failed.isNotEmpty) &&
+            _keys.length <= _maxMasks &&
+            frame.every(
+              (glyph) =>
+                  glyph.bounds.isEmpty ||
+                  _keys.containsKey(glyph.id) ||
+                  _failed.contains(glyph.id),
+            );
+        var atlases = cachedAndroid ? null : _atlases(frame);
+        final newKeys =
+            atlases?.keys.where((id) => !_keys.containsKey(id)).length ?? 0;
         var reset = _keys.length + newKeys > _maxMasks;
-        if (reset) _failed.clear();
+        if (_androidHdr) {
+          if (!cachedAndroid &&
+              _failed.isNotEmpty &&
+              (reset || _failed.length > _maxMasks)) {
+            _failed.retainAll(frame.map((glyph) => glyph.id));
+          }
+        } else if (reset) {
+          _failed.clear();
+        }
         // Prepare a bounded batch. Motion during encoding changes the pose,
         // not the mask, so don't restart the batch on every display refresh.
         final prepared = newKeys == 0
             ? const <Object, Uint8List>{}
             : <Object, Uint8List>{};
-        for (final glyph in atlases.values) {
+        for (final glyph in atlases?.values ?? const <PipoHdrLyricGlyph>[]) {
           if ((!reset && _keys.containsKey(glyph.id)) ||
               _failed.contains(glyph.id)) {
             continue;
           }
+          if (_superseded(atlases)) break;
           ui.Image? image;
           try {
             image = await glyph.mask();
             if (!current()) return;
+            if (_superseded(atlases)) break;
             final bytes = await image.toByteData(
               format: ui.ImageByteFormat.png,
             );
@@ -510,10 +545,11 @@ class PipoHdrLyricsController extends ChangeNotifier {
           _pending = null;
           frame = latest;
           if (_same(_last, frame)) continue;
-          atlases = _atlases(frame);
+          final latestAtlases = _atlases(frame);
+          atlases = latestAtlases;
           if (reset) {
             final additions = prepared.keys.where(
-              (id) => atlases.containsKey(id) && !_keys.containsKey(id),
+              (id) => latestAtlases.containsKey(id) && !_keys.containsKey(id),
             );
             reset = _keys.length + additions.length > _maxMasks;
           }
@@ -533,7 +569,7 @@ class PipoHdrLyricsController extends ChangeNotifier {
         final packed = _androidHdr ? _AndroidLyricFrame(frame) : null;
         final rows = packed == null ? <Map<String, Object>>[] : null;
         for (final glyph in frame) {
-          if (!atlases.containsKey(glyph.id) ||
+          if (atlases?.containsKey(glyph.id) == false ||
               glyph.bounds.isEmpty ||
               _failed.contains(glyph.id)) {
             continue;
@@ -564,12 +600,25 @@ class PipoHdrLyricsController extends ChangeNotifier {
           'masks': ?uploads,
         });
         if (!current()) return;
-        if (sent == true) {
+        // Android reports only invalid mask keys. Other masks in this same
+        // frame were published and should keep following the sweep.
+        final rejected = packed != null && sent is Int32List ? sent : null;
+        if (sent == true || (rejected != null && uploading != null)) {
           if (reset) _keys.clear();
-          if (uploading != null) _keys.addAll(uploading);
+          if (uploading != null) {
+            if (rejected != null) {
+              uploading.removeWhere((id, key) {
+                if (!rejected.contains(key.toSigned(32))) return false;
+                _failed.add(id);
+                return true;
+              });
+            }
+            _keys.addAll(uploading);
+          }
           _last = frame;
         } else {
           _keys.clear();
+          if (packed != null) _last = null;
         }
       }
     } finally {

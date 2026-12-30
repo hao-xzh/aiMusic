@@ -216,6 +216,8 @@ mixin _RouteDragViewport<T extends StatefulWidget> on State<T> {
 // Drive the actual route, including its Hero, so reversing a drag never
 // rebuilds the underlying page or requires an extra snapshot of the screen.
 class _PhoneSheet extends StatefulWidget {
+  static const exposure = Interval(0, .79, curve: filmEase);
+
   const _PhoneSheet({
     required this.route,
     required this.animation,
@@ -269,60 +271,54 @@ class _PhoneSheetState extends State<_PhoneSheet>
   @override
   Widget build(BuildContext context) {
     final route = widget.route;
-    return AnimatedBuilder(
-      animation: widget.animation,
-      child: GestureDetector(
-        behavior: widget.queue && !widget.dockQueue
-            ? HitTestBehavior.deferToChild
-            : HitTestBehavior.translucent,
-        onVerticalDragStart: (_) {
-          _dragRoute = route;
-          _distance = 0;
-          // The queue measures the rotated dock after layout. Read the latest
-          // travel at touch-down and keep it fixed through this gesture.
-          _travel = widget.dockQueue
-              ? QueuePage.popupTravel(context)
-              : MediaQuery.sizeOf(context).height;
-          _blocked = route.popDisposition == RoutePopDisposition.doNotPop;
-          if (!_blocked) route.startDrag();
-        },
-        onVerticalDragUpdate: (event) {
-          if (_dragRoute != route) return;
-          _distance = (_distance + event.delta.dy).clamp(0.0, _travel);
-          if (!_blocked) route.drag(_distance / _travel);
-        },
-        onVerticalDragEnd: (event) {
-          if (_dragRoute != route) return;
-          _dragRoute = null;
-          final speed = event.primaryVelocity ?? 0;
-          final back =
-              speed > -650 &&
-              (_distance > _travel * .23 || (_distance > 12 && speed > 620));
-          if (_blocked) {
-            if (back && route.isCurrent) route.navigator?.maybePop();
-          } else {
-            route.release(back);
-          }
-        },
-        onVerticalDragCancel: _cancelDrag,
-        child: widget.child,
-      ),
-      builder: (_, sheet) {
-        // The catalogue owns its reveal. Moving the whole route would also
-        // slide the dock anchor and displace the destination of its Hero.
-        if (widget.queue) return sheet!;
-        final value = widget.animation.value;
-        final drag = route.popGestureInProgress;
-        final exposure = const Interval(
-          0,
-          .79,
-          curve: filmEase,
-        ).transform(value);
-        return FractionalTranslation(
-          translation: Offset(0, drag ? 1 - value : 0),
-          child: Opacity(opacity: drag ? 1 : exposure, child: sheet),
-        );
+    // ModalRoute already rebuilds its transitionsBuilder with every route
+    // tick. The sheet needs no second subscription to that same animation.
+    final sheet = GestureDetector(
+      behavior: widget.queue && !widget.dockQueue
+          ? HitTestBehavior.deferToChild
+          : HitTestBehavior.translucent,
+      onVerticalDragStart: (_) {
+        _dragRoute = route;
+        _distance = 0;
+        // The queue measures the rotated dock after layout. Read the latest
+        // travel at touch-down and keep it fixed through this gesture.
+        _travel = widget.dockQueue
+            ? QueuePage.popupTravel(context)
+            : MediaQuery.sizeOf(context).height;
+        _blocked = route.popDisposition == RoutePopDisposition.doNotPop;
+        if (!_blocked) route.startDrag();
       },
+      onVerticalDragUpdate: (event) {
+        if (_dragRoute != route) return;
+        _distance = (_distance + event.delta.dy).clamp(0.0, _travel);
+        if (!_blocked) route.drag(_distance / _travel);
+      },
+      onVerticalDragEnd: (event) {
+        if (_dragRoute != route) return;
+        _dragRoute = null;
+        final speed = event.primaryVelocity ?? 0;
+        final back =
+            speed > -650 &&
+            (_distance > _travel * .23 || (_distance > 12 && speed > 620));
+        if (_blocked) {
+          if (back && route.isCurrent) route.navigator?.maybePop();
+        } else {
+          route.release(back);
+        }
+      },
+      onVerticalDragCancel: _cancelDrag,
+      child: widget.child,
+    );
+    // The catalogue owns its reveal and must keep the dock anchor fixed.
+    if (widget.queue) return sheet;
+    final value = widget.animation.value;
+    final drag = route.popGestureInProgress;
+    return FractionalTranslation(
+      translation: Offset(0, drag ? 1 - value : 0),
+      child: Opacity(
+        opacity: drag ? 1 : _PhoneSheet.exposure.transform(value),
+        child: sheet,
+      ),
     );
   }
 }

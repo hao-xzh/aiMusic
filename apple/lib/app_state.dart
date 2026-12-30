@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show FramePhase, FrameTiming;
 
 import 'catalog_cache.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
@@ -20,6 +22,26 @@ import 'music_taste.dart';
 import 'public_artwork.dart';
 import 'qq.dart';
 import 'room.dart';
+
+class _PlayerFrameStats {
+  int count = 0, over8 = 0, over16 = 0, maxBuild = 0, maxRaster = 0;
+
+  void add(FrameTiming timing) {
+    final build = timing.buildDuration.inMicroseconds;
+    final raster = timing.rasterDuration.inMicroseconds;
+    count++;
+    if (build > maxBuild) maxBuild = build;
+    if (raster > maxRaster) maxRaster = raster;
+    // The two stages are pipelined. These are workload thresholds, not
+    // presented frames or dropped-frame counts.
+    if (build > 8333 || raster > 8333) over8++;
+    if (build > 16666 || raster > 16666) over16++;
+  }
+
+  @override
+  String toString() =>
+      'n=$count buildMaxUs=$maxBuild rasterMaxUs=$maxRaster >8.33ms=$over8 >16.67ms=$over16';
+}
 
 class AppState extends PlaybackEngine {
   final stack = <PageId>[PageId.welcome];
@@ -423,9 +445,83 @@ class AppState extends PlaybackEngine {
   @override
   void recordRecommendation(String event) => _record(event);
 
+  final _playerSamples = <void Function(List<FrameTiming>), VoidCallback>{};
+
+  void _collectPlayerFrames(List<FrameTiming> timings) {
+    for (final collect in _playerSamples.keys) {
+      collect(timings);
+    }
+  }
+
+  // Release builds report timings in batches. A quick return can happen
+  // before the last batch arrives. Keep one listener and disjoint windows.
+  void samplePlayerEntry(String source, Duration transition) {
+    final scheduler = SchedulerBinding.instance;
+    final start = scheduler.currentSystemFrameTimeStamp.inMicroseconds;
+    final flight = _PlayerFrameStats(), settled = _PlayerFrameStats();
+    var end = start + 3000000;
+    late Timer stop;
+    late final VoidCallback finish;
+    void leave() {
+      final now = scheduler.currentSystemFrameTimeStamp.inMicroseconds;
+      if (now < end) {
+        end = now + 1;
+        stop.cancel();
+        stop = Timer(const Duration(milliseconds: 1200), finish);
+      }
+      routeChanges.removeListener(leave);
+    }
+
+    void collect(List<FrameTiming> timings) {
+      for (final timing in timings) {
+        final vsync = timing.timestampInMicroseconds(FramePhase.vsyncStart);
+        if (vsync < start || vsync >= end) continue;
+        (vsync - start < transition.inMicroseconds ? flight : settled).add(
+          timing,
+        );
+      }
+    }
+
+    finish = () {
+      stop.cancel();
+      _playerSamples.remove(collect);
+      if (_playerSamples.isEmpty) {
+        scheduler.removeTimingsCallback(_collectPlayerFrames);
+      }
+      routeChanges.removeListener(leave);
+      if (!_disposed && flight.count + settled.count > 0) {
+        _record(
+          'player.frames source=$source flight[$flight] settled[$settled]',
+        );
+      }
+    };
+
+    if (_playerSamples.isEmpty) {
+      scheduler.addTimingsCallback(_collectPlayerFrames);
+    }
+    _playerSamples[collect] = finish;
+    routeChanges.addListener(leave);
+    stop = Timer(const Duration(milliseconds: 4200), finish);
+  }
+
+  Future<String> _diagnosticVersion() async {
+    if (!isMobilePlatform) return 'Pipo';
+    try {
+      final version = await phoneSystemUi.invokeMethod<String>(
+        'diagnosticVersion',
+      );
+      if (version != null && version.isNotEmpty) return 'Pipo $version';
+    } on MissingPluginException {
+      // A retained audio engine may momentarily have no attached host.
+    } on PlatformException {
+      // Export the remaining diagnostics even without package metadata.
+    }
+    return 'Pipo';
+  }
+
   @override
   Future<String> diagnosticsText() async => [
-    'Pipo 0.4.34 (63)',
+    await _diagnosticVersion(),
     Platform.operatingSystemVersion,
     '${accounts.keys.join(", ")} · ${playlists.length} playlists · ${queue.length} queued',
     ..._log,
@@ -2007,6 +2103,9 @@ class AppState extends PlaybackEngine {
   @override
   void dispose() {
     _disposed = true;
+    for (final finish in _playerSamples.values.toList()) {
+      finish();
+    }
     removeListener(_onArtworkTrackChanged);
     _releasePortrait();
     _resetArtwork();

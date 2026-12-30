@@ -591,6 +591,10 @@ class _PlayingDiscState extends State<_PlayingDisc> {
         ? ClipRect(clipper: _UnderPhoneTransport(visible), child: print)
         : print;
     if (reduce) return child;
+    // Keep this provider paired with the captured track during a redirected
+    // flight. A later track can replace the State's cover before landing.
+    final cover = _cover;
+    final mini = phone && widget.tag.startsWith('mini:');
     return Hero(
       tag: widget.tag,
       transitionOnUserGestures: phone,
@@ -600,7 +604,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
           ? (_, _, strip) => strip
           : null,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
-      flightShuttleBuilder: (_, animation, direction, from, to) {
+      flightShuttleBuilder: (context, animation, direction, from, to) {
         final pushing = direction == HeroFlightDirection.push;
         final peer = pushing ? from : to;
         final fan = peer.findAncestorWidgetOfExactType<DiscFan>() != null;
@@ -615,14 +619,32 @@ class _PlayingDiscState extends State<_PlayingDisc> {
         final turns = queue
             ? _FlightTurns(spin.value, 1 - animation.value)
             : null;
+        var lastTurn = spin.value;
+        var laps = 0;
+        // The dock has a 128px thumbnail. The player already requests the
+        // original, so share its network image stream instead of decoding a
+        // third size just for the shuttle. Keep local originals bounded.
+        final sharedCover = mini && !fan && !queue
+            ? _PlayerPicture.flightCover(context, track.cover, cover)
+            : null;
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
-          child: DiscFace(track, flight: phone ? animation : null),
+          child: DiscFace(
+            track,
+            flight: phone ? animation : null,
+            artwork: sharedCover,
+          ),
           builder: (_, image) {
             final progress = queue ? 1 - animation.value : animation.value;
-            final rotation =
-                turns?.sample(spin.value, progress) ??
-                spin.value * (fan ? progress : 1);
+            final live = spin.value;
+            var rotation = turns?.sample(live, progress) ?? live;
+            if (fan && !queue) {
+              // Interpolate the continuous angle. Wrapping a whole turn
+              // before scaling by progress would jump part of a turn midair.
+              laps += (lastTurn - live).round();
+              lastTurn = live;
+              rotation = (laps + live) * progress;
+            }
             return _DiscFlight(
               progress: progress,
               startAsDisc: fan || queue,

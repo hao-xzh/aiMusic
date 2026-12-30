@@ -32,18 +32,23 @@ enum _GlassEdge { rail, dock, transport, queue }
 class DesktopGlass extends StatelessWidget {
   const DesktopGlass.rail({super.key})
     : _edge = _GlassEdge.rail,
+      _clipRadius = null,
       joined = false;
   const DesktopGlass.dock({super.key, required this.joined})
-    : _edge = _GlassEdge.dock;
-  const DesktopGlass.transport({super.key})
+    : _edge = _GlassEdge.dock,
+      _clipRadius = null;
+  const DesktopGlass.transport({super.key, BorderRadius? clipRadius})
     : _edge = _GlassEdge.transport,
+      _clipRadius = clipRadius,
       joined = false;
   const DesktopGlass.queue({super.key, required this.joined})
-    : _edge = _GlassEdge.queue;
+    : _edge = _GlassEdge.queue,
+      _clipRadius = null;
 
   final bool joined;
 
   final _GlassEdge _edge;
+  final BorderRadius? _clipRadius;
   static final _frost = ui.ImageFilter.blur(
     sigmaX: 16,
     sigmaY: 16,
@@ -83,7 +88,8 @@ class DesktopGlass extends StatelessWidget {
         : albumTint;
     const rim = BorderSide(width: .75, color: Color(0x3affffff));
     final surface = ClipRRect(
-      borderRadius: radius,
+      // The phone panel clips the glass and its straight top rule together.
+      borderRadius: _clipRadius ?? radius,
       child: BackdropFilter(
         filter: _frost,
         child: DecoratedBox(
@@ -189,14 +195,18 @@ class DesktopDock extends StatelessWidget {
   );
 
   Widget _identity(BuildContext context) {
+    final print = DiscFace(track, resolution: 128);
     final disc = SizedBox.square(
       dimension: 44,
       child: DiscPlane.flight(
         fromDisc: false,
         progress: 0,
-        child: RotationTransition(
-          turns: DiscRotation.visibleTurns(context),
-          child: DiscFace(track, resolution: 128),
+        // Hero mutes the departing print below its own TickerMode.
+        child: Builder(
+          builder: (context) => RotationTransition(
+            turns: DiscRotation.visibleTurns(context),
+            child: print,
+          ),
         ),
       ),
     );

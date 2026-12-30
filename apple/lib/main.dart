@@ -460,6 +460,20 @@ class _PipoRoutePage extends Page<void> {
     final room = id == PageId.together;
     final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
+    final playerDuration = disabled ? 0 : (sharedMotion ? 700 : 460);
+    if (phone && player && Platform.isAndroid && previous != null) {
+      final source = switch (entryHero?.split(':').first) {
+        'mini' => 'mini',
+        'case' => 'case',
+        'queue' => 'queue',
+        'cover' => 'cover',
+        _ => 'other',
+      };
+      app.samplePlayerEntry(
+        '${previous.name}.$source',
+        Duration(milliseconds: playerDuration),
+      );
+    }
     double? closingFrom;
     return _PipoRoute(
       settings: this,
@@ -471,7 +485,7 @@ class _PipoRoutePage extends Page<void> {
         milliseconds: disabled || lifted != null
             ? 0
             : player
-            ? (sharedMotion ? 700 : 460)
+            ? playerDuration
             : playerQueue
             ? 740
             : queue && sharedMotion
@@ -566,7 +580,22 @@ class _PipoRoutePage extends Page<void> {
         if (phone &&
             _phoneTab(id) &&
             !ModalRoute.of(context)!.popGestureInProgress) {
-          return FadeTransition(opacity: progress, child: child);
+          // The player is already opaque during the last part of the flight.
+          // Keep the source laid out for Hero but stop painting its wall and
+          // live glass. Any reverse or interactive drag reveals it immediately.
+          final covered =
+              id == PageId.home &&
+              secondary.status.isForwardOrCompleted &&
+              secondary.value >= _PhoneSheet.exposure.end &&
+              app.page == PageId.player &&
+              app.stack.length > 1 &&
+              app.stack[app.stack.length - 2] == id;
+          return FadeTransition(
+            opacity: covered ? kAlwaysDismissedAnimation : progress,
+            child: id == PageId.home
+                ? TickerMode(enabled: !covered, child: child)
+                : child,
+          );
         }
         if (chatOverlay || room) {
           return FadeTransition(opacity: progress, child: child);

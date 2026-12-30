@@ -45,9 +45,26 @@ class _SweepBand {
   final bool rtl;
   final double feather;
   final List<_LyricInk> ink;
-  late final bool hasSlow = ink.any((piece) => piece.slowStart != null);
   final steps = <_SweepStep>[];
   late final (int, int) _motion = _motionWindow();
+
+  // Round outwards so fractional letter delays cannot trim the glow. The
+  // longer lift is still sampled by placed() outside these intervals.
+  late final _glowWindows = [
+    for (final piece in ink)
+      if (piece.slowStart case final slow?)
+        (
+          slow + piece.stagger.floor(),
+          slow + piece.stagger.ceil() + piece.duration,
+        ),
+  ];
+
+  bool canGlowAt(int time) {
+    for (final (start, end) in _glowWindows) {
+      if (time > start && time < end) return true;
+    }
+    return false;
+  }
 
   // The sweep, the lift of an entire word and the staggered long-note
   // emphasis have independent clocks. Bound all three, including the tail
@@ -64,8 +81,7 @@ class _SweepBand {
       end = math.max(end, math.max(word.start + 1000, word.end));
       if (piece.slowStart case final slow?) {
         start = math.min(start, slow);
-        final stagger = piece.duration * .4 * piece.ordinal / piece.units;
-        final tail = slow + stagger + piece.duration * 1.4;
+        final tail = slow + piece.stagger + piece.duration * 1.4;
         end = math.max(end, tail.ceil() + 1);
       }
     }
@@ -94,6 +110,51 @@ class _SweepBand {
   ui.Image? _atlas;
   double _density = 0;
   Object _maskId = Object();
+  (Offset, Color, int)? _stillKey;
+  ui.Picture? _still;
+
+  // Active words invalidate the whole viewport. Keep the original drawing
+  // commands for an unchanged, unlit band, not a resampled bitmap. Wait for
+  // two equal placements so scrolling and fades don't create new pictures.
+  bool paintStill(
+    Canvas canvas,
+    ui.Image image,
+    Offset origin,
+    Color color,
+    int position,
+    bool animate,
+  ) {
+    if (ink.length < 3 ||
+        (animate && position > _motion.$1 && position < _motion.$2)) {
+      return false;
+    }
+    final phase = !animate
+        ? 0
+        : position <= _motion.$1
+        ? -1
+        : 1;
+    final key = (origin, color, phase);
+    if (_stillKey != key) {
+      _stillKey = key;
+      _still?.dispose();
+      _still = null;
+      return false;
+    }
+    if (_still == null) {
+      final recorder = ui.PictureRecorder();
+      final layer = Canvas(recorder);
+      final paint = Paint()
+        ..filterQuality = FilterQuality.low
+        ..colorFilter = ColorFilter.mode(color, BlendMode.srcIn);
+      for (final piece in ink) {
+        final (dst, _) = piece.placed(position, animate, origin);
+        layer.drawImageRect(image, piece.source, dst, paint);
+      }
+      _still = recorder.endRecording();
+    }
+    canvas.drawPicture(_still!);
+    return true;
+  }
 
   // Pack independently moving pieces with clear bearings into one mask. Both
   // renderers sample the same ink and baseline, including before/after a word.
@@ -140,13 +201,16 @@ class _SweepBand {
     }
   }
 
-  Future<ui.Image> mask(Object id) async {
+  Future<ui.Image> Function() bindMask(Object id) => () async {
     final atlas = _atlas;
     if (atlas == null || id != _maskId) throw Exception('Lyric layout expired');
     return atlas.clone();
-  }
+  };
 
   void dispose() {
+    _still?.dispose();
+    _still = null;
+    _stillKey = null;
     _atlas?.dispose();
     _atlas = null;
   }
@@ -176,6 +240,7 @@ class _LyricInk {
   final _Word word;
   final int? slowStart;
   final int duration, ordinal, units;
+  double get stagger => duration * .4 * ordinal / units;
   late Rect source, target;
 
   (Rect, double) placed(int time, bool animate, Offset origin) {
@@ -195,7 +260,6 @@ class _LyricInk {
       return (target.translate(0, -2 * _wordEase.transform(t)), 0);
     }
     final base = (elapsed / 600).clamp(0.0, 1.0);
-    final stagger = duration * .4 * ordinal / units;
     final t = (time - slowStart! - stagger) / duration;
     final phase = t.clamp(0.0, 1.0);
     final emphasis = phase < .5
@@ -242,14 +306,27 @@ List<_SweepBand> _sweepBands(_LyricFragment fragment) {
     );
     final length = _sweepLength(visible);
     final units = visible.characters.where((c) => c.trim().isNotEmpty).length;
+    // Only the sweep needs the pronunciation slices. Resolve them once,
+    // when this row first builds its bands, using the final wrapped text.
+    final slices =
+        (_macPlayer || fragment.useTimeline) &&
+            fragment.voice != null &&
+            word.timingParts.length > 1
+        ? _macLyricPronunciationParts(word, visible, token.textStart)
+        : const <_LyricGlyphSpan>[];
+    final parts = slices.isEmpty
+        ? [token]
+        : [
+            for (final slice in slices)
+              _TimedSelection(slice.word, slice.start, slice.end),
+          ];
     var ordinal = 0;
-    for (final part in token.parts.isEmpty ? [token] : token.parts) {
+    for (final part in parts) {
       final timing = part.word;
       final duration = timing.end - timing.start;
-      final displayed = fragment.displayText.substring(
-        part.textStart,
-        part.textEnd,
-      );
+      final displayed = identical(part, token)
+          ? visible
+          : fragment.displayText.substring(part.textStart, part.textEnd);
       final slow =
           fragment.role == 0 &&
           duration >= 1000 &&
@@ -409,8 +486,17 @@ void _paintTimedLine(
   double focus,
   List<PipoHdrLyricGlyph>? glyphs,
   double scale, {
+  required Offset shift,
+  required double zoom,
   required bool animate,
 }) {
+  Rect hdrRect(Rect rect) => zoom == 1
+      ? rect
+      : Rect.fromPoints(
+          rect.topLeft * zoom,
+          rect.bottomRight * zoom,
+        ).shift(shift);
+
   final foreground = palette.foreground;
   final sung = foreground.withValues(
     alpha: ui.lerpDouble(restAlpha, 1, focus)!,
@@ -419,7 +505,7 @@ void _paintTimedLine(
     alpha: ui.lerpDouble(restAlpha, .5, focus)!,
   );
   final accent = palette.accent;
-  final tint = _mixCoverColor(
+  late final tint = _mixCoverColor(
     foreground,
     accent.withValues(alpha: 1),
     .4 * accent.a * focus,
@@ -434,10 +520,17 @@ void _paintTimedLine(
     fragment.tinted(sung).paint(canvas, origin);
     return;
   }
-  final paint = Paint()..filterQuality = FilterQuality.low;
+  late final paint = Paint()..filterQuality = FilterQuality.low;
   Paint? glowPaint;
   for (final band in bands) {
     final image = band.atlas(fragment, scale);
+    // At zero focus both sides of the sweep use the same base colour.
+    // The surrounding row still applies its live blur, clip and transform.
+    if (_androidLyrics &&
+        focus == 0 &&
+        band.paintStill(canvas, image, origin, unsung, position, animate)) {
+      continue;
+    }
     final front = band.frontAt(position);
     final direction = band.rtl ? -1.0 : 1.0;
     final start = origin.dx + (front - band.feather) * direction;
@@ -468,7 +561,7 @@ void _paintTimedLine(
         (!animate ||
             focus <= 0 ||
             position <= band.steps.first.start ||
-            !band.hasSlow);
+            !band.canGlowAt(position));
     final poses = noGlow ? null : <(Rect, double)>[];
     if (poses != null) {
       for (final piece in band.ink) {
@@ -488,6 +581,10 @@ void _paintTimedLine(
     }
     final ramp = coating.shader != null;
     if (ramp) canvas.saveLayer(rect, Paint());
+    final id = band._maskId;
+    late final mask = band.bindMask(id);
+    final edge = (start + end) / 2;
+    final feather = band.feather / 2;
     for (var i = 0; i < band.ink.length; i++) {
       final piece = band.ink[i];
       final (dst, emphasis) =
@@ -503,19 +600,18 @@ void _paintTimedLine(
       final atlasBounds =
           (dst.topLeft - piece.source.topLeft * ratio) &
           Size(image.width * ratio, image.height * ratio);
-      final id = band._maskId;
       glyphs.add(
         PipoHdrLyricGlyph(
           id: id,
-          mask: () => band.mask(id),
-          bounds: atlasBounds,
+          mask: mask,
+          bounds: hdrRect(atlasBounds),
           opacity: focus,
           completed: const [],
           sweeps: [
             PipoHdrLyricSweep(
-              rect: dst,
-              edge: (start + end) / 2,
-              feather: band.feather / 2,
+              rect: hdrRect(dst),
+              edge: zoom == 1 ? edge : edge * zoom + shift.dx,
+              feather: zoom == 1 ? feather : feather * zoom,
               rtl: band.rtl,
               emphasis: emphasis,
               tint: tint,

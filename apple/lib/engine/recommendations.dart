@@ -12,6 +12,13 @@ typedef _RankData = ({
   Set<String> dismissed,
 });
 
+typedef _RadioInput = ({
+  _RankData data,
+  List<Track> pool,
+  Set<String> liked,
+  int rankedAt,
+});
+
 typedef _HomeInput = ({
   _RankData data,
   String? preferred,
@@ -284,6 +291,55 @@ class _Recommendations {
 
   List<Track> rank(List<Track> candidates, {bool eligible = false}) =>
       _rank(candidates, _rankData(), app.liked, eligible: eligible);
+
+  // A phone's radio score only reads these fields. Keep artwork, URLs,
+  // embedded lyrics and other playback metadata on the original instances.
+  static Track _radioCandidate(Track track) => Track(
+    id: track.id,
+    provider: track.provider,
+    title: track.title,
+    artist: track.artist,
+    extra: {
+      for (final key in const [
+        'recordingId',
+        'aiRank',
+        'genres',
+        'tags',
+        'styles',
+      ])
+        key: ?track.extra[key],
+    },
+  );
+
+  _RadioInput _radioInput(List<Track> pool) {
+    final data = _rankData();
+    return (
+      rankedAt: DateTime.now().millisecondsSinceEpoch,
+      data: (
+        removals: [...data.removals],
+        behavior: [...data.behavior],
+        profile: data.profile,
+        preferences: data.preferences,
+        history: data.history.take(30).map(_radioCandidate).toList(),
+        taste: data.taste,
+        dismissed: data.dismissed,
+      ),
+      liked: pool.where(app.liked).map((track) => track.key).toSet(),
+      pool: pool.map(_radioCandidate).toList(),
+    );
+  }
+
+  static List<int> _radioPositions(_RadioInput input) {
+    final sorted = _rank(
+      input.pool,
+      input.data,
+      (track) => input.liked.contains(track.key),
+      eligible: true,
+      rankedAt: input.rankedAt,
+    );
+    final indices = {for (final (i, track) in input.pool.indexed) track: i};
+    return [for (final track in sorted) indices[track]!];
+  }
 
   static List<Track> _rank(
     List<Track> candidates,
@@ -1262,7 +1318,21 @@ class _Recommendations {
       }
     }
     if (!current() || candidates.isEmpty) return [];
-    final sorted = rank(candidates, eligible: true);
+    final List<Track> sorted;
+    if (candidates.length >= 256 && isPhoneDevice) {
+      final input = _radioInput(candidates);
+      List<int> indices;
+      try {
+        indices = await compute(_radioPositions, input);
+      } catch (_) {
+        if (!current()) return [];
+        indices = _radioPositions(input);
+      }
+      if (!current()) return [];
+      sorted = [for (final i in indices) candidates[i]];
+    } else {
+      sorted = rank(candidates, eligible: true);
+    }
     if (plan != null && !plan.home) {
       final anchorGenres = anchors.take(2).expand(_genres).toSet();
       final weighted =

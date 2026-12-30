@@ -711,6 +711,10 @@ class _ExtractedDisc extends StatelessWidget {
   Widget build(BuildContext context) {
     final diameter = box.width * .92;
     final scale = diameter / landing.width;
+    final print = PlayerHighRefresh.wrap(
+      DiscFace(track, borrowPrint: true),
+      motion: motion,
+    );
     final origin = Matrix4.translationValues(-landing.left, -landing.top, 0)
       ..multiply(plane);
     return Positioned.fromRect(
@@ -724,9 +728,12 @@ class _ExtractedDisc extends StatelessWidget {
             child: DiscPlane.flight(
               fromDisc: false,
               progress: 0,
-              child: RotationTransition(
-                turns: DiscRotation.of(context),
-                child: DiscFace(track),
+              // Only the retained source sits below Hero's muted TickerMode.
+              child: Builder(
+                builder: (context) => RotationTransition(
+                  turns: DiscRotation.visibleTurns(context),
+                  child: print,
+                ),
               ),
             ),
             builder: (context, child) {

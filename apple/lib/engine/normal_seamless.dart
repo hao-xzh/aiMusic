@@ -35,6 +35,7 @@ class _NormalTransition {
   final int owner, revision;
   bool busy = false;
   bool canUseStructure = true;
+  final activeStructures = <String>{};
   int nextCheck = 0;
   int attempts = 0;
   int warmups = 0, nextWarmup = 0;
@@ -153,11 +154,18 @@ extension _NormalSeamless on PlaybackEngine {
         _staging ||
         _pendingMacSeek != null ||
         !_intentToPlay ||
-        !_transitionPlaying ||
-        !_currentPair(job)) {
+        !_transitionPlaying) {
       return;
     }
     final remaining = (job.ready?.cut ?? durationMs) - positionMs;
+    if (job.ready == null &&
+        remaining >= 4000 &&
+        (positionMs < job.nextCheck ||
+            durationMs < 35000 ||
+            remaining < 7200)) {
+      return;
+    }
+    if (!_currentPair(job)) return;
     if (remaining < 4000) {
       _cancelRender();
       return;
@@ -165,11 +173,6 @@ extension _NormalSeamless on PlaybackEngine {
     if (job.ready != null) {
       if (_waitToArmBridge(remaining)) return;
     } else {
-      if (positionMs < job.nextCheck ||
-          durationMs < 35000 ||
-          remaining < 7200) {
-        return;
-      }
       job.nextCheck = positionMs + 1500;
     }
     job.busy = true;
@@ -303,15 +306,19 @@ extension _NormalSeamless on PlaybackEngine {
     String side,
   ) async {
     Future<Json?> structure() async {
+      final id = '$request-$side-structure';
+      job.activeStructures.add(id);
       try {
         final result = await Bridge.call('audio_get_structure', {
           ...input.deck(0, gapless: true),
-          'requestId': '$request-$side-structure',
+          'requestId': id,
           'maxWorkMs': 12000,
         });
         if (result is Json) return result;
       } on BridgeException {
         // Coarse analysis or a short natural fade still works without bars.
+      } finally {
+        job.activeStructures.remove(id);
       }
       return null;
     }
@@ -327,6 +334,7 @@ extension _NormalSeamless on PlaybackEngine {
           .then((words) {
             final timing = _mixtapeTimedLyrics(words);
             if (Platform.isAndroid &&
+                job.canUseStructure &&
                 !timing.instrumental &&
                 !_normalHasVocalRoom(
                   timing.spans,
@@ -334,6 +342,14 @@ extension _NormalSeamless on PlaybackEngine {
                   incoming: side == 'b',
                 )) {
               job.canUseStructure = false;
+              // This side hasn't requested bars yet. Only the other side
+              // can be running, and a single structure cannot be used.
+              final other = job.activeStructures.singleOrNull;
+              if (other != null && _renderRequest == request) {
+                unawaited(
+                  Bridge.cancelAudioRequests([other]).catchError((Object _) {}),
+                );
+              }
             }
             return timing;
           }),

@@ -139,6 +139,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   Rect _start = Rect.zero;
   Rect? _end;
   bool _fromDisc = false;
+  late _FlightTurns _flightTurns;
   Track? _incoming;
   int _operation = 0;
   bool _awaitingJump = false;
@@ -208,6 +209,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       _previousAngle = angle;
       _incoming = next;
       _fromDisc = fromDisc;
+      _flightTurns = _FlightTurns(_spin.value, 0);
       _moving.value = next.key;
     }
     if (_macPlayer) {
@@ -348,6 +350,13 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
                 child: DiscFace(
                   incoming,
                   flight: _macPlayer ? null : _progress,
+                  artwork: _fromDisc || _macPlayer
+                      ? null
+                      : _PlayerPicture.flightCover(
+                          context,
+                          incoming.cover,
+                          coverProvider(incoming.cover),
+                        ),
                   resolution: _fromDisc
                       ? DiscFace.rackSize
                       : DiscFace.gallerySize,
@@ -362,6 +371,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
                         child: _DiscFlight(
                           progress: t,
                           startAsDisc: _fromDisc,
+                          spin:
+                              _flightTurns.sample(_spin.value, t) * 2 * math.pi,
                           child: disc!,
                         ),
                       ),

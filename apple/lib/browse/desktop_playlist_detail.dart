@@ -200,8 +200,10 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
     final track = widget.tracks.elementAtOrNull(index);
     if (track == null || _request != null || !_interactive) return;
     final app = widget.app;
+    final navigation = app.navigationRevision;
+    final external = app.externalPlayback;
     _rushing.stop();
-    _choose(index);
+    final centered = _choose(index);
     setState(() => _request = track.key);
     if (!_reduce) {
       _launch.value = 0;
@@ -211,16 +213,23 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
         curve: Curves.easeOut,
       );
     }
-    bool current() =>
-        mounted &&
-        app.page == PageId.library &&
-        _interactive &&
-        widget.motion.status != AnimationStatus.reverse &&
-        _request == track.key &&
-        app.current?.key == track.key;
     try {
       // Keep the playlist's original neighbours, including duplicate tracks.
-      await _play(app, widget.tracks, start: index, inline: true);
+      final playback = _play(app, widget.tracks, start: index, inline: true);
+      final selection = app.playbackSelectionRevision;
+      bool current() =>
+          mounted &&
+          app.page == PageId.library &&
+          app.navigationRevision == navigation &&
+          app.playbackSelectionRevision == selection &&
+          app.externalPlayback == external &&
+          _interactive &&
+          widget.motion.status != AnimationStatus.reverse &&
+          _request == track.key &&
+          _target == index &&
+          widget.tracks.elementAtOrNull(index)?.key == track.key &&
+          app.current?.key == track.key;
+      await playback;
       if (!current() ||
           (!app.externalPlayback &&
               app.playbackError != null &&
@@ -239,7 +248,12 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
             )
             .orCancel;
       }
-      if (current()) {
+      // A long index jump can outlast the launch. Only the centred slot
+      // owns a Hero, even if its neighbours have the very same track key.
+      final moving = _position.isAnimating;
+      if (!await centered || !current()) return;
+      if (moving) await SchedulerBinding.instance.endOfFrame;
+      if (current() && _position.value == index) {
         if (mounted && phoneLayout(context) && !app.externalPlayback) {
           playlistQueueTitles[app.queue] = widget.group?.lead.name ?? '我的云盘';
         }

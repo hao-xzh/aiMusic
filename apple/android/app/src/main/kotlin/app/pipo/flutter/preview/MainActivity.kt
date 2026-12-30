@@ -16,6 +16,7 @@ import android.os.PowerManager
 import android.provider.MediaStore
 import android.view.OrientationEventListener
 import android.view.WindowManager
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -48,6 +49,19 @@ class MainActivity : AudioServiceActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         systemUi = MethodChannel(messenger, "app.pipo.flutter/system_ui").also { channel ->
             channel.setMethodCallHandler { call, result ->
+                if (call.method == "diagnosticVersion") {
+                    @Suppress("DEPRECATION")
+                    val info = packageManager.getPackageInfo(packageName, 0)
+                    val version = "${info.versionName} (${PackageInfoCompat.getLongVersionCode(info)})"
+                    val power = getSystemService(PowerManager::class.java)
+                    val thermal = if (Build.VERSION.SDK_INT >= 29) {
+                        runCatching { power?.currentThermalStatus }.getOrNull()
+                    } else null
+                    result.success(
+                        "$version\nexport thermalStatus=${thermal ?: "unknown"} powerSave=${power?.isPowerSaveMode}"
+                    )
+                    return@setMethodCallHandler
+                }
                 if (call.method != "setStatusBarHidden" && call.method != "setKeepScreenOn" &&
                     call.method != "setPlayerHighRefresh"
                 ) {

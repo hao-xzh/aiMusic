@@ -26,11 +26,13 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.function.Consumer
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
 private typealias Fields = Map<*, *>
+private const val MAX_LYRIC_MASKS = 48 // PipoHdrLyricsController._maxMasks
 
 private fun Fields.number(key: String, default: Float = 0f) =
     (this[key] as? Number)?.toFloat()?.takeIf { it.isFinite() } ?: default
@@ -96,7 +98,15 @@ private data class Placement(
 private class Layer(var placement: Placement) {
     val masks = mutableMapOf<Int, Bitmap>()
     var rows = DoubleArray(0)
-    var generation = 0
+    // Only the platform thread writes. The decoder reads this without
+    // touching the live layers, masks or placement.
+    @Volatile var generation = 0
+
+    fun retire() {
+        generation++
+        masks.clear()
+        rows = DoubleArray(0)
+    }
 }
 
 /** Flutter supplies the actual atlas and clock-driven poses. The overlay never lays out text,
@@ -116,8 +126,9 @@ internal class LyricHdrSurface(
     private var activityStarted = false
     private var activityResumed = false
     private var ink: SweepInk? = null
+    private var overlayAttached = false
     private val ratioListener = Consumer<Display> {
-        if (it === panel && updateRatio(it) && ink != null) invalidate()
+        if (it === panel && updateRatio(it) && overlayAttached) invalidate()
     }
 
     init {
@@ -148,7 +159,7 @@ internal class LyricHdrSurface(
                 }
                 val potential = refreshWindow()
                 if (!potential) remove(id)
-                result.success(mapOf("potential" to potential, "enabled" to (ink != null)))
+                result.success(mapOf("potential" to potential, "enabled" to overlayAttached))
             }
             "lyrics" -> {
                 val layer = layers[id] ?: return result.success(false)
@@ -163,7 +174,7 @@ internal class LyricHdrSurface(
     }
 
     private fun remove(id: Int) {
-        layers.remove(id)
+        layers.remove(id)?.retire()
         if (layers.isEmpty()) releaseWindow() else invalidate()
     }
 
@@ -235,16 +246,19 @@ internal class LyricHdrSurface(
             detachInk()
             return true
         }
-        val attaching = ink == null
+        val attaching = !overlayAttached
         if (attaching) {
-            ink = try {
-                SweepInk()
+            // The gainmaps and two tint strips are independent of the display.
+            // Each draw still uses the current placement and its pixel density.
+            try {
+                if (ink == null) ink = SweepInk()
             } catch (_: RuntimeException) {
                 releaseWindow()
                 return false
             }
             // ViewGroupOverlay shares Flutter's content origin and never receives touch or focus.
             view.overlay.add(this)
+            overlayAttached = true
         }
         if (attaching || isLayoutRequested || left != 0 || top != 0 ||
             right != view.width || bottom != view.height
@@ -255,9 +269,10 @@ internal class LyricHdrSurface(
     }
 
     private fun detachInk() {
-        if (ink == null) return
+        if (!overlayAttached) return
         host?.overlay?.remove(this)
-        ink = null
+        overlayAttached = false
+        ink?.clearPlacement()
     }
 
     private fun releaseWindow() {
@@ -272,49 +287,91 @@ internal class LyricHdrSurface(
 
     fun close() {
         channel.setMethodCallHandler(null)
+        layers.values.forEach { it.retire() }
         layers.clear()
         releaseWindow()
+        ink = null
     }
 
     private fun submit(id: Int, layer: Layer, args: Fields, result: MethodChannel.Result) {
-        val rows = args["glyphs"] as? DoubleArray ?: return result.success(false)
         val generation = ++layer.generation
+        fun fail() {
+            // A late decoder must never clear a replacement frame or binding.
+            if (layers[id] === layer && generation == layer.generation) {
+                layer.retire()
+                invalidate()
+            }
+            result.success(false)
+        }
+        val rows = args["glyphs"] as? DoubleArray ?: return fail()
         if (args["reset"] == true) layer.masks.clear()
         // Existing atlas pieces keep following the current frame while a new band decodes.
         // onDraw skips just the keys that haven't arrived yet.
         layer.rows = rows
         invalidate()
-        val uploads = args.list("masks")
+        val uploads = args["masks"] ?: return result.success(true)
+        if (uploads !is List<*> || uploads.size > MAX_LYRIC_MASKS) return fail()
         if (uploads.isEmpty()) return result.success(true)
 
         // One PNG per new atlas, shared by all moving pieces. Decode off the platform thread.
-        images.execute {
+        val decode = Runnable {
             val decoded = mutableMapOf<Int, Bitmap>()
-            for (entry in uploads) {
-                val upload = entry as? Fields ?: continue
-                val key = (upload["key"] as? Number)?.toInt() ?: continue
-                val bytes = upload["bytes"] as? ByteArray ?: continue
-                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                if (options.outWidth !in 1..4096 || options.outHeight !in 1..2048) continue
-                val image = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-                decoded[key] = image.extractAlpha()
-                image.recycle()
+            val rejected = mutableListOf<Int>()
+            val complete = try {
+                for (entry in uploads) {
+                    if (generation != layer.generation) break
+                    val upload = requireNotNull(entry as? Fields)
+                    val key = requireNotNull(upload["key"] as? Number).toInt()
+                    val bytes = upload["bytes"] as? ByteArray
+                    if (bytes == null) {
+                        rejected.add(key)
+                        continue
+                    }
+                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    if (generation != layer.generation) break
+                    val image = if (options.outWidth in 1..4096 && options.outHeight in 1..2048) {
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    } else null
+                    if (image == null) {
+                        rejected.add(key)
+                        continue
+                    }
+                    try {
+                        if (generation != layer.generation) break
+                        decoded.put(key, image.extractAlpha())?.recycle()
+                    } finally {
+                        image.recycle()
+                    }
+                }
+                generation == layer.generation
+            } catch (_: RuntimeException) {
+                false
             }
             activity.runOnUiThread {
-                if (layers[id] !== layer || generation != layer.generation) {
-                    result.success(false)
-                } else {
+                val current = complete && layers[id] === layer && generation == layer.generation
+                if (current) {
                     layer.masks.putAll(decoded)
                     invalidate()
-                    result.success(true)
+                    // StandardMessageCodec delivers an Int32List only on partial failure.
+                    result.success(if (rejected.isEmpty()) true else rejected.toIntArray())
+                } else {
+                    // Only unpublished masks can be recycled immediately.
+                    decoded.values.forEach { it.recycle() }
+                    fail()
                 }
             }
+        }
+        try {
+            images.execute(decode)
+        } catch (_: RejectedExecutionException) {
+            // The activity shuts its image executor down before engine cleanup.
+            fail()
         }
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (!canvas.isHardwareAccelerated) return
+        if (!canvas.isHardwareAccelerated || !overlayAttached) return
         val brush = ink ?: return
         for (layer in layers.values) {
             val placement = layer.placement
@@ -353,6 +410,10 @@ private class SweepInk {
     private class Strips(val tint: Int, val normal: Bitmap, val sustained: Bitmap)
     private var active = strips(Color.WHITE, normalGain, sustainedGain)
     private var previous: Strips? = null
+
+    fun clearPlacement() {
+        fadePaint.shader = null
+    }
 
     private fun DoubleArray.number(index: Int, default: Float = 0f): Float {
         val value = this[index].toFloat()

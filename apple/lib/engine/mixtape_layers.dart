@@ -134,12 +134,11 @@ Future<bool> _sameMixFile(Json identity) async {
   final spacing = <double>[];
   for (var i = 0; i + 1 < sung.length; i++) {
     final line = sung[i];
+    if (line.$2 != null) continue;
     final duration = sung[i + 1].$1 - line.$1;
+    if (duration < 1000 || duration > 15000) continue;
     final count = units.allMatches(line.$3).length;
-    if (line.$2 == null &&
-        duration >= 1000 &&
-        duration <= 15000 &&
-        count >= 3) {
+    if (count >= 3) {
       spacing.add((duration - 500) / count);
     }
   }
@@ -149,13 +148,14 @@ Future<bool> _sameMixFile(Json identity) async {
       : spacing[spacing.length ~/ 2].round().clamp(320, 700).toInt();
   final spans = <(int, int)>[];
   for (final (i, line) in sung.indexed) {
-    final guess = units.allMatches(line.$3).length * pace + 600;
-    final next = sung.elementAtOrNull(i + 1)?.$1;
-    final end =
-        line.$2 ??
-        (next != null && next > line.$1
-            ? math.min(next, line.$1 + guess)
-            : line.$1 + guess);
+    var end = line.$2;
+    if (end == null) {
+      final guess = units.allMatches(line.$3).length * pace + 600;
+      final next = sung.elementAtOrNull(i + 1)?.$1;
+      end = next != null && next > line.$1
+          ? math.min(next, line.$1 + guess)
+          : line.$1 + guess;
+    }
     if (spans.isNotEmpty && line.$1 - spans.last.$2 <= 600) {
       spans.last = (spans.last.$1, math.max(spans.last.$2, end));
     } else {

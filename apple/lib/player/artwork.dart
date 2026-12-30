@@ -364,6 +364,36 @@ class _PlayerPicture extends StatelessWidget {
   });
   final Track? track;
   final bool horizontal, playing, motion;
+
+  // Small dock and list thumbnails can hand off directly to the player's
+  // network image. Preserve bounded shuttle decodes for local originals.
+  static Widget? flightCover(
+    BuildContext context,
+    String source,
+    ImageProvider provider,
+  ) {
+    if (source.isEmpty ||
+        provider is FileImage ||
+        provider is AssetImage ||
+        !phoneLayout(context)) {
+      return null;
+    }
+    return cover(context, source, provider);
+  }
+
+  static Widget cover(
+    BuildContext context,
+    String source,
+    ImageProvider image,
+  ) => Image(
+    key: ValueKey(source),
+    excludeFromSemantics: true,
+    image: image,
+    fit: BoxFit.cover,
+    frameBuilder: phoneLayout(context) ? DiscFace.pendingPrint(source) : null,
+    errorBuilder: (_, _, _) => Image.asset(defaultCover, fit: BoxFit.cover),
+  );
+
   @override
   Widget build(BuildContext context) {
     final source = track?.cover ?? '';
@@ -404,17 +434,7 @@ class _PlayerPicture extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [...previous, ?current],
               ),
-              child: Image(
-                key: ValueKey(source),
-                excludeFromSemantics: true,
-                image: coverProvider(source),
-                fit: BoxFit.cover,
-                frameBuilder: phoneLayout(context)
-                    ? DiscFace.pendingPrint(source)
-                    : null,
-                errorBuilder: (_, _, _) =>
-                    Image.asset(defaultCover, fit: BoxFit.cover),
-              ),
+              child: cover(context, source, coverProvider(source)),
             ),
           ),
         if (motionUrl is String && Uri.tryParse(motionUrl)?.scheme == 'https')

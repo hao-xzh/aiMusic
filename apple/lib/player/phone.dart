@@ -192,11 +192,9 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                 (_coveringRoute?.isAnimating ?? false));
                         return Positioned.fromRect(
                           rect: discFrame(visible),
-                          child: Opacity(
-                            opacity:
-                                (!wide && preview) || _menuTrackKey == art.key
-                                ? 0
-                                : 1,
+                          child: _phoneDiscVisibility(
+                            hidden:
+                                (!wide && preview) || _menuTrackKey == art.key,
                             child: Semantics(
                               label: wide
                                   ? art.title
@@ -364,7 +362,12 @@ class _TransportEntrance extends StatusTransitionWidget {
               excluding: !landed || value < .96,
               child: FractionalTranslation(
                 translation: Offset(0, 1 - value),
-                child: panel,
+                // Keep the landing geometry while the panel is fully below
+                // the window. Resume the glass and clock on its first pixel.
+                child: Visibility.maintain(
+                  visible: value > 0,
+                  child: TickerMode(enabled: value > 0, child: panel!),
+                ),
               ),
             ),
           ),
@@ -373,6 +376,14 @@ class _TransportEntrance extends StatusTransitionWidget {
     );
   }
 }
+
+// Only mute the hidden source. The overlay follows the shared rotation above
+// this subtree, including while a long press or a queue preview is held.
+Widget _phoneDiscVisibility({required bool hidden, required Widget child}) =>
+    Opacity(
+      opacity: hidden ? 0 : 1,
+      child: TickerMode(enabled: !hidden, child: child),
+    );
 
 // The dock shows a small, rotating print.
 // Measure the actual print on demand, outside any Hero or rotation transform.
@@ -415,7 +426,7 @@ class _PhoneDiscActionsState extends State<_PhoneDiscActions> {
     behavior: HitTestBehavior.opaque,
     onLongPress: _more,
     onSecondaryTap: _more,
-    child: Opacity(opacity: _raised ? 0 : 1, child: widget.child),
+    child: _phoneDiscVisibility(hidden: _raised, child: widget.child),
   );
 }
 
@@ -589,10 +600,9 @@ class _PhoneTransport extends StatelessWidget {
     // Both layouts use the current album's glass. Clip only the material so
     // the elastic seek preview can still extend above the panel.
     final glass = Positioned.fill(
-      child: ClipRRect(
-        borderRadius: wide ? _landscapePanelCorners : _portraitPanelCorners,
-        child: const DesktopGlass.transport(),
-      ),
+      child: wide
+          ? const DesktopGlass.transport(clipRadius: _landscapePanelCorners)
+          : const DesktopGlass.transport(clipRadius: _portraitPanelCorners),
     );
     if (wide) {
       final safe = MediaQuery.paddingOf(context);

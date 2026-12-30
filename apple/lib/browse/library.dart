@@ -886,19 +886,21 @@ class _LibraryPageState extends State<_LibraryPage>
                         _playRevision++;
                         _selections[filter] = key;
                       },
-                      onReturnSlot: !phone || _detail == null
+                      onReturnSlot: _detail == null
                           ? null
-                          : (context) {
-                              // The device may rotate or gain a mini player under
-                              // the detail. Collapse into the current shelf slot.
+                          : (groupKey, context) {
+                              // The shelf can resize or gain a dock under the
+                              // detail. Only follow the case we actually opened.
+                              if (!mounted || _detail?.key != groupKey) return;
                               final slot = context.findRenderObject();
                               final root = _root.currentContext
                                   ?.findRenderObject();
-                              if (!mounted ||
-                                  _detail == null ||
-                                  slot is! RenderBox ||
+                              if (slot is! RenderBox ||
                                   root is! RenderBox ||
-                                  !slot.hasSize) {
+                                  !slot.attached ||
+                                  !root.attached ||
+                                  !slot.hasSize ||
+                                  slot.size.isEmpty) {
                                 return;
                               }
                               final rect =
@@ -907,7 +909,7 @@ class _LibraryPageState extends State<_LibraryPage>
                                     ancestor: root,
                                   ) &
                                   slot.size;
-                              if (_sourceRect != rect) {
+                              if (rect.isFinite && _sourceRect != rect) {
                                 setState(() => _sourceRect = rect);
                               }
                             },
