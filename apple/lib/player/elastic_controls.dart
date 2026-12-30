@@ -439,7 +439,7 @@ class _ElasticProgressState extends State<_ElasticProgress>
               ],
             );
             return widget.aboveQueue && (hint != null || top < 0)
-                ? _PhoneQueueSeekPaint(child: strand)
+                ? _PhoneQueuePaint(child: strand)
                 : strand;
           },
         ),

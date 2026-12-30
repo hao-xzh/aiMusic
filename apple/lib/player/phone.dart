@@ -313,32 +313,43 @@ extension _PhonePlayerLayout on _PlayerPageState {
         ),
       ],
     );
+    // During a pop app.page already points at the player. Hold the foreground
+    // until its covering route finishes, including an interrupted back drag.
+    final queueFlight = inQueue() && (_coveringRoute?.isAnimating ?? false);
     final controls = CompositedTransformTarget(
       link: transition.phoneTransport,
-      child: _TransportEntrance(
-        route: route,
-        moving: transition._moving,
-        child: _PhoneTransport(
-          app: app,
-          focused: focused,
-          lyrics: _loadingLyrics ? null : _lyrics,
-          onMore: (track) {
-            if (queue) {
-              transition.phoneCatalogue?._playingActions(track);
-            } else {
-              _discActions(track);
-            }
-          },
-          onLyrics: queue && !wide
-              ? () => transition.phoneCatalogue?._returnToLyrics(!_immersive)
-              : toggleFocus,
-          onQueue: () {
-            if (queue) {
-              transition.phoneCatalogue?._returnToPlayer();
-            } else {
-              app.go(PageId.queue);
-            }
-          },
+      child: ValueListenableBuilder(
+        valueListenable: transition.previewMotion,
+        builder: (_, preview, child) => _PhoneTransportPlane(
+          aboveFlight: preview != null || queueFlight,
+          child: child!,
+        ),
+        child: _TransportEntrance(
+          route: route,
+          moving: transition._moving,
+          child: _PhoneTransport(
+            app: app,
+            focused: focused,
+            liftSeek: queue && !queueFlight,
+            lyrics: _loadingLyrics ? null : _lyrics,
+            onMore: (track) {
+              if (queue) {
+                transition.phoneCatalogue?._playingActions(track);
+              } else {
+                _discActions(track);
+              }
+            },
+            onLyrics: queue && !wide
+                ? () => transition.phoneCatalogue?._returnToLyrics(!_immersive)
+                : toggleFocus,
+            onQueue: () {
+              if (queue) {
+                transition.phoneCatalogue?._returnToPlayer();
+              } else {
+                app.go(PageId.queue);
+              }
+            },
+          ),
         ),
       ),
     );
@@ -509,6 +520,7 @@ class _PhoneTransport extends StatelessWidget {
     required this.onMore,
     required this.onQueue,
     required this.focused,
+    required this.liftSeek,
     required this.lyrics,
   });
 
@@ -516,7 +528,7 @@ class _PhoneTransport extends StatelessWidget {
   final ValueChanged<Track> onMore;
   final VoidCallback? onLyrics;
   final VoidCallback onQueue;
-  final bool focused;
+  final bool focused, liftSeek;
   final List<_Lyric>? lyrics;
 
   Future<void> _favorite(Track track) async {
@@ -652,7 +664,8 @@ class _PhoneTransport extends StatelessWidget {
         key: ValueKey((track?.key, app.clock)),
         app: app,
         color: ink,
-        aboveQueue: queue,
+        // While the whole transport is in front, the spring travels with it.
+        aboveQueue: liftSeek,
         lyricAt: timing.lyricAt,
       ),
     );
@@ -817,17 +830,80 @@ class _AbovePhoneTransport extends CustomClipper<Path> {
       panel != old.panel || corners != old.corners;
 }
 
-// The spring and preview may extend above the panel, especially in landscape.
-// Lift just their paint over the queue while the player keeps the pointer.
-class _PhoneQueueSeekPaint extends StatefulWidget {
-  const _PhoneQueueSeekPaint({required this.child});
+// The route Hero and the drag preview both paint in the inner Navigator's
+// overlay. Keep a single live transport in the player's layout and hit tree.
+// Only its composited paint moves above the flight, so the glass still samples
+// the moving rim and the initiating drag never changes gesture recognizers.
+class _PhoneTransportPlane extends StatefulWidget {
+  const _PhoneTransportPlane({required this.aboveFlight, required this.child});
+  final bool aboveFlight;
   final Widget child;
 
   @override
-  State<_PhoneQueueSeekPaint> createState() => _PhoneQueueSeekPaintState();
+  State<_PhoneTransportPlane> createState() => _PhoneTransportPlaneState();
 }
 
-class _PhoneQueueSeekPaintState extends State<_PhoneQueueSeekPaint> {
+class _PhoneTransportPlaneState extends State<_PhoneTransportPlane> {
+  final _panel = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    clipBehavior: Clip.none,
+    children: [
+      Visibility.maintain(
+        visible: !widget.aboveFlight,
+        child: RepaintBoundary(key: _panel, child: widget.child),
+      ),
+      if (widget.aboveFlight)
+        Positioned.fill(
+          child: _PhoneQueuePaint(child: _TransportPaint(_panel)),
+        ),
+    ],
+  );
+}
+
+class _TransportPaint extends LeafRenderObjectWidget {
+  const _TransportPaint(this.panel);
+  final GlobalKey panel;
+
+  @override
+  RenderBox createRenderObject(BuildContext context) =>
+      _RenderTransportPaint(panel);
+}
+
+class _RenderTransportPaint extends RenderBox {
+  _RenderTransportPaint(this.panel);
+  final GlobalKey panel;
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final layer = panel.currentContext?.findRenderObject();
+    if (layer is RenderBox && layer.attached && layer.hasSize) {
+      context.paintChild(layer, offset);
+    }
+  }
+}
+
+// The same root overlay also keeps the elastic seek preview above the rack.
+class _PhoneQueuePaint extends StatefulWidget {
+  const _PhoneQueuePaint({required this.child});
+  final Widget child;
+
+  @override
+  State<_PhoneQueuePaint> createState() => _PhoneQueuePaintState();
+}
+
+class _PhoneQueuePaintState extends State<_PhoneQueuePaint> {
   final _portal = OverlayPortalController()..show();
 
   @override
