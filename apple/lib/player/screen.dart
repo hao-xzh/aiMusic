@@ -327,15 +327,19 @@ class _PlayerPageState extends State<PlayerPage>
           }
           _startPlayerMode();
           if (phoneLayout(context)) {
+            // Keep portrait focus across rotation, but never consume a back
+            // gesture for a mode the landscape player does not display.
+            final wide = phoneLandscape(context);
+            final focused = !wide && _immersive;
             _reportListeningVisibility(
-              currentRoute && _hdrRouteReady && !_immersive && width <= height,
+              currentRoute && _hdrRouteReady && !focused && width <= height,
             );
             return PopScope<void>(
-              canPop: !_immersive,
+              canPop: !focused,
               onPopInvokedWithResult: (didPop, _) {
-                if (!didPop && _immersive) _setLyrics(false);
+                if (!didPop && focused) _setLyrics(false);
               },
-              child: _phoneStage(width, height),
+              child: _phoneStage(width, height, wide: wide, focused: focused),
             );
           }
           if (_macPlayer) {

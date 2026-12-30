@@ -11,9 +11,19 @@ bool _hasPhoneTranslation(_Lyric line) =>
     line.companions.any(_hasPhoneTranslation);
 
 extension _PhonePlayerLayout on _PlayerPageState {
-  Widget _phoneStage(double width, double height) {
+  Widget _phoneStage(
+    double width,
+    double height, {
+    required bool wide,
+    required bool focused,
+  }) {
     final app = _app;
-    final wide = phoneLandscape(context);
+    // Both columns are already visible in landscape. Leave any portrait
+    // transition out of the disc geometry, lyric viewport and HDR state.
+    final focus = wide ? null : _content;
+    final VoidCallback? toggleFocus = wide
+        ? null
+        : () => _setLyrics(!_immersive);
     final safe = MediaQuery.paddingOf(context);
     // The print can bleed off the left edge. Only text and touch targets
     // need to stay inside the cutout, whichever side it is on.
@@ -32,7 +42,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
     widget.onLandscapeLyrics?.call(this, active && wide && _lyrics.isNotEmpty);
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
     final turns = Listenable.merge([
-      _content,
+      ?focus,
       transition._moving,
       transition.previewing,
       assistantActivity(app),
@@ -48,8 +58,8 @@ extension _PhonePlayerLayout on _PlayerPageState {
       child: Row(
         children: [
           _PlayerButton(
-            _immersive ? '退出歌词聚焦' : '收起播放器',
-            _collapse,
+            focused ? '退出歌词聚焦' : '收起播放器',
+            wide ? app.back : _collapse,
             glyph: _Glyph.down,
             color: ink,
           ),
@@ -102,8 +112,9 @@ extension _PhonePlayerLayout on _PlayerPageState {
               final lyricWidth = wide
                   ? math.max(1.0, w - columnLeft - headerRight)
                   : w;
-              double arc() =>
-                  ui.lerpDouble(restingArc, _phoneFocusedArc, _content.value)!;
+              double arc() => focus == null
+                  ? restingArc
+                  : ui.lerpDouble(restingArc, _phoneFocusedArc, focus.value)!;
               Rect discFrame(double visible) => Rect.fromLTWH(
                 wide ? columnLeft - gap - diameter : (w - diameter) / 2,
                 h - diameter * visible,
@@ -120,7 +131,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                     animation: turns,
                     builder: (_, _) {
                       final visible = arc();
-                      final settled = clear() && !_content.isAnimating;
+                      final settled = clear() && focus?.isAnimating != true;
                       // Keep the lyric column clear of the exposed rim, even
                       // during focus and its reverse animation.
                       final left = columnLeft;
@@ -137,7 +148,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                           child: _lines(
                             palette,
                             wide,
-                            focus: _content.value,
+                            focus: focus?.value ?? 0,
                             typeWindow: wide
                                 ? 1
                                 : (1 - diameter * visible / h).clamp(0.0, 1.0),
@@ -170,14 +181,16 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                 ? 0
                                 : 1,
                             child: Semantics(
-                              label: _immersive ? '退出歌词聚焦' : '聚焦歌词',
-                              button: true,
-                              onTap: () => _setLyrics(!_immersive),
+                              label: wide
+                                  ? art.title
+                                  : (focused ? '退出歌词聚焦' : '聚焦歌词'),
+                              button: wide ? null : true,
+                              onTap: toggleFocus,
                               onLongPress: () => _discActions(art),
                               child: GestureDetector(
                                 key: ValueKey(art.key),
                                 excludeFromSemantics: true,
-                                onTap: () => _setLyrics(!_immersive),
+                                onTap: toggleFocus,
                                 onDoubleTap: () => app.go(PageId.chat),
                                 onLongPress: () => _discActions(art),
                                 onSecondaryTap: () => _discActions(art),
@@ -190,7 +203,8 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                       wide && (preview || inQueue),
                                   playing: app.playing,
                                   active: landed && !reduce,
-                                  hdrActive: landed && !_content.isAnimating,
+                                  hdrActive:
+                                      landed && focus?.isAnimating != true,
                                 ),
                               ),
                             ),
@@ -198,7 +212,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                         );
                       },
                     ),
-                  if (!_immersive && active) ...[
+                  if (!focused && active) ...[
                     Positioned(
                       left: 18 + (wide ? safe.left : 0),
                       right: 18 + (wide ? safe.right : 0),
@@ -228,7 +242,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
         moving: transition._moving,
         child: _PhoneTransport(
           app: app,
-          focused: _immersive,
+          focused: focused,
           lyrics: _loadingLyrics ? null : _lyrics,
           onMore: (track) {
             if (queue) {
@@ -237,13 +251,9 @@ extension _PhonePlayerLayout on _PlayerPageState {
               _discActions(track);
             }
           },
-          onLyrics: () {
-            if (queue) {
-              transition.phoneCatalogue?._returnToLyrics(!_immersive);
-            } else {
-              _setLyrics(!_immersive);
-            }
-          },
+          onLyrics: queue && !wide
+              ? () => transition.phoneCatalogue?._returnToLyrics(!_immersive)
+              : toggleFocus,
           onQueue: () {
             if (queue) {
               transition.phoneCatalogue?._returnToPlayer();
@@ -395,7 +405,8 @@ class _PhoneTransport extends StatelessWidget {
 
   final Pipo app;
   final ValueChanged<Track> onMore;
-  final VoidCallback onLyrics, onQueue;
+  final VoidCallback? onLyrics;
+  final VoidCallback onQueue;
   final bool focused;
   final List<_Lyric>? lyrics;
 
@@ -506,11 +517,12 @@ class _PhoneTransport extends StatelessWidget {
       mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
-        _lyricModeButton(
-          focused,
-          track == null ? null : onLyrics,
-          activeColor: DesktopPalette.gold,
-        ),
+        if (onLyrics != null)
+          _lyricModeButton(
+            focused,
+            track == null ? null : onLyrics,
+            activeColor: DesktopPalette.gold,
+          ),
         if (lyrics?.any(_hasPhoneTranslation) == true)
           _translationToggle(app, activeColor: DesktopPalette.gold),
         if (wide) queueButton,
@@ -554,7 +566,7 @@ class _PhoneTransport extends StatelessWidget {
                 builder: (context, box) {
                   // Reserve the full action row before translations load,
                   // so the record and open queue share a stable bottom edge.
-                  const controlsWidth = 7 * 44.0;
+                  const controlsWidth = 6 * 44.0;
                   const identityWidth = 124.0;
                   final width = box.maxWidth;
                   final stacked =
