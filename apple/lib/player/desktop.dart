@@ -341,21 +341,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
         ),
       ),
     );
-    final transport = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _PlayerButton(
-          '上一首',
-          track == null ? null : app.previous,
-          color: ink,
-          glyph: _Glyph.previous,
-          size: 40,
-          glyphSize: 26,
-        ),
-        _playButton(app, ink, size: 44, glyphSize: 32, animateGlyph: true),
-        _nextButton(app, ink, size: 40, glyphSize: 26),
-      ],
-    );
+    final transport = _horizontalPlayback(app);
     final actions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -391,6 +377,22 @@ extension _DesktopPlayerLayout on _PlayerPageState {
     );
   }
 }
+
+Widget _horizontalPlayback(Pipo app, {double skipSize = 40}) => Row(
+  mainAxisSize: MainAxisSize.min,
+  children: [
+    _PlayerButton(
+      '上一首',
+      app.current == null ? null : app.previous,
+      color: ink,
+      glyph: _Glyph.previous,
+      size: skipSize,
+      glyphSize: 26,
+    ),
+    _playButton(app, ink, size: 44, glyphSize: 32, animateGlyph: true),
+    _nextButton(app, ink, size: skipSize, glyphSize: 26),
+  ],
+);
 
 // Keep the same visual order and seek target in both horizontal layouts.
 Widget _horizontalControls({

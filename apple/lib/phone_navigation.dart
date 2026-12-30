@@ -9,6 +9,28 @@ const _phoneOverlayStyle = SystemUiOverlayStyle(
   systemNavigationBarIconBrightness: Brightness.light,
 );
 
+const _phoneSystemUi = MethodChannel('app.pipo.flutter/system_ui');
+
+Future<void> _setPhoneStatusBar(bool hidden) async {
+  try {
+    if (Platform.isAndroid) {
+      // Keep edge-to-edge and the navigation bar. Only change status insets.
+      await _phoneSystemUi.invokeMethod<void>('setStatusBarHidden', hidden);
+    } else if (Platform.isIOS) {
+      await SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.manual,
+        overlays: hidden
+            ? const [SystemUiOverlay.bottom]
+            : SystemUiOverlay.values,
+      );
+    }
+  } on MissingPluginException {
+    // A retained audio engine may briefly have no attached activity.
+  } on PlatformException catch (error) {
+    debugPrint('Pipo status bar: ${error.code}');
+  }
+}
+
 bool _phoneTab(PageId page) =>
     page == PageId.chat || (_hasNavigation(page) && page != PageId.settings);
 
@@ -172,34 +194,67 @@ class _PhoneSheet extends StatefulWidget {
     required this.route,
     required this.animation,
     required this.queue,
+    required this.dockQueue,
     required this.child,
   });
   final _PipoRoute route;
   final Animation<double> animation;
   final bool queue;
+  final bool dockQueue;
   final Widget child;
 
   @override
   State<_PhoneSheet> createState() => _PhoneSheetState();
 }
 
-class _PhoneSheetState extends State<_PhoneSheet> with _RouteDragViewport {
+class _PhoneSheetState extends State<_PhoneSheet>
+    with _RouteDragViewport, WidgetsBindingObserver {
   double _distance = 0;
   late double _travel;
   bool _blocked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeMetrics() {
+    final before = _viewport?.$1;
+    final after =
+        WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize;
+    if (before == null ||
+        after == null ||
+        after.isEmpty ||
+        (before.width > before.height) == (after.width > after.height)) {
+      return;
+    }
+    _dragRoute = null;
+    widget.route.finishForRotation();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final route = widget.route;
     return AnimatedBuilder(
       animation: widget.animation,
       child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
+        behavior: widget.queue && !widget.dockQueue
+            ? HitTestBehavior.deferToChild
+            : HitTestBehavior.translucent,
         onVerticalDragStart: (_) {
           _dragRoute = route;
           _distance = 0;
           // The queue measures the rotated dock after layout. Read the latest
           // travel at touch-down and keep it fixed through this gesture.
-          _travel = widget.queue && !route.opaque
+          _travel = widget.dockQueue
               ? QueuePage.popupTravel(context)
               : MediaQuery.sizeOf(context).height;
           _blocked = route.popDisposition == RoutePopDisposition.doNotPop;

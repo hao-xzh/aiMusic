@@ -1,5 +1,8 @@
 part of '../player.dart';
 
+// Leave room for the first glyph's emphasis without moving its row on focus.
+const _phoneLandscapeLyricInset = 4.0;
+
 class _LyricsView extends StatefulWidget {
   const _LyricsView({
     super.key,
@@ -709,7 +712,12 @@ class _LyricsViewState extends State<_LyricsView>
     return true;
   }
 
-  void _measure(BoxConstraints box, TextScaler scaler, double density) {
+  void _measure(
+    BoxConstraints box,
+    TextScaler scaler,
+    double density, {
+    required bool leftAligned,
+  }) {
     final phone = widget.centered && !_macPlayer;
     final portraitPhone = phone && !widget.horizontal;
     // Keep the current line breaks and glyph atlases while the disc moves.
@@ -724,9 +732,11 @@ class _LyricsViewState extends State<_LyricsView>
         ? math.min(box.maxWidth / 13.5, box.maxHeight / 16.2).clamp(20.0, 40.0)
         : math.min(available / 10, typeHeight / 6).clamp(28.0, 34.0) *
               (widget.horizontal ? .88 : 1.0);
-    // The focused line can grow into the phone's side gutters. Reserve only
-    // the native two-pixel edge guard, without subtracting the zoom twice.
-    final lineWidth = phone
+    // Landscape focus grows rightward from the fixed left edge. Portrait
+    // can still use both side gutters for the same 5% zoom.
+    final lineWidth = leftAligned
+        ? (available - 2 * _phoneLandscapeLyricInset) / 1.05
+        : phone
         ? math.min(available, (available + inset - 2 / density) / 1.05)
         : (box.maxWidth - 4) / 1.05;
     final artist = widget.centered ? _app.current?.artist ?? '' : '';
@@ -741,6 +751,7 @@ class _LyricsViewState extends State<_LyricsView>
       !widget.centered && widget.translation,
       widget.horizontal,
       widget.centered,
+      leftAligned,
     );
     if (_measureKey == key) return;
     _measureKey = key;
@@ -776,6 +787,7 @@ class _LyricsViewState extends State<_LyricsView>
         widget.centered,
         lineWidth: lineWidth,
         portraitPhone: portraitPhone,
+        leftAligned: leftAligned,
       );
       if (widget.centered) {
         row.reflow(top, _position, _translationProgress);
@@ -894,11 +906,19 @@ class _LyricsViewState extends State<_LyricsView>
 
   @override
   Widget build(BuildContext context) {
+    final leftAligned =
+        widget.centered && widget.horizontal && phoneLandscape(context);
     if (widget.lines.isEmpty) {
-      return Center(
-        child: Text(
-          widget.loading ? '歌词加载中…' : '暂无歌词',
-          style: TextStyle(color: widget.palette.dim, fontSize: 15),
+      final message = Text(
+        widget.loading ? '歌词加载中…' : '暂无歌词',
+        style: TextStyle(color: widget.palette.dim, fontSize: 15),
+      );
+      if (!leftAligned) return Center(child: message);
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.only(left: _phoneLandscapeLyricInset),
+          child: message,
         ),
       );
     }
@@ -911,7 +931,7 @@ class _LyricsViewState extends State<_LyricsView>
           return const SizedBox.shrink();
         }
         final density = MediaQuery.devicePixelRatioOf(context);
-        _measure(box, scaler, density);
+        _measure(box, scaler, density, leftAligned: leftAligned);
         if (_slots.isEmpty) {
           _discardBrowse();
           return const SizedBox.shrink();
@@ -1048,7 +1068,9 @@ class _LyricsViewState extends State<_LyricsView>
                         Positioned(
                           key: ValueKey(i),
                           // Leave the exposed sides of the disc interactive.
-                          left: widget.centered ? slot.hitInset : 0,
+                          left: widget.centered && !slot.leftAligned
+                              ? slot.hitInset
+                              : 0,
                           top: math.max(0.0, y),
                           right: widget.centered ? slot.hitInset : 0,
                           height:
@@ -1137,10 +1159,11 @@ class _LyricFragment {
     this.alignment, {
     this.role = 0,
     this.voice,
+    this.useTimeline = false,
   }) {
     final vocal = voice;
     final words = vocal?.words ?? const <_Word>[];
-    if ((_macPlayer || alignment == TextAlign.center) && vocal != null) {
+    if ((_macPlayer || useTimeline) && vocal != null) {
       final layout = _macLyricLayout(
         vocal.macText ?? text,
         vocal.macWords ?? words,
@@ -1188,6 +1211,7 @@ class _LyricFragment {
   final double width, font;
   final TextScaler scaler;
   final TextAlign alignment;
+  final bool useTimeline;
   late final TextPainter painter;
   final selections = <_TimedSelection>[];
   List<_SweepBand>? _bands;
@@ -1231,12 +1255,12 @@ class _LyricFragment {
     color: Colors.white,
     fontFamily: 'InterDisplay',
     fontSize: font,
-    fontWeight: _macPlayer || alignment == TextAlign.center
+    fontWeight: _macPlayer || useTimeline
         ? _macLyricWeight(voice?.macText ?? text)
         : role == 0
         ? FontWeight.w700
         : FontWeight.w600,
-    height: !_macPlayer && alignment == TextAlign.center ? 1.2059624 : 1.206,
+    height: !_macPlayer && useTimeline ? 1.2059624 : 1.206,
   );
 
   TextPainter _layout(Color tint) => TextPainter(
@@ -1285,6 +1309,7 @@ class _LyricSlot {
     bool centered, {
     required double lineWidth,
     required this.portraitPhone,
+    required this.leftAligned,
   }) {
     if (line.interlude) {
       height = math.max(52, font * 1.206 + padding * 2);
@@ -1306,9 +1331,10 @@ class _LyricSlot {
             contentWidth,
             size,
             scaler,
-            TextAlign.center,
+            leftAligned ? TextAlign.left : TextAlign.center,
             role: role,
             voice: role < 2 ? voice : null,
+            useTimeline: true,
           );
           fragments.add(fragment);
           return fragment;
@@ -1367,7 +1393,7 @@ class _LyricSlot {
 
   final _Lyric line;
   final double width, font, padding;
-  final bool portraitPhone;
+  final bool portraitPhone, leftAligned;
   double top;
   late double height;
   final vocals = <_VocalLayout>[];
@@ -1397,16 +1423,22 @@ class _LyricSlot {
   }
 
   final fragments = <_LyricFragment>[];
-  late final double hitInset = math.max(
-    0.0,
-    (width -
-                fragments.fold<double>(
-                  0,
-                  (w, f) => math.max(w, f.painter.maxIntrinsicWidth),
-                )) /
-            2 -
-        14,
-  );
+  late final double hitInset = _hitInset();
+
+  double _hitInset() {
+    final ink = fragments.fold<double>(
+      0,
+      (w, f) => math.max(w, f.painter.maxIntrinsicWidth),
+    );
+    if (leftAligned) {
+      final hitWidth = math.max(
+        44.0,
+        _phoneLandscapeLyricInset + ink * 1.05 + 14,
+      );
+      return math.max(0.0, width - hitWidth);
+    }
+    return math.max(0.0, (width - ink) / 2 - 14);
+  }
 
   void dispose() {
     for (final fragment in fragments) {

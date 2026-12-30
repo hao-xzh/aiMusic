@@ -66,13 +66,22 @@ class QueuePage extends StatefulWidget {
 
 class _QueuePageState extends State<QueuePage> {
   final _indexVisible = ValueNotifier(false);
-  Object? _queueLyrics;
+  _DesktopQueueTransitionState? _phoneHost;
   PhoneViewport? _viewport;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_overPlayer || !phoneLayout(context)) return;
+    if (!phoneLayout(context)) return;
+    if (_overPlayer) {
+      // A retiring route can still receive inset changes after a quick reopen.
+      // Only the newly mounted catalogue takes ownership of the buttons.
+      if (_phoneHost == null) {
+        _phoneHost = _queueTransition(context)!;
+        _phoneHost!.phoneCatalogue = this;
+      }
+      return;
+    }
     final viewport = phoneViewportOf(context);
     if (_viewport == viewport) return;
     _viewport = viewport;
@@ -127,6 +136,7 @@ class _QueuePageState extends State<QueuePage> {
 
   @override
   void dispose() {
+    if (_phoneHost?.phoneCatalogue == this) _phoneHost?.phoneCatalogue = null;
     _indexVisible.dispose();
     _shelfKeys.dispose();
     _indexKeys.dispose();
@@ -316,7 +326,7 @@ class _QueuePageState extends State<QueuePage> {
       }
     }
 
-    return PopScope<void>(
+    final catalogue = PopScope<void>(
       canPop: !_macPlayer && !_list,
       onPopInvokedWithResult: (popped, _) {
         if (!popped && (_macPlayer || _list)) close();
@@ -328,7 +338,7 @@ class _QueuePageState extends State<QueuePage> {
           builder: (_, child) =>
               AbsorbPointer(absorbing: !motion.isCompleted, child: child),
           child: !_macPlayer
-              ? _phoneQueue(box, shelf, list, motion)
+              ? _phoneQueue(shelf, list, motion)
               : FadeTransition(
                   opacity: motion.drive(
                     CurveTween(
@@ -345,6 +355,7 @@ class _QueuePageState extends State<QueuePage> {
         ),
       ),
     );
+    return _macPlayer ? catalogue : _aboveTransport(box, catalogue);
   }
 
   Widget _expandedBar(

@@ -95,6 +95,10 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   }
 
   GlobalKey? liftedQueue;
+  // The player is laid out before its transparent catalogue. Share the live
+  // panel's laid-out extent, including its safe inset and compact wrapping.
+  late final phoneTransport = LayerLink();
+  _QueuePageState? phoneCatalogue;
   final previewing = ValueNotifier<String?>(null);
   Rect? previewStart;
   double previewArc = _visibleDisc;

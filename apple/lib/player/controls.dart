@@ -10,6 +10,7 @@ enum _Glyph {
   taste,
   together,
   down,
+  portrait,
   gear,
   heart,
   dolby,
@@ -150,6 +151,26 @@ class _PlayerGlyph extends CustomPainter {
           ..lineTo(12, 15.84)
           ..lineTo(19.68, 8.64);
         canvas.drawPath(chevron, stroke..strokeWidth = 1.46);
+      case _Glyph.portrait:
+        // A quarter turn into an upright screen, in the player's line style.
+        stroke.strokeWidth = 1.8;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(10, 3, 11, 18),
+            const Radius.circular(2.4),
+          ),
+          stroke,
+        );
+        canvas.drawLine(const Offset(14, 18), const Offset(17, 18), stroke);
+        canvas.drawPath(
+          Path()
+            ..moveTo(6.7, 17.6)
+            ..cubicTo(2, 15.7, 1.6, 9.2, 6.7, 6.4)
+            ..moveTo(3, 5.9)
+            ..lineTo(6.7, 6.4)
+            ..lineTo(6.2, 10.1),
+          stroke,
+        );
       case _Glyph.gear:
         final gear = Path()
           ..moveTo(19.4, 15)

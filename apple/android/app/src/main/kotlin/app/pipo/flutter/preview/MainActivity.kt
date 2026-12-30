@@ -2,6 +2,7 @@ package app.pipo.flutter.preview
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -10,6 +11,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.view.OrientationEventListener
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -19,6 +23,9 @@ import java.util.concurrent.Executors
 
 class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
+    private var systemUi: MethodChannel? = null
+    private var statusBarHidden: Boolean? = null
+    private var previousBarsBehavior: Int? = null
     private var voice: VoiceOutput? = null
     private var lyricHdr: LyricHdrSurface? = null
     private var portraitObserver: OrientationEventListener? = null
@@ -29,6 +36,22 @@ class MainActivity : AudioServiceActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        systemUi = MethodChannel(messenger, "app.pipo.flutter/system_ui").also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "setStatusBarHidden") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val hidden = call.arguments as? Boolean
+                if (hidden == null) {
+                    result.error("invalid_arguments", "Expected a boolean", null)
+                    return@setMethodCallHandler
+                }
+                statusBarHidden = hidden
+                applyStatusBar(hidden)
+                result.success(null)
+            }
+        }
         voice = VoiceOutput(messenger, applicationContext)
         if (Build.VERSION.SDK_INT >= 34) {
             lyricHdr = LyricHdrSurface(this, messenger, images)
@@ -90,7 +113,29 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) statusBarHidden?.let(::applyStatusBar)
         lyricHdr?.refreshWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        statusBarHidden?.let(::applyStatusBar)
+    }
+
+    // Only phones opt in from Dart. Leave navigation, cutout and edge-to-edge
+    // policy with the host, including when Flutter restores its system UI.
+    private fun applyStatusBar(hidden: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val statusBars = WindowInsetsCompat.Type.statusBars()
+        if (hidden) {
+            if (previousBarsBehavior == null) previousBarsBehavior = controller.systemBarsBehavior
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(statusBars)
+        } else {
+            previousBarsBehavior?.let { controller.systemBarsBehavior = it }
+            previousBarsBehavior = null
+            controller.show(statusBars)
+        }
     }
 
     private fun pickCover(result: MethodChannel.Result) {
@@ -180,6 +225,11 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        systemUi?.setMethodCallHandler(null)
+        systemUi = null
+        if (statusBarHidden == true && !isFinishing && !isDestroyed) applyStatusBar(false)
+        statusBarHidden = null
+        previousBarsBehavior = null
         stopWatchingPortrait()
         lyricHdr?.close()
         lyricHdr = null

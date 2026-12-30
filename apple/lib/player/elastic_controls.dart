@@ -103,12 +103,14 @@ class _ElasticProgress extends StatefulWidget {
     required this.lyricAt,
     required this.color,
     this.showTimes = true,
+    this.aboveQueue = false,
   });
 
   final Pipo app;
   final String Function(int) lyricAt;
   final Color color;
   final bool showTimes;
+  final bool aboveQueue;
 
   @override
   State<_ElasticProgress> createState() => _ElasticProgressState();
@@ -407,7 +409,7 @@ class _ElasticProgressState extends State<_ElasticProgress>
             );
             final hintX = inset + span * (inspection ?? 0);
             final hintY = baseline + shape.heightAt(hintX - inset);
-            return Stack(
+            final strand = Stack(
               fit: StackFit.expand,
               clipBehavior: Clip.none,
               children: [
@@ -436,6 +438,9 @@ class _ElasticProgressState extends State<_ElasticProgress>
                   ),
               ],
             );
+            return widget.aboveQueue && (hint != null || top < 0)
+                ? _PhoneQueueSeekPaint(child: strand)
+                : strand;
           },
         ),
       ),

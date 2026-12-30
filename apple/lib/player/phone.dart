@@ -2,6 +2,8 @@ part of '../player.dart';
 
 // In focus mode a small, still tappable arc stays above the transport.
 const _phoneFocusedArc = .127;
+const _portraitPanelCorners = BorderRadius.vertical(top: Radius.circular(26));
+const _landscapePanelCorners = BorderRadius.vertical(top: Radius.circular(22));
 
 bool _hasPhoneTranslation(_Lyric line) =>
     line.translation.isNotEmpty ||
@@ -13,9 +15,13 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final app = _app;
     final wide = phoneLandscape(context);
     final safe = MediaQuery.paddingOf(context);
-    final gutter = wide ? math.max(safe.left, safe.right) : 0.0;
-    final transition = _queueTransition(context);
-    final art = transition?.displayedTrack(app) ?? app.current;
+    // The print can bleed off the left edge. Only text and touch targets
+    // need to stay inside the cutout, whichever side it is on.
+    final columnLeft = wide ? width * .478 : 0.0;
+    final headerLeft = 10.0 + (wide ? safe.left : 0.0);
+    final headerRight = 10.0 + (wide ? safe.right : 0.0);
+    final transition = _queueTransition(context)!;
+    final art = transition.displayedTrack(app) ?? app.current;
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final reduce = MediaQuery.disableAnimationsOf(context);
     final active =
@@ -26,18 +32,18 @@ extension _PhonePlayerLayout on _PlayerPageState {
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
     final turns = Listenable.merge([
       _content,
-      transition?._moving,
-      transition?.previewing,
+      transition._moving,
+      transition.previewing,
       assistantActivity(app),
     ]);
     bool clear() =>
         active &&
-        transition?._moving.value == null &&
-        transition?.previewing.value == null &&
+        transition._moving.value == null &&
+        transition.previewing.value == null &&
         !assistantActive(app);
     final title = playlistQueueTitles[app.queue] ?? app.current?.album ?? '';
     final header = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10),
+      padding: EdgeInsets.only(left: headerLeft, right: headerRight),
       child: Row(
         children: [
           _PlayerButton(
@@ -47,23 +53,29 @@ extension _PhonePlayerLayout on _PlayerPageState {
             color: ink,
           ),
           if (wide)
-            _PlayerButton(
-              '返回竖屏',
-              () => unawaited(app.returnToPortrait()),
-              icon: Icons.screen_lock_portrait_rounded,
-              color: ink,
-              glyphSize: 19,
+            SizedBox(
+              width: math.max(
+                0.0,
+                columnLeft + _phoneLandscapeLyricInset - headerLeft - 44,
+              ),
             ),
           Expanded(
             child: Text(
               title,
-              textAlign: TextAlign.center,
+              textAlign: wide ? TextAlign.left : TextAlign.center,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Colors.white60, fontSize: 13),
             ),
           ),
-          if (wide) const SizedBox(width: 44),
+          if (wide)
+            _PlayerButton(
+              '返回竖屏',
+              () => unawaited(app.returnToPortrait()),
+              glyph: _Glyph.portrait,
+              color: ink,
+              glyphSize: 23,
+            ),
           SizedBox.square(dimension: 44, child: phoneSettingsButton(app)),
         ],
       ),
@@ -77,22 +89,22 @@ extension _PhonePlayerLayout on _PlayerPageState {
             builder: (context, box) {
               final w = box.maxWidth, h = box.maxHeight;
               if (w <= 0 || h <= 0) return const SizedBox.shrink();
-              // Reserve the left side for the record, including the exposed
-              // hub. The transport edge is the same in both orientations.
-              final gap = wide ? (w * .032).clamp(14.0, 28.0) : 0.0;
+              // Rest the hub centre on the transport edge in landscape.
+              // Cap the lift at the header in short windows.
+              final gap = wide ? (w * .034).clamp(12.0, 34.0) : 0.0;
               final diameter = wide
-                  ? math.min(w * .455, h * .96 / _visibleDisc)
+                  ? math.min(w * .56, h * .96 / _visibleDisc)
                   : math.min(w * 1.13, h * 1.34);
+              final restingArc = wide
+                  ? math.min(.5, h / diameter)
+                  : _visibleDisc;
               final lyricWidth = wide
-                  ? math.max(w * .46, w - diameter - gap)
+                  ? math.max(1.0, w - columnLeft - headerRight)
                   : w;
-              double arc() => ui.lerpDouble(
-                _visibleDisc,
-                _phoneFocusedArc,
-                _content.value,
-              )!;
+              double arc() =>
+                  ui.lerpDouble(restingArc, _phoneFocusedArc, _content.value)!;
               Rect discFrame(double visible) => Rect.fromLTWH(
-                wide ? 0 : (w - diameter) / 2,
+                wide ? columnLeft - gap - diameter : (w - diameter) / 2,
                 h - diameter * visible,
                 diameter,
                 diameter,
@@ -111,7 +123,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                       final settled = clear() && !_content.isAnimating;
                       // Keep the lyric column clear of the exposed rim, even
                       // during focus and its reverse animation.
-                      final left = w - lyricWidth;
+                      final left = columnLeft;
                       final clip = discFrame(visible).shift(Offset(-left, 0));
                       return Positioned(
                         left: left,
@@ -149,7 +161,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                           rect: discFrame(visible),
                           child: Opacity(
                             opacity:
-                                transition?.previewing.value == art.key ||
+                                transition.previewing.value == art.key ||
                                     _menuTrackKey == art.key
                                 ? 0
                                 : 1,
@@ -166,7 +178,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                 onLongPress: () => _discActions(art),
                                 onSecondaryTap: () => _discActions(art),
                                 child: _PlayingDisc(
-                                  key: transition?.target,
+                                  key: transition.target,
                                   track: art,
                                   tag: _discTag(art),
                                   visible: visible,
@@ -182,15 +194,15 @@ extension _PhonePlayerLayout on _PlayerPageState {
                     ),
                   if (!_immersive && active) ...[
                     Positioned(
-                      left: 18,
-                      right: 18,
+                      left: 18 + (wide ? safe.left : 0),
+                      right: 18 + (wide ? safe.right : 0),
                       bottom: 10,
                       child: Center(child: AssistantCaption(app)),
                     ),
                     if (!app.pref('hideAiPetOrb', true) &&
                         !assistantActive(app))
                       Positioned(
-                        right: 12,
+                        right: 12 + (wide ? safe.right : 0),
                         bottom: 14,
                         child: AssistantOrb(app, attached: true),
                       ),
@@ -202,15 +214,38 @@ extension _PhonePlayerLayout on _PlayerPageState {
         ),
       ],
     );
-    final controls = _TransportEntrance(
-      route: route,
-      moving: transition?._moving,
-      child: _PhoneTransport(
-        app: app,
-        focused: _immersive,
-        onMore: _discActions,
-        hasTranslation: _lyrics.any(_hasPhoneTranslation),
-        onLyrics: () => _setLyrics(!_immersive),
+    final queue = app.page == PageId.queue;
+    final controls = CompositedTransformTarget(
+      link: transition.phoneTransport,
+      child: _TransportEntrance(
+        route: route,
+        moving: transition._moving,
+        child: _PhoneTransport(
+          app: app,
+          focused: _immersive,
+          lyrics: _loadingLyrics ? null : _lyrics,
+          onMore: (track) {
+            if (queue) {
+              transition.phoneCatalogue?._playingActions(track);
+            } else {
+              _discActions(track);
+            }
+          },
+          onLyrics: () {
+            if (queue) {
+              transition.phoneCatalogue?._returnToLyrics(!_immersive);
+            } else {
+              _setLyrics(!_immersive);
+            }
+          },
+          onQueue: () {
+            if (queue) {
+              transition.phoneCatalogue?._returnToPlayer();
+            } else {
+              app.go(PageId.queue);
+            }
+          },
+        ),
       ),
     );
     return Stack(
@@ -222,10 +257,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
           size: Size(width, height),
           active: active && !reduce,
           playing: app.playing && !reduce,
-          clearance: Offset(
-            wide ? ((width - 2 * gutter) / 2 + 12) / width : .49,
-            .4,
-          ),
+          clearance: Offset(wide ? columnLeft / width : .49, .4),
         ),
         SafeArea(
           bottom: false,
@@ -234,10 +266,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
           child: Column(
             children: [
               Expanded(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: gutter),
-                  child: stage,
-                ),
+                child: ExcludeSemantics(excluding: queue, child: stage),
               ),
               controls,
             ],
@@ -289,7 +318,7 @@ class _TransportEntrance extends StatelessWidget {
   }
 }
 
-// Both the dock and the queue transport show a small, rotating print.
+// The dock shows a small, rotating print.
 // Measure the actual print on demand, outside any Hero or rotation transform.
 class _PhoneDiscActions extends StatefulWidget {
   _PhoneDiscActions(this.app, this.track, {required this.child})
@@ -351,18 +380,17 @@ class _PhoneTransport extends StatelessWidget {
   const _PhoneTransport({
     required this.app,
     required this.onLyrics,
-    this.onMore,
-    this.onCloseQueue,
-    this.focused = false,
-    this.hasTranslation = false,
-  }) : assert(onMore != null || onCloseQueue != null);
+    required this.onMore,
+    required this.onQueue,
+    required this.focused,
+    required this.lyrics,
+  });
 
   final Pipo app;
-  final ValueChanged<Track>? onMore;
-  final VoidCallback? onCloseQueue;
-  bool get queue => onCloseQueue != null;
-  final bool focused, hasTranslation;
-  final VoidCallback onLyrics;
+  final ValueChanged<Track> onMore;
+  final VoidCallback onLyrics, onQueue;
+  final bool focused;
+  final List<_Lyric>? lyrics;
 
   Future<void> _favorite(Track track) async {
     try {
@@ -379,12 +407,10 @@ class _PhoneTransport extends StatelessWidget {
     final liked = track != null && app.liked(track);
     final wide = phoneLandscape(context);
     final compact = MediaQuery.sizeOf(context).height < 665;
-    final button = wide
-        ? 44.0
-        : compact
-        ? 49.0
-        : 57.0;
-    final timing = DesktopLyricClock.of(app)..sync();
+    final queue = app.page == PageId.queue;
+    // The lyric viewport rests under the catalogue. Scrubbing still follows
+    // the player's own document, including after a skip with the queue open.
+    final timing = DesktopLyricClock.of(app).._sync(queue ? lyrics : null);
     final caption = _TrackTitle(
       track: track,
       color: ink,
@@ -395,20 +421,6 @@ class _PhoneTransport extends StatelessWidget {
     );
     final identity = Row(
       children: [
-        if (queue && track != null) ...[
-          _PhoneDiscActions(
-            app,
-            track,
-            child: SizedBox.square(
-              dimension: 34,
-              child: RotationTransition(
-                turns: DiscRotation.visibleTurns(context),
-                child: DiscFace(track, resolution: 128),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-        ],
         Expanded(
           child: AnimatedSwitcher(
             duration: MediaQuery.disableAnimationsOf(context)
@@ -421,18 +433,7 @@ class _PhoneTransport extends StatelessWidget {
             ),
           ),
         ),
-        if (queue && track != null) ...[
-          Icon(
-            app.playing ? Icons.graphic_eq_rounded : Icons.pause_rounded,
-            color: DesktopPalette.gold,
-            size: 17,
-          ),
-          const SizedBox(width: 5),
-          Text(
-            app.playing ? '正在播放' : '已暂停',
-            style: const TextStyle(color: Colors.white70, fontSize: 12),
-          ),
-        ] else if (track != null) ...[
+        if (!wide && track != null) ...[
           if (track.provider == 'netease' || track.provider == 'qq')
             _PlayerButton(
               liked ? '取消喜欢' : '喜欢',
@@ -443,58 +444,57 @@ class _PhoneTransport extends StatelessWidget {
             ),
           _PlayerButton(
             '歌曲操作',
-            () => onMore!(track),
+            () => onMore(track),
             color: ink,
             icon: Icons.more_horiz_rounded,
           ),
         ],
       ],
     );
-    final transport = Row(
-      mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        if (app.externalPlayback)
-          const SizedBox(width: 44)
-        else
-          _PlaybackMode(app),
-        _PlayerButton(
-          '上一首',
-          track == null ? null : app.previous,
-          glyph: _Glyph.previous,
-          color: ink,
-          glyphSize: 30,
-        ),
-        DecoratedBox(
-          decoration: const BoxDecoration(shape: BoxShape.circle, color: ink),
-          child: _playButton(
-            app,
-            DesktopPalette.background,
-            size: button,
-            glyphSize: 32,
-            animateGlyph: true,
-          ),
-        ),
-        _nextButton(app, ink, size: 44, glyphSize: 30),
-        if (queue)
-          _PlayerButton(
-            '收起播放队列',
-            onCloseQueue,
-            color: DesktopPalette.gold,
-            glyph: _Glyph.queue,
-          )
-        else
-          _QueueHandle(
-            app,
-            child: _PlayerButton(
-              '播放队列',
-              () => app.go(PageId.queue),
-              color: ink,
-              glyph: _Glyph.queue,
-            ),
-          ),
-      ],
+    final queueButton = _QueueHandle(
+      app,
+      child: _PlayerButton(
+        queue ? '收起播放队列' : '播放队列',
+        onQueue,
+        color: queue ? DesktopPalette.gold : ink,
+        selected: queue,
+        colorOnly: true,
+        glyph: _Glyph.queue,
+      ),
     );
+    final transport = wide
+        ? _horizontalPlayback(app, skipSize: 44)
+        : Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              if (app.externalPlayback)
+                const SizedBox(width: 44)
+              else
+                _PlaybackMode(app),
+              _PlayerButton(
+                '上一首',
+                track == null ? null : app.previous,
+                glyph: _Glyph.previous,
+                color: ink,
+                glyphSize: 30,
+              ),
+              DecoratedBox(
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: ink,
+                ),
+                child: _playButton(
+                  app,
+                  DesktopPalette.background,
+                  size: compact ? 49 : 57,
+                  glyphSize: 32,
+                  animateGlyph: true,
+                ),
+              ),
+              _nextButton(app, ink, size: 44, glyphSize: 30),
+              queueButton,
+            ],
+          );
     final actions = Row(
       mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -504,8 +504,9 @@ class _PhoneTransport extends StatelessWidget {
           track == null ? null : onLyrics,
           activeColor: DesktopPalette.gold,
         ),
-        if (hasTranslation)
+        if (lyrics?.any(_hasPhoneTranslation) == true)
           _translationToggle(app, activeColor: DesktopPalette.gold),
+        if (wide) queueButton,
         _PlayerButton(
           '音乐口味',
           () => app.go(PageId.taste),
@@ -519,6 +520,7 @@ class _PhoneTransport extends StatelessWidget {
         key: ValueKey((track?.key, app.clock)),
         app: app,
         color: ink,
+        aboveQueue: queue,
         lyricAt: timing.lyricAt,
       ),
     );
@@ -530,7 +532,7 @@ class _PhoneTransport extends StatelessWidget {
         children: [
           const Positioned.fill(
             child: ClipRRect(
-              borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+              borderRadius: _landscapePanelCorners,
               child: DesktopGlass.transport(),
             ),
           ),
@@ -540,23 +542,22 @@ class _PhoneTransport extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 14),
               child: LayoutBuilder(
                 builder: (context, box) {
-                  // Allow for all five transport and three action buttons
-                  // even before translation metadata arrives. Keeping the
-                  // height stable also fixes the Hero's landing position.
-                  const controlsWidth = 8 * 44.0;
-                  const identityWidth = 184.0;
+                  // Reserve the full action row before translations load,
+                  // so the record and open queue share a stable bottom edge.
+                  const controlsWidth = 7 * 44.0;
+                  const identityWidth = 124.0;
                   final width = box.maxWidth;
                   final stacked =
-                      width < controlsWidth + identityWidth + 48 + 176;
+                      width < controlsWidth + identityWidth + 48 + 164;
                   final inset = stacked ? 3.0 : 10.0;
                   return Padding(
                     padding: EdgeInsets.symmetric(vertical: inset),
                     child: width >= controlsWidth + identityWidth + 16
                         ? _horizontalControls(
                             stacked: stacked,
-                            titleWidth: (width * .24).clamp(
+                            titleWidth: (width * .205).clamp(
                               identityWidth,
-                              278.0,
+                              240.0,
                             ),
                             title: identity,
                             transport: transport,
@@ -603,7 +604,7 @@ class _PhoneTransport extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: DesktopPalette.rail,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+        borderRadius: _portraitPanelCorners,
         border: Border.all(color: const Color(0x20ffffff), width: .6),
       ),
       child: Padding(
@@ -628,29 +629,91 @@ class _PhoneTransport extends StatelessWidget {
   }
 }
 
+// Only the cover background overflows the rack. Let it show through both
+// corners without drawing over the player or intercepting its controls.
+class _AbovePhoneTransport extends CustomClipper<Path> {
+  const _AbovePhoneTransport(this.panel, this.corners);
+  final Rect panel;
+  final BorderRadius corners;
+
+  @override
+  Path getClip(Size size) => Path()
+    ..fillType = PathFillType.evenOdd
+    ..addRect(Offset.zero & size)
+    ..addRRect(corners.toRRect(panel));
+
+  @override
+  bool shouldReclip(_AbovePhoneTransport old) =>
+      panel != old.panel || corners != old.corners;
+}
+
+// The spring and preview may extend above the panel, especially in landscape.
+// Lift just their paint over the queue while the player keeps the pointer.
+class _PhoneQueueSeekPaint extends StatefulWidget {
+  const _PhoneQueueSeekPaint({required this.child});
+  final Widget child;
+
+  @override
+  State<_PhoneQueueSeekPaint> createState() => _PhoneQueueSeekPaintState();
+}
+
+class _PhoneQueueSeekPaintState extends State<_PhoneQueueSeekPaint> {
+  final _portal = OverlayPortalController()..show();
+
+  @override
+  Widget build(BuildContext context) => OverlayPortal.overlayChildLayoutBuilder(
+    controller: _portal,
+    overlayLocation: OverlayChildLocation.rootOverlay,
+    overlayChildBuilder: (_, info) => Positioned.fromRect(
+      rect: MatrixUtils.transformRect(
+        info.childPaintTransform,
+        Offset.zero & info.childSize,
+      ),
+      child: IgnorePointer(child: widget.child),
+    ),
+    child: const SizedBox.expand(),
+  );
+}
+
 extension _PhoneQueueLayout on _QueuePageState {
-  Future<void> _loadQueueLyrics(
-    DesktopLyricClock timing,
-    Track track,
-    Object? source,
-  ) async {
+  Widget _aboveTransport(BoxConstraints box, Widget catalogue) {
+    final panel = _phoneHost!.phoneTransport.leaderSize;
+    if (panel == null) return catalogue;
+    final wide = phoneLandscape(context);
+    // A change of the system bars can resize the controls without rotating.
+    final safe = MediaQuery.paddingOf(context);
+    final origin = Offset(wide ? 0 : safe.left, box.maxHeight - panel.height);
+    return ClipPath(
+      clipper: _AbovePhoneTransport(
+        origin & panel,
+        wide ? _landscapePanelCorners : _portraitPanelCorners,
+      ),
+      child: Padding(
+        padding: EdgeInsets.only(bottom: panel.height),
+        child: catalogue,
+      ),
+    );
+  }
+
+  void _returnToLyrics(bool focused) {
     final app = widget.app;
-    try {
-      final payload = await app.lyrics(track);
-      if (!mounted ||
-          app.page != PageId.queue ||
-          source != _queueLyrics ||
-          source != (app.clock, app.current?.key, app.lyricVersion) ||
-          timing._document != null) {
-        return;
-      }
-      timing.load(
-        payload,
-        app.durationMs > 0 ? app.durationMs : track.durationMs,
-      );
-    } on Exception {
-      // Seeking remains available for tracks without a lyric document.
-    }
+    if (app.page != PageId.queue) return;
+    if (_list) _showList(false);
+    _playerShelf.currentState?._collapseToPlayer(
+      onCentered: () => _phoneHost?._openPhonePlayer(app, lyrics: focused),
+    );
+  }
+
+  void _playingActions(Track track) {
+    final app = widget.app;
+    if (app.page != PageId.queue || app.current?.key != track.key) return;
+    if (_list) _showList(false);
+    // The user can be browsing a different disc. Centre the playing
+    // occurrence before using its live rim as the action menu's origin.
+    _playerShelf.currentState?._discActions(
+      app.index,
+      displayedQueue: app.queue,
+    );
   }
 
   Rect _phoneDockFrame(Size size) {
@@ -674,43 +737,16 @@ extension _PhoneQueueLayout on _QueuePageState {
   }
 
   Widget _phoneQueue(
-    BoxConstraints box,
     _QueueShelf shelf,
     _QueueList list,
     Animation<double> motion,
   ) {
-    final app = widget.app;
-    final wide = phoneLandscape(context);
-    final timing = DesktopLyricClock.of(app)..sync();
-    // A full-screen drawer suspends the dock and the player underneath it.
-    // Keep the scrub preview on the current recording after a skip here.
-    final current = app.current;
-    if (current != null &&
-        app.page == PageId.queue &&
-        timing._document == null &&
-        _queueLyrics != timing._identity) {
-      _queueLyrics = timing._identity;
-      unawaited(_loadQueueLyrics(timing, current, _queueLyrics));
-    }
-    final transfer = _queueTransition(context)!;
-    final controls = ListenableBuilder(
-      listenable: timing,
-      builder: (_, _) => _PhoneTransport(
-        app: app,
-        onCloseQueue: _returnToPlayer,
-        hasTranslation: timing._lines.any(_hasPhoneTranslation),
-        onLyrics: () {
-          if (_list) _showList(false);
-          _playerShelf.currentState?._collapseToPlayer(
-            onCentered: () => transfer._openPhonePlayer(app, lyrics: true),
-          );
-        },
-      ),
-    );
+    final current = widget.app.current;
+    final transfer = _phoneHost!;
     final opacity = motion.drive(
       CurveTween(curve: const Interval(.04, .76, curve: Curves.easeInOut)),
     );
-    final browser = LayoutBuilder(
+    return LayoutBuilder(
       builder: (context, space) {
         final panel = FadeTransition(
           opacity: opacity,
@@ -766,27 +802,6 @@ extension _PhoneQueueLayout on _QueuePageState {
           ],
         );
       },
-    );
-    final transport = FadeTransition(
-      opacity: opacity,
-      child: SafeArea(
-        top: false,
-        bottom: false,
-        left: !wide,
-        right: !wide,
-        child: controls,
-      ),
-    );
-    // The artwork owns the entire window including the camera cutout. Only
-    // foreground controls and the index are inset by the system safe area.
-    return Material(
-      type: MaterialType.transparency,
-      child: Column(
-        children: [
-          Expanded(child: browser),
-          transport,
-        ],
-      ),
     );
   }
 }

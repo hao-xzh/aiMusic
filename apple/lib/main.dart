@@ -31,6 +31,7 @@ Future<void> main() async {
   }
   final app = AppState();
   await app.initialize();
+  if (isPhoneDevice) await _setPhoneStatusBar(app.pref('hideStatusBar', true));
   runApp(PipoApp(app));
 }
 
@@ -56,8 +57,41 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (isPhoneDevice) {
+      _statusBarHidden = app.pref('hideStatusBar', true);
+      app.addListener(_syncStatusBar);
+    }
     _shortcuts.setMethodCallHandler((call) async {
       if (call.method == 'search') _search();
+    });
+  }
+
+  bool? _statusBarHidden;
+  bool _keyboardVisible = false;
+  Timer? _restoreStatusBar;
+
+  void _syncStatusBar({bool force = false}) {
+    if (_statusBarHidden == null) return;
+    final hidden = app.pref('hideStatusBar', true);
+    if (!force && hidden == _statusBarHidden) return;
+    _statusBarHidden = hidden;
+    if (!hidden) _restoreStatusBar?.cancel();
+    unawaited(_setPhoneStatusBar(hidden));
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!Platform.isAndroid || _statusBarHidden == null) return;
+    final view = WidgetsBinding.instance.platformDispatcher.implicitView;
+    final visible = (view?.viewInsets.bottom ?? 0) > 0;
+    if (visible == _keyboardVisible) return;
+    _keyboardVisible = visible;
+    _restoreStatusBar?.cancel();
+    if (visible || _statusBarHidden != true) return;
+    // Android temporarily restores the bars for text input and ignores
+    // visibility changes for one second after the keyboard closes.
+    _restoreStatusBar = Timer(const Duration(milliseconds: 1100), () {
+      if (_active && _statusBarHidden == true) _syncStatusBar(force: true);
     });
   }
 
@@ -67,6 +101,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
     final active = state == AppLifecycleState.resumed;
     if (mounted && _active != active && phoneLayout(context)) {
       setState(() => _active = active);
+      if (active) _syncStatusBar(force: true);
     }
   }
 
@@ -87,6 +122,8 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   AppState get app => widget.app;
   @override
   void dispose() {
+    _restoreStatusBar?.cancel();
+    if (_statusBarHidden != null) app.removeListener(_syncStatusBar);
     WidgetsBinding.instance.removeObserver(this);
     _shortcuts.setMethodCallHandler(null);
     app.dispose();
@@ -383,7 +420,8 @@ class _PipoRoutePage extends Page<void> {
           _ => null,
         };
     final queue = id == PageId.queue;
-    // The Windows player keeps its transport visible below the queue.
+    // A phone's full catalogue still uses the player's live transport.
+    // Keep the longer disc flight independent of whether the route is opaque.
     final playerQueue =
         queue &&
         (Platform.isMacOS || phone) &&
@@ -399,7 +437,7 @@ class _PipoRoutePage extends Page<void> {
     double? closingFrom;
     return _PipoRoute(
       settings: this,
-      opaque: !(chatOverlay || room || (queue && !playerQueue)),
+      opaque: !(chatOverlay || room || (queue && (phone || !playerQueue))),
       barrierDismissible: room,
       barrierLabel: room ? '关闭' : null,
       barrierColor: room ? Colors.black54 : null,
@@ -495,6 +533,7 @@ class _PipoRoutePage extends Page<void> {
             route: route,
             animation: animation,
             queue: queue,
+            dockQueue: queue && !playerQueue,
             child: child,
           );
         }
@@ -905,7 +944,7 @@ class _PipoRoute extends PageRouteBuilder<void> {
 
   @override
   Widget buildModalBarrier() {
-    // Only the dock panel leaves the underlying transport interactive.
+    // Both the dock panel and the phone catalogue leave the controls live.
     if (sharedDesktopStyle && !opaque && settings.name == PageId.queue.name) {
       return const SizedBox.shrink();
     }
@@ -923,6 +962,15 @@ class _PipoRoute extends PageRouteBuilder<void> {
     if (_tracking && reverseTransitionDuration != Duration.zero) {
       controller!.value = (1 - fraction).clamp(.001, 1.0);
     }
+  }
+
+  // Hero records the navigator's original size. Settle in the direction the
+  // route already chose before the rotated window lays out a new CD frame.
+  void finishForRotation() {
+    if (_tracking) release(false);
+    final motion = controller;
+    if (motion == null || !motion.isAnimating) return;
+    motion.value = motion.status == AnimationStatus.reverse ? 0 : 1;
   }
 
   void release(bool back) {

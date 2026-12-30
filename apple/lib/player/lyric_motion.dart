@@ -106,13 +106,16 @@ extension _DesktopLyricPainting on _LyricsPainter {
       }
     }
     final diameter = slot.font * 8.5 / 22 * zoom;
+    final center = slot.leftAligned
+        ? _phoneLandscapeLyricInset + 2 * diameter
+        : slot.width / 2;
     for (var i = 0; i < 3; i++) {
       final t = _lyricEase.transform(
         (current * 3 / duration - i).clamp(0.0, 1.0),
       );
       canvas.drawCircle(
         Offset(
-          slot.width / 2 + (i - 1) * diameter * 1.5,
+          center + (i - 1) * diameter * 1.5,
           top + (slot.height + slot.font * 30 / 28) / 2,
         ),
         diameter / 2,
@@ -154,7 +157,10 @@ extension _DesktopLyricPainting on _LyricsPainter {
         ) *
         2;
     final zoom = 1 + .05 * focus;
-    final pivot = Offset(slot.width / 2, top + slot.height / 2);
+    final pivot = Offset(
+      slot.leftAligned ? _phoneLandscapeLyricInset : slot.width / 2,
+      top + slot.height / 2,
+    );
     final shift = pivot * (1 - zoom);
     final blurred = blur > .05;
     // Both phone compositors draw sharp glyph masks. During the transition
@@ -204,7 +210,9 @@ extension _DesktopLyricPainting on _LyricsPainter {
           : (picked && !vocal && !block.background ? selectedFocus : color);
       final base = top + block.top;
       final origin = Offset(
-        (slot.width - fragment.width) / 2,
+        slot.leftAligned
+            ? _phoneLandscapeLyricInset
+            : (slot.width - fragment.width) / 2,
         base + block.margin - (1 - block.reveal) * 4,
       );
       if (block.reveal < 1) {
