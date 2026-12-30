@@ -93,10 +93,10 @@ extension _PhonePlayerLayout on _PlayerPageState {
               final diameter = wide
                   ? math.min(w * .56, h * .96 / _visibleDisc)
                   : math.min(w * 1.13, h * 1.34);
-              // Expose the extra strip below the hub instead of moving the
-              // disc down with the slimmer transport. Keep the header clear.
+              // Lift the centre hole clear of the landscape controls, stopping
+              // at the header on shorter screens.
               final restingArc = wide
-                  ? math.min(.5 + 16 / diameter, h / diameter)
+                  ? math.min(.5 + 34 / diameter, h / diameter)
                   : _visibleDisc;
               final lyricWidth = wide
                   ? math.max(1.0, w - columnLeft - headerRight)
