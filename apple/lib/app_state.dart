@@ -102,6 +102,8 @@ class AppState extends PlaybackEngine {
   static const _preferredSourceKey = 'preferredSearchProviderId';
   static const _accountsKey = 'pipo.accounts';
   bool _directoryComplete = false;
+  @override
+  bool get playlistDirectoryComplete => _directoryComplete;
   bool _playerVisible = false;
   bool _foreground = true;
   late final ListeningController listening = ListeningController(
@@ -177,15 +179,9 @@ class AppState extends PlaybackEngine {
       settings['tasteProfile'] = profile;
     }
     if (refreshExplicit) {
-      musicTaste = MusicTaste.read(
-        settings,
-        entryFactsPreferenceKey(this),
-        desktop: isDesktop,
-      );
+      musicTaste = MusicTaste.read(settings, entryFactsPreferenceKey(this));
     }
-    settings['tastePreferences'] = isDesktop
-        ? musicTaste.ordered
-        : musicTaste.memory.values.toList();
+    settings['tastePreferences'] = musicTaste.ordered;
     if (refreshExplicit || !identical(previous, profile)) tasteRevision++;
   }
 
@@ -420,7 +416,6 @@ class AppState extends PlaybackEngine {
     final migrated = MusicTaste.migrate(
       settings,
       entryFactsPreferenceKey(this),
-      desktop: isDesktop,
     );
     await _restoreCollection(rerankHome: false);
     if (accounts.isNotEmpty) stack[0] = PageId.home;
@@ -721,7 +716,7 @@ class AppState extends PlaybackEngine {
       _projectTaste(
         refreshExplicit:
             musicTaste.settingsKey != activeKey ||
-            (isDesktop && changedFacts.contains(activeKey)) ||
+            changedFacts.contains(activeKey) ||
             patch.containsKey(MusicTaste.memoryKey(activeKey)),
       );
       if (!_disposed && (revision != tasteRevision || catalogsChanged)) {

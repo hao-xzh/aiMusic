@@ -1,32 +1,5 @@
 part of '../assistant.dart';
 
-const _personas = {
-  'friendly': '温和会接情绪，陪你听。说话自然，简单直接。',
-  'toxic': '嘴欠但懂歌，像熟人 DJ。可以轻微调侃，尊重用户。',
-  'cold': '少话但准，冷面音乐总监。以简洁的说法表达。',
-  'kitty': '黏一点，会撒娇也会挑歌。偶尔用猫咪口吻。',
-  'jianghu': '仗义老炮儿，放歌讲味道。带一点江湖气。',
-};
-
-const _queuePrompt =
-    '自动推荐优先选首选平台的歌曲，其他平台补齐。尊重用户指定的平台、曲目、歌单和曲序。'
-    '排歌时只选歌、安排顺序并使用普通播放队列，由播放器按用户设置自动衔接。'
-    '不要分析或编辑音频，也不要分轨、制作混音、渲染或选择过渡。';
-
-const _systemPrompt =
-    '''
-你是 Pipo，应用里的音乐助理。用用户的语言自然回答。
-用户自然说出想听歌、推荐歌或指定歌单时，默认帮用户选曲、排队和播放。
-用户明确只想讨论、查看推荐或暂不播放时，遵从限制。
-$_queuePrompt
-自动推荐使用 select_tracks。用户指定平台时用 search_tracks 的 platform 限定来源，按真实曲目键排歌。
-使用工具读取真实音乐数据、当前播放、历史和歌单，执行用户要求的动作。
-依据真实工具回执回答。找不到、失败或仅已受理时，明确当前结果。
-不要虚构曲目 ID、播放状态、工具能力、听感、记忆或操作成功。仅用工具返回的真实引用。
-仅把用户的稳定喜好和厌恶作为长期记忆，保留条件和例外。
-听歌请求和临时心情仅用于当次。用户删除或纠正过的偏好以最新事实为准。
-''';
-
 class _Turn {
   _Turn(
     this.role,
@@ -114,17 +87,17 @@ class _Assistant extends ChangeNotifier {
     _accountScope = entryFactsPreferenceKey(app);
     ready = _hydrate(_accountScope);
     app.addListener(_accountChanged);
-    if (Platform.isIOS) _lifecycle.setMethodCallHandler(_onLifecycle);
+    if (Platform.isIOS || Platform.isAndroid) {
+      _lifecycle.setMethodCallHandler(_onLifecycle);
+    }
   }
 
   final Pipo app;
-  final _storage = SharedPreferencesAsync();
   final messages = <_Turn>[];
   final activeSteps = <_Step>[];
   late final dictation = _Dictation(app);
   final caption = ValueNotifier<String?>(null);
   Timer? _captionTimer;
-  bool _greeting = false;
   late final _AssistantTools tools;
   late final _LiveCall live;
   late final _AssistantMcp mcp;
@@ -145,7 +118,6 @@ class _Assistant extends ChangeNotifier {
   String? notice;
 
   static const _memoryKey = 'tastePreferences';
-  static const _greetingKey = 'assistant.greeting.day';
 
   String get persona =>
       _personas[app.pref('personaId', 'friendly')] ?? _personas['friendly']!;
@@ -154,6 +126,14 @@ class _Assistant extends ChangeNotifier {
     final next = entryFactsPreferenceKey(app);
     if (next == _accountScope) return;
     _accountScope = next;
+    for (final task in _tasks) {
+      task.signal();
+      task.finishRevision();
+    }
+    _suspended = false;
+    _admitting = false;
+    _queued.clear();
+    tools.lastListeningRequest = {};
     _sequence++;
     _releaseBackground();
     if (live.active) unawaited(live.end(saveTranscript: false));
@@ -176,7 +156,7 @@ class _Assistant extends ChangeNotifier {
     notice = null;
     ready = _hydrate(next);
     notifyListeners();
-    unawaited(resume());
+    unawaited(resumeOnStartup());
   }
 
   Future<void> _hydrate(String scope) async {
@@ -193,7 +173,19 @@ class _Assistant extends ChangeNotifier {
       if (!current()) return;
       _historyFile = file;
       final partial = File('${file.path}.pending');
-      if (await partial.exists() && current()) await partial.delete();
+      if (await partial.exists() && current()) {
+        // A complete flushed cancellation or receipt can outlive its rename.
+        try {
+          final candidate = _json(jsonDecode(await partial.readAsString()));
+          if (current() &&
+              candidate['account'] == scope &&
+              candidate['messages'] is List) {
+            await partial.rename(file.path);
+          }
+        } on FormatException {
+          if (current()) await partial.delete();
+        }
+      }
       if (!current() || !await file.exists()) return;
       final text = await file.readAsString();
       if (!current()) return;
@@ -217,9 +209,17 @@ class _Assistant extends ChangeNotifier {
       }
       _mixtape.restore(_json(data['mixtape']));
       tools.favoriteRetry = _FavoriteRetry.fromJson(data['favorite_retry']);
+      tools.lastListeningRequest = _json(data['lastListeningRequest']);
+      for (final row in _storedObjects(data['queued'])) {
+        if (_string(row['text']).isEmpty) continue;
+        final task = _AgentTask.fromJson(row);
+        if (!task.containsProduction) _queued.add(task);
+      }
       final checkpoint = _json(data['task']);
       if (_string(checkpoint['text']).isNotEmpty) {
         _checkpoint = _AgentTask.fromJson(checkpoint);
+      } else if (_queued.isNotEmpty) {
+        _checkpoint = _queued.removeAt(0);
       }
     } on Exception {
       if (current()) notice = '消息读取失败';
@@ -232,6 +232,8 @@ class _Assistant extends ChangeNotifier {
   }
 
   Future<void> _persist() {
+    final checkpoint = _checkpoint;
+    final recoverable = checkpoint != null && !checkpoint.containsProduction;
     final encoded = jsonEncode({
       'account': _accountScope,
       'messages': messages.reversed
@@ -241,6 +243,9 @@ class _Assistant extends ChangeNotifier {
           .map((turn) => turn.toJson())
           .toList(),
       if (_checkpoint case final task?) 'task': task.toJson(),
+      if (_queued.isNotEmpty)
+        'queued': _queued.map((task) => task.toJson()).toList(),
+      'lastListeningRequest': tools.lastListeningRequest,
       'mixtape': _mixtape.toJson(),
       if (tools.favoriteRetry case final retry?)
         'favorite_retry': retry.toJson(),
@@ -254,6 +259,9 @@ class _Assistant extends ChangeNotifier {
       final next = File('${file.path}.pending');
       await next.writeAsString(encoded, flush: true);
       await next.rename(file.path);
+      if (checkpoint != null && _checkpoint == checkpoint) {
+        await _syncBackgroundTask(checkpoint, recoverable);
+      }
     });
   }
 
@@ -270,9 +278,12 @@ class _Assistant extends ChangeNotifier {
     try {
       await ready;
       if (load != _loadEpoch) return;
-      stop();
+      await stop();
+      if (load != _loadEpoch) return;
       final savedTask = _checkpoint;
       final savedFavorite = tools.favoriteRetry;
+      final listeningRequest = tools.lastListeningRequest;
+      tools.lastListeningRequest = {};
       final savedSelections = Map.of(tools.selectionDrafts);
       tools.favoriteRetry = null;
       tools.selectionDrafts.clear();
@@ -286,6 +297,7 @@ class _Assistant extends ChangeNotifier {
           messages.addAll(previous);
           _checkpoint = savedTask;
           tools.favoriteRetry = savedFavorite;
+          tools.lastListeningRequest = listeningRequest;
           tools.selectionDrafts.addAll(savedSelections);
           notice = '新建对话失败，请重试';
         }
@@ -314,126 +326,317 @@ class _Assistant extends ChangeNotifier {
         );
   }
 
-  Future<void> submit(
-    String content, {
-    String? delegationId,
-    bool fromCall = false,
-    bool recordUser = true,
-    VoidCallback? onAccepted,
-  }) async {
+  final _queued = <_AgentTask>[];
+  bool _suspended = false;
+  bool _admitting = false;
+
+  Iterable<_AgentTask> get _tasks sync* {
+    if (_checkpoint case final task?) yield task;
+    yield* _queued;
+  }
+
+  List<Json> get liveTaskTargets => [
+    for (final task in _tasks)
+      {
+        'task_id': task.id,
+        'goal': task.text,
+        'latest_input': task.inputs.last,
+        'input_sequence': task.inputs.length - 1,
+      },
+  ];
+
+  Future<void> submit(String content, {VoidCallback? onAccepted}) async {
     final text = _limited(content.trim(), 8000);
-    if (text.isEmpty || pending || starting) return;
+    if (text.isEmpty || starting || _admitting) return;
     final load = _loadEpoch;
-    final liveSession = live.connected ? live._generation : null;
-    await ready;
-    if (load != _loadEpoch || pending || starting) return;
-    if (_checkpoint != null) {
-      notice = '上一条任务尚未恢复，请先查看任务状态';
-      notifyListeners();
-      return;
-    }
-    final token = _begin();
+    final session = live.connected ? live.sessionId : null;
+    _admitting = true;
     try {
-      await _holdInBackground(token);
-      if (!_current(token)) return;
-      if (!await configured()) {
-        if (_current(token)) {
+      await ready;
+      if (load != _loadEpoch || starting) return;
+      // An active task already has a provider. A correction must reach its
+      // input sequence immediately, before another queued write can start.
+      if (_checkpoint == null) {
+        final sequence = _sequence;
+        final available = await configured();
+        if (load != _loadEpoch || sequence != _sequence || starting) return;
+        if (!available) {
           needsSetup = true;
-          if (fromCall && liveSession == live._generation) {
-            live.deliver('请先配置 AI 服务。', delegationId);
-          }
+          notifyListeners();
+          return;
         }
-        return;
       }
-      if (!_current(token)) return;
-      if (fromCall && liveSession != live._generation) return;
-      final recent = messages.reversed.take(32).toList().reversed.toList();
-      if (!recordUser &&
-          recent.lastOrNull?.role == 'user' &&
-          recent.lastOrNull?.text == text) {
-        recent.removeLast();
-      }
-      final task = _AgentTask(text, [
-        {
-          'role': 'system',
-          'content':
-              '$_systemPrompt\n人格：$persona\n'
-              '当前日期：${DateTime.now().toIso8601String()}\n'
-              '用户资料：${_limited(_userFacts, 2000)}\n'
-              '${isDesktop ? "新排主队列默认按本轮要求自动续歌。点名和首批数量不代表听完就停。明确限定总数、收尾或播完停时禁用续歌，单曲循环按用户要求设置。插播、追加与队内切歌保留当前模式。\n" : ""}'
-              '长期音乐偏好：${_limited(jsonEncode(isDesktop ? app.recommendationContext : memory.values.take(28).toList()), 4000)}\n'
-              '以当前明确点播为准。保留听感偏好的条件和例外，歌单画像、听歌行为只作参考。需要更多偏好时先调用 taste_memory 查询。',
-        },
-        for (final row in recent)
-          if (row.text.isNotEmpty)
-            {'role': row.role, 'content': _limited(row.text, 4000)},
-        {'role': 'user', 'content': text},
-      ]);
-      if (recordUser) messages.add(_Turn('user', text));
-      _checkpoint = task;
+      final current = _checkpoint;
+      final task = current ?? _newTask(text, recorded: false, mode: 'action');
+      final accepted = await _acceptInput(
+        task,
+        text,
+        isNew: current == null,
+        session: session,
+        recordUser: true,
+      );
+      if (load != _loadEpoch || !accepted) return;
       onAccepted?.call();
       notifyListeners();
-      await _persist();
-      if (!_current(token)) return;
-      if (liveSession == live._generation && !fromCall) live.typedTask(text);
-      await _run(
-        task,
-        token,
-        delegationId: delegationId,
-        fromCall: fromCall,
-        liveSession: liveSession,
-      );
+      if (session == live.sessionId) live.typedTask(text);
     } on Exception {
-      _taskFailed(token, delegationId, liveSession);
+      if (load == _loadEpoch) {
+        notice = '消息处理失败，请检查 AI 服务配置后重试';
+        notifyListeners();
+      }
     } finally {
-      _end(token);
+      if (load == _loadEpoch) _admitting = false;
     }
   }
 
-  Future<void> resume() async {
+  _AgentTask _newTask(
+    String text, {
+    required bool recorded,
+    required String mode,
+  }) {
+    final task = _AgentTask(
+      text,
+      _historyBefore(text, recorded: recorded),
+      mode: mode,
+    );
+    if (_checkpoint == null) {
+      _checkpoint = task;
+    } else {
+      _queued.add(task);
+    }
+    return task;
+  }
+
+  Future<bool> submitLive(
+    String content, {
+    required String delegationId,
+    required String mode,
+    required bool recordUser,
+    String? targetTaskId,
+    int? expectedInputSequence,
+  }) async {
+    final text = _limited(content.trim(), 8000);
+    final load = _loadEpoch;
+    final session = live.sessionId;
+    await ready;
+    if (load != _loadEpoch ||
+        !live.connected ||
+        session != live.sessionId ||
+        text.isEmpty ||
+        starting ||
+        !const {
+          'discussion',
+          'memory_update',
+          'action',
+          'correction',
+        }.contains(mode)) {
+      return false;
+    }
+    final _AgentTask task;
+    if (mode == 'correction') {
+      final target = _tasks.where((t) => t.id == targetTaskId).firstOrNull;
+      if (target == null || target.inputs.length - 1 != expectedInputSequence) {
+        return false;
+      }
+      task = target;
+    } else {
+      task = _newTask(text, recorded: !recordUser, mode: mode);
+    }
+    return _acceptInput(
+      task,
+      text,
+      isNew: mode != 'correction',
+      recordUser: recordUser,
+      session: session,
+      delegation: delegationId,
+    );
+  }
+
+  _AgentTask? holdLiveRevision(String delegation, int session) {
+    final task = _tasks
+        .where((t) => t.delegationId == delegation && t.liveSession == session)
+        .firstOrNull;
+    if (task == null) return null;
+    task.revisingSpeech ??= Completer<void>();
+    task.signal();
+    return task;
+  }
+
+  Future<void> finishLiveRevision(
+    _AgentTask task,
+    String text,
+    String delegation,
+  ) async {
+    final revision = task.revisingSpeech;
+    if (revision == null) return;
+    try {
+      if (task.saving case final saving?) await saving;
+      if (!_tasks.contains(task) ||
+          task.delegationId != delegation ||
+          revision != task.revisingSpeech ||
+          text.isEmpty) {
+        return;
+      }
+      await _acceptInput(
+        task,
+        text,
+        isNew: false,
+        recordUser: false,
+        session: task.liveSession,
+        delegation: delegation,
+      );
+    } finally {
+      if (revision == task.revisingSpeech) task.finishRevision();
+    }
+  }
+
+  Future<bool> _acceptInput(
+    _AgentTask task,
+    String text, {
+    required bool isNew,
+    required bool recordUser,
+    int? session,
+    String? delegation,
+  }) async {
+    if (task.saving != null) return false;
+    if (delegation == null) task.finishRevision();
+    final outcome = Completer<void>();
+    task.saving = outcome.future;
+    final previousSession = task.liveSession;
+    final previousId = task.delegationId;
+    if (!isNew) task.append(text);
+    task.liveSession = session;
+    task.delegationId = delegation;
+    final message = recordUser ? _Turn('user', text) : null;
+    if (message != null) messages.add(message);
+    notice = null;
+    try {
+      await _persist();
+      if (!_tasks.contains(task)) return false;
+      notifyListeners();
+      if (!pending) unawaited(resume());
+      return true;
+    } on Exception {
+      if (_tasks.contains(task)) {
+        if (message != null) messages.remove(message);
+        if (isNew) {
+          if (_checkpoint == task) {
+            _checkpoint = _queued.isEmpty ? null : _queued.removeAt(0);
+          } else {
+            _queued.remove(task);
+          }
+        } else {
+          task.inputs.removeLast();
+          task.liveSession = previousSession;
+          task.delegationId = previousId;
+          // A failed correction must not let a superseded write slip through.
+          task.readOnly = true;
+        }
+        notice = '消息保存失败，请重试';
+        notifyListeners();
+      }
+      return false;
+    } finally {
+      task.saving = null;
+      outcome.complete();
+    }
+  }
+
+  Future<void> resumeOnStartup() async {
     final load = _loadEpoch;
     await ready;
-    final task = _checkpoint;
-    if (task == null || load != _loadEpoch || pending || starting) return;
-    if (task.containsProduction) {
-      // Preserve any previously delivered cards without resuming the job.
-      stop();
+    if (load != _loadEpoch) return;
+    if (Platform.isAndroid) {
+      try {
+        final expected = await _lifecycle.invokeMethod<String>('recoveryTask');
+        if (load != _loadEpoch) return;
+        if (_checkpoint == null ||
+            _checkpoint!.containsProduction ||
+            (expected != null && _checkpoint!.id != expected)) {
+          await _lifecycle.invokeMethod<void>('recoveryReady');
+          if (expected != null) return;
+        } else if (expected != null) {
+          await resume(recoveryId: expected);
+          return;
+        }
+      } on MissingPluginException {
+        // An existing running engine may have no attached Activity.
+      } on PlatformException {
+        return;
+      }
+    }
+    await resume();
+  }
+
+  Future<void> resume({String? recoveryId}) async {
+    final load = _loadEpoch;
+    await ready;
+    if (load != _loadEpoch || _checkpoint == null || pending || starting) {
+      return;
+    }
+    if (recoveryId != null && recoveryId != _checkpoint!.id) return;
+    if (_checkpoint!.containsProduction) {
+      await stop();
       return;
     }
     final token = _begin();
     try {
       await _holdInBackground(token);
       if (!_current(token)) return;
-      if (!await configured()) {
-        if (_current(token)) {
-          notice = '请先配置 AI 服务，再恢复上一条任务';
-        }
+      if (recoveryId != null && _backgroundToken < 0) {
+        _suspended = true;
         return;
       }
-      if (!_current(token)) return;
-      task.readOnly = task.readOnly || task.inFlight || task.effects.isNotEmpty;
-      task.acceptInterruptedEffect();
-      activeSteps.addAll(task.steps);
-      notice = '正在恢复上次对话任务';
-      notifyListeners();
-      await _persist();
-      if (!_current(token)) return;
-      await _run(task, token);
+      if (!await configured()) {
+        if (_current(token)) notice = '请先配置 AI 服务，再恢复上一条任务';
+        return;
+      }
+      while (_current(token) && _checkpoint != null) {
+        final task = _checkpoint!;
+        if (task.saving case final saving?) await saving;
+        if (!_current(token)) return;
+        if (task != _checkpoint) continue;
+        if (recoveryId != null && task.id != recoveryId) {
+          _suspended = true;
+          return;
+        }
+        if (task.inFlight) {
+          task.readOnly = true;
+          task.acceptInterruptedEffect();
+        }
+        activeSteps
+          ..clear()
+          ..addAll(task.steps);
+        notifyListeners();
+        await _persist();
+        if (!_current(token)) return;
+        await _run(task, token);
+      }
     } on Exception {
-      _taskFailed(token, null);
+      _taskFailed(token, _checkpoint?.delegationId, _checkpoint?.liveSession);
     } finally {
-      if (_current(token) && notice == '正在恢复上次对话任务') notice = null;
       _end(token);
     }
   }
 
   Future<void> _holdInBackground(int sequence) async {
-    if (!Platform.isIOS) return;
+    if (!Platform.isIOS && !Platform.isAndroid) return;
     try {
-      final token = await _lifecycle.invokeMethod<int>('begin') ?? -1;
+      final task = _checkpoint;
+      if (task == null) return;
+      final recoverable = !task.containsProduction;
+      final token =
+          await _lifecycle.invokeMethod<int>(
+            'begin',
+            Platform.isAndroid
+                ? {'taskId': task.id, 'recoverable': recoverable}
+                : null,
+          ) ??
+          -1;
       if (token < 0) return;
       if (_current(sequence)) {
         _backgroundToken = token;
+        _backgroundTask = (task.id, recoverable);
       } else {
         await _lifecycle.invokeMethod<void>('end', token);
       }
@@ -442,7 +645,28 @@ class _Assistant extends ChangeNotifier {
     }
   }
 
+  (String, bool)? _backgroundTask;
+
+  Future<void> _syncBackgroundTask(_AgentTask task, bool recoverable) async {
+    final token = _backgroundToken;
+    final state = (task.id, recoverable);
+    if (!Platform.isAndroid || token < 0 || _backgroundTask == state) {
+      return;
+    }
+    try {
+      await _lifecycle.invokeMethod<void>('checkpoint', {
+        'token': token,
+        'taskId': task.id,
+        'recoverable': recoverable,
+      });
+      if (_backgroundToken == token) _backgroundTask = state;
+    } on Exception {
+      // Disk recovery is independent of the OS background allowance.
+    }
+  }
+
   void _releaseBackground() {
+    _backgroundTask = null;
     final token = _backgroundToken;
     _backgroundToken = -1;
     if (token >= 0) {
@@ -461,6 +685,9 @@ class _Assistant extends ChangeNotifier {
     _releaseBackground();
     if (!pending || _checkpoint == null) return;
     _sequence++;
+    _checkpoint?.signal();
+    _checkpoint?.finishRevision();
+    _suspended = true;
     pending = false;
     activeSteps.clear();
     notice = '后台任务已暂停，返回对话后可恢复';
@@ -470,6 +697,7 @@ class _Assistant extends ChangeNotifier {
   int _begin() {
     final token = ++_sequence;
     pending = true;
+    _suspended = false;
     needsSetup = false;
     notice = null;
     notifyListeners();
@@ -497,35 +725,103 @@ class _Assistant extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _run(
-    _AgentTask task,
-    int token, {
-    String? delegationId,
-    bool fromCall = false,
-    int? liveSession,
-  }) async {
-    final turn = tools.createTurn(task).._remember(task.found);
-    final checkpoint = task;
-    var reply = '';
-    while (task.round < 12 && _current(token)) {
-      if (task.stage.isEmpty) {
-        final definitions = task.round == 11
-            ? const <Json>[]
-            : await turn.modelSchemas();
-        if (!_current(token)) return;
+  Future<Json?> _modelAnswer(_AgentTask task, _ToolTurn turn, int token) async {
+    while (_current(token) && !task.hasUpdates) {
+      final definitions = task.allowedSchemas(await turn.modelSchemas());
+      if (!_current(token) || task.hasUpdates) return null;
+      if (task.prompt.firstOrNull?['role'] != 'system') {
+        task.prompt.insert(0, {'role': 'system'});
+      }
+      task.prompt.first['content'] = _instructions(task);
+      task.fitContext();
+      try {
         final response = _json(
           await Bridge.call('ai_chat_tools', {
             'messages': task.prompt,
             'tools': definitions,
             'temperature': 0.65,
-            'maxTokens': 1200,
+            'maxTokens': 2400,
           }),
         );
-        if (!_current(token)) return;
+        if (!_current(token) || task.hasUpdates) return null;
         final choices = response['choices'];
         final answer = choices is List && choices.isNotEmpty
             ? _json(_json(choices.first)['message'])
             : response;
+        if (answer.isEmpty) throw const BridgeException('invalid_response');
+        task.failures = 0;
+        return answer;
+      } on BridgeException catch (error) {
+        if (!_current(token) || task.hasUpdates) return null;
+        if (error.code == 'web_search_unavailable' && task.allowWeb) {
+          task.allowWeb = false;
+          continue;
+        }
+        if (error.code == 'context_full' && task.contextLimit > 8000) {
+          task.contextLimit = math.max(8000, task.contextLimit ~/ 2);
+          continue;
+        }
+        if (!const {
+              'model_busy',
+              'model_transport',
+              'invalid_response',
+            }.contains(error.code) ||
+            task.failures >= 5) {
+          rethrow;
+        }
+        final seconds = error.code == 'model_busy'
+            ? const [5, 10, 20, 40, 60]
+            : const [1, 2, 4, 8, 15];
+        final delay = math.max(
+          error.retryAfterMs,
+          seconds[task.failures] * 1000,
+        );
+        task.failures++;
+        notice =
+            '模型请求暂未完成，约 ${(delay / 1000).ceil()} 秒后自动重试（${task.failures}/5）';
+        notifyListeners();
+        final wake = task._changed.future;
+        await _persist();
+        if (!_current(token)) return null;
+        if (!task.hasUpdates) {
+          await Future.any([
+            wake,
+            Future<void>.delayed(Duration(milliseconds: delay)),
+          ]);
+        }
+        if (_current(token)) {
+          notice = null;
+          notifyListeners();
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _run(_AgentTask task, int token) async {
+    final turn = tools.createTurn(task).._remember(task.found);
+    var reply = '';
+    var emptyReplies = 0;
+    while (_current(token)) {
+      if (task.revisingSpeech case final revision?) {
+        await revision.future;
+        if (!_current(token)) return;
+      }
+      if (task.saving case final saving?) {
+        await saving;
+        if (!_current(token)) return;
+      }
+      if (task.hasUpdates) {
+        task.consumeUpdates();
+        emptyReplies = 0;
+        await _persist();
+        if (!_current(token)) return;
+        if (task.hasUpdates) continue;
+      }
+      if (task.stage.isEmpty) {
+        final answer = await _modelAnswer(task, turn, token);
+        if (!_current(token)) return;
+        if (task.hasUpdates || answer == null) continue;
         if (turn.hostedSearchStep(answer) case final _Step search) {
           task.steps.add(search);
           activeSteps.add(search);
@@ -534,10 +830,31 @@ class _Assistant extends ChangeNotifier {
         final calls = _storedObjects(
           answer['tool_calls'],
         ).where((call) => _string(call['id']).isNotEmpty).toList();
-        if (calls.isEmpty || task.round == 11) {
-          reply = _string(answer['content']);
-          break;
+        final progress = <String>[];
+        reply = task.visibleReply(answer, calls.isNotEmpty, progress.add);
+        for (final text in progress) {
+          if (messages.lastOrNull?.role == 'assistant' &&
+              messages.last.text == text) {
+            continue;
+          }
+          messages.add(_Turn('assistant', text));
         }
+        if (progress.isNotEmpty) notifyListeners();
+        if (calls.isEmpty) {
+          if (reply.isNotEmpty) break;
+          if (++emptyReplies > 2) break;
+          task.prompt.add({
+            'role': 'assistant',
+            'content': progress.join('\n'),
+          });
+          task.prompt.add({
+            'role': 'user',
+            'content': '请根据已有执行结果继续，或给出最终答复，不重复已执行的操作。',
+          });
+          await _persist();
+          continue;
+        }
+        emptyReplies = 0;
         task.stage = calls;
         task.prompt.add(
           {...answer, 'role': 'assistant', 'tool_calls': calls}
@@ -545,7 +862,9 @@ class _Assistant extends ChangeNotifier {
         );
       }
 
-      while (task.results.length < task.stage.length && _current(token)) {
+      while (task.results.length < task.stage.length &&
+          _current(token) &&
+          !task.hasUpdates) {
         final call = task.stage[task.results.length];
         final function = _json(call['function']);
         final name = _string(function['name']);
@@ -570,20 +889,22 @@ class _Assistant extends ChangeNotifier {
                   'current_track_key': app.current?.key,
               });
         final prior = effect == null ? null : task.effects[effect];
+        final source = args?['source_sequence'] ?? task.consumed - 1;
         Json result;
         if (args == null) {
           result = _failed('工具参数格式无效。');
+        } else if (!task.permits(name, args)) {
+          result = _failed('当前任务不允许这项操作，请按本轮授权处理。');
+        } else if (source is! int || source < 0 || source >= task.consumed) {
+          result = _failed('请引用本轮有效的用户输入序号。');
         } else if (prior != null &&
-            (task.readOnly ||
-                prior['ok'] == true ||
-                prior['status'] == 'unknown')) {
+            (prior['ok'] == true || prior['status'] == 'unknown')) {
           result = prior;
-        } else if (effect != null && task.readOnly) {
-          result = _failed('恢复时只读取状态。若还需要执行操作，请先核对结果后重新提出。');
         } else {
           if (effect != null) {
+            // A durable marker precedes any write. Recheck the input sequence
+            // after the flush, immediately before crossing the side-effect boundary.
             task.inFlight = true;
-            // Keep the marker durable before invoking any operation that can change user data.
             try {
               await _persist();
             } on Exception {
@@ -592,11 +913,21 @@ class _Assistant extends ChangeNotifier {
               rethrow;
             }
             if (!_current(token)) return;
+            if (task.hasUpdates) {
+              task.inFlight = false;
+              task.steps.remove(step);
+              activeSteps.remove(step);
+              break;
+            }
           }
           result = await turn.call(
             name,
-            args,
-            userText: task.text,
+            name == 'taste_memory'
+                ? {...args, 'source_sequence': source}
+                : args,
+            userText: name == 'taste_memory'
+                ? task.inputs[source]
+                : task.inputs.take(task.consumed).join('\n'),
             valid: () => _current(token),
           );
           if (!_current(token)) return;
@@ -605,7 +936,6 @@ class _Assistant extends ChangeNotifier {
             if (result['status'] == 'unknown') task.readOnly = true;
           }
         }
-
         task.inFlight = false;
         step.active = false;
         step.failed = result['ok'] == false || result['status'] == 'partial';
@@ -615,12 +945,9 @@ class _Assistant extends ChangeNotifier {
         notifyListeners();
         await _persist();
       }
-
       if (!_current(token)) return;
-      task.prompt.addAll(task.results);
-      task.results = [];
-      task.stage = [];
-      task.round++;
+      if (task.hasUpdates) continue;
+      task.finishStage();
       await _persist();
     }
     if (!_current(token)) return;
@@ -630,6 +957,8 @@ class _Assistant extends ChangeNotifier {
     if (task.interruptedEffect) {
       reply += '\n应用关闭时有操作正在执行，结果尚未确认。';
     }
+    // No await between checking the latest input and retiring its task.
+    // Any send during the flush belongs to a new task and is never dropped.
     final finalTurn = _Turn(
       'assistant',
       reply,
@@ -638,19 +967,24 @@ class _Assistant extends ChangeNotifier {
       mixes: task.mixes,
     );
     messages.add(finalTurn);
-    _checkpoint = null;
+    _checkpoint = _queued.isEmpty ? null : _queued.removeAt(0);
+    activeSteps.clear();
     try {
       await _persist();
     } on Exception {
       if (_current(token)) {
         messages.remove(finalTurn);
-        _checkpoint = checkpoint;
+        if (_checkpoint case final next?) _queued.insert(0, next);
+        _checkpoint = task;
       }
       rethrow;
     }
     if (!_current(token)) return;
-    if (liveSession == live._generation) {
-      live.deliver(fromCall ? '后台任务结果：$reply' : reply, delegationId);
+    if (task.liveSession == live.sessionId && live.connected) {
+      live.deliver(
+        task.delegationId == null ? reply : '后台任务结果：$reply',
+        task.delegationId,
+      );
     }
     showCaption(reply);
   }
@@ -679,55 +1013,17 @@ class _Assistant extends ChangeNotifier {
     );
   }
 
-  Future<void> greet() async {
-    if (_greeting || !app.pref('aiNarration', false)) return;
-    _greeting = true;
-    final load = _loadEpoch;
-    try {
-      final now = DateTime.now();
-      final day = '${now.year}-${now.month}-${now.day}';
-      if (await _storage.getString(_greetingKey) == day ||
-          !await configured()) {
-        return;
-      }
-      final track = app.current;
-      final context = [
-        '当下：周${'一二三四五六日'[now.weekday - 1]} ${now.hour}时',
-        if (track != null) '播放页曲目：${track.title} · ${track.artist}',
-        if (_userFacts.isNotEmpty) '用户资料：${_limited(_userFacts, 800)}',
-      ].join('\n');
-      final reply = _string(
-        await Bridge.call('ai_chat', {
-          'system':
-              '你是 Pipo。$persona 打开播放器时用中文对用户说一句熟悉的招呼。'
-              '只从当前时间或曲目选一个锚点。只给一句话，约18字，不用引号，不要感叹号。',
-          'user': context,
-          'temperature': .95,
-          'maxTokens': 80,
-        }),
-      );
-      if (reply.isNotEmpty &&
-          load == _loadEpoch &&
-          app.pref('aiNarration', false) &&
-          app.page == PageId.player) {
-        await _storage.setString(_greetingKey, day);
-        if (load != _loadEpoch) return;
-        showCaption(
-          _limited(reply.replaceAll(RegExp(r'^[“「『"]|[”」』"]$'), ''), 80),
-        );
-      }
-    } on Exception {
-      // Android leaves the player silent when an AI greeting is unavailable.
-    } finally {
-      _greeting = false;
-    }
-  }
-
-  void stop() {
+  Future<void> stop() async {
     if (!pending && _checkpoint == null) return;
     final token = ++_sequence;
     _releaseBackground();
     final task = _checkpoint;
+    for (final item in _tasks) {
+      item.signal();
+      item.finishRevision();
+    }
+    _queued.clear();
+    _suspended = false;
     final unknown = task?.inFlight == true;
     final steps = List<_Step>.of(task?.steps ?? activeSteps);
     for (final step in steps) {
@@ -737,29 +1033,29 @@ class _Assistant extends ChangeNotifier {
       }
     }
     _checkpoint = null;
-    if (steps.isNotEmpty ||
-        task?.cards.isNotEmpty == true ||
-        task?.mixes.isNotEmpty == true) {
+    if (task != null) {
       messages.add(
         _Turn(
           'assistant',
           unknown ? '已停止等待，已发出的操作可能仍在执行。' : '任务已停止',
           steps: steps,
-          tracks: task?.cards ?? const [],
-          mixes: task?.mixes ?? const [],
+          tracks: task.cards,
+          mixes: task.mixes,
         ),
       );
     }
-    unawaited(
-      _persist().catchError((Object _) {
-        if (!_current(token)) return;
-        notice = '任务停止状态未能保存';
-        notifyListeners();
-      }),
-    );
     activeSteps.clear();
-    pending = false;
-    notifyListeners();
+    try {
+      await _persist();
+    } on Exception {
+      if (_current(token)) notice = '任务停止状态未能保存';
+    } finally {
+      if (_current(token)) {
+        pending = false;
+        notifyListeners();
+        if (_checkpoint != null && !starting) unawaited(resume());
+      }
+    }
   }
 
   Future<void> addVoiceTurn(String role, String text) async {
@@ -779,7 +1075,12 @@ class _Assistant extends ChangeNotifier {
     }
   }
 
-  Future<Json> taste(Json args, String userText, bool Function()? valid) async {
+  Future<Json> taste(
+    Json args,
+    String userText,
+    bool Function()? valid, {
+    _AgentTask? task,
+  }) async {
     await ready;
     if (valid?.call() == false) return _failed('任务已停止。');
     final memory = this.memory;
@@ -817,8 +1118,7 @@ class _Assistant extends ChangeNotifier {
       return _failed('需要引用本轮用户原话。');
     }
     final value = _string(args['value']);
-    String keyFor(String kind, String data) =>
-        isDesktop ? musicTasteKey(kind, data) : '$kind:${data.toLowerCase()}';
+    String keyFor(String kind, String data) => musicTasteKey(kind, data);
     var key = keyFor(dimension, value);
     Json? fact;
     switch (action) {
@@ -852,6 +1152,15 @@ class _Assistant extends ChangeNotifier {
       default:
         return _failed('未知偏好操作。');
     }
+    final current = task;
+    if (current?.hasUpdates == true) return _failed('用户已补充条件，未写入旧偏好。');
+    final sequence = args['source_sequence'] as int?;
+    if (current != null &&
+        sequence != null &&
+        action == 'remember' &&
+        (current.forgotten[key] ?? -1) >= sequence) {
+      return _failed('这条偏好已被删除，不能从旧消息恢复。');
+    }
     final existing = memory[key];
     if (existing?['fromSettings'] == true) {
       if (fact != null && existing!['liked'] == fact['liked']) {
@@ -866,6 +1175,9 @@ class _Assistant extends ChangeNotifier {
     }
     try {
       await app.updateTasteMemory(key, expectedRevision: revision, fact: fact);
+      if (current != null && sequence != null && action == 'forget') {
+        current.forgotten[key] = sequence;
+      }
     } on StateError catch (error) {
       return _failed(error.message);
     } catch (_) {

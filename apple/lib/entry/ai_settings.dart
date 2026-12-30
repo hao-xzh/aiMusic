@@ -95,6 +95,12 @@ class _AiSettingsState extends State<_AiSettings> {
   bool _busy = false;
   bool _fetching = false;
   int _catalogRequest = 0;
+  String? _liveModel;
+  List<String>? _liveModels;
+  String? _liveModelNote;
+  bool _requestedLiveModels = false;
+  bool _fetchingLiveModels = false;
+  int _liveModelRequest = 0;
 
   Json? get _active => _activeProvider(_config);
   String get _provider => _active?['id'] as String? ?? '';
@@ -107,7 +113,7 @@ class _AiSettingsState extends State<_AiSettings> {
     super.initState();
     _operate(() async {
       await _reloadConfig();
-      await _loadModels();
+      await Future.wait([_loadModels(), _loadLiveModelSelection()]);
       return null;
     }, fallback: '设置加载失败');
   }
@@ -119,18 +125,62 @@ class _AiSettingsState extends State<_AiSettings> {
     super.dispose();
   }
 
-  Future<void> _reloadConfig() async {
+  Future<void> _reloadConfig({bool openAiKeyChanged = false}) async {
     final config = await Bridge.call('ai_get_config') as Json;
     if (!mounted) return;
     final formerProvider = _provider;
     final formerBase = _baseUrl;
+    final formerKey = _active?['keyPreview'];
+    final formerlyHadKey = _hasKey;
     setState(() {
       _config = config;
       if (formerProvider != _provider) _key.clear();
       if (formerProvider != _provider || formerBase != _baseUrl) {
         _base.text = _baseUrl;
       }
+      if (openAiKeyChanged ||
+          formerProvider != _provider ||
+          formerlyHadKey != _hasKey ||
+          formerKey != _active?['keyPreview']) {
+        _liveModelRequest++;
+        _requestedLiveModels = false;
+        _fetchingLiveModels = false;
+        _liveModels = null;
+        _liveModelNote = null;
+      }
     });
+    unawaited(_loadLiveModels());
+  }
+
+  Future<void> _loadLiveModelSelection() async {
+    final model = await assistantLiveModel();
+    if (mounted) setState(() => _liveModel = model);
+  }
+
+  Future<void> _loadLiveModels({bool force = false}) async {
+    if (!mounted ||
+        _provider != 'openai' ||
+        !_hasKey ||
+        _model.isEmpty ||
+        _fetchingLiveModels ||
+        (_requestedLiveModels && !force)) {
+      return;
+    }
+    final request = ++_liveModelRequest;
+    bool current() => mounted && _liveModelRequest == request;
+    setState(() {
+      _requestedLiveModels = true;
+      _fetchingLiveModels = true;
+      _liveModelNote = null;
+    });
+    try {
+      final models = await assistantFetchLiveModels();
+      if (current()) setState(() => _liveModels = models);
+    } catch (_) {
+      if (current()) setState(() => _liveModelNote = '通话模型列表刷新失败');
+    } finally {
+      if (current()) setState(() => _fetchingLiveModels = false);
+    }
   }
 
   Future<void> _operate(
@@ -275,7 +325,7 @@ class _AiSettingsState extends State<_AiSettings> {
       await Bridge.call('ai_set_api_key', {'provider': provider, 'key': key});
       if (mounted) _key.clear();
       await _preferences.remove(_cacheKey(provider));
-      await _reloadConfig();
+      await _reloadConfig(openAiKeyChanged: provider == 'openai');
       await _loadModels(force: true);
       return 'API Key 已保存';
     });
@@ -540,6 +590,83 @@ class _AiSettingsState extends State<_AiSettings> {
     ],
   );
 
+  Widget _liveModelPicker() {
+    final model = _liveModel ?? assistantDefaultLiveModel;
+    final models = _liveModels;
+    final options = {
+      model,
+      if (models == null) assistantDefaultLiveModel,
+      ...?models,
+    };
+    final note =
+        _liveModelNote ??
+        switch (models) {
+          null when !_hasKey => '填写 OpenAI API Key 后可获取通话模型',
+          null when _model.isEmpty => '请先选择执行任务的聊天模型',
+          [] => '当前账号未返回可选通话模型',
+          final List<String> ids when !ids.contains(model) =>
+            '当前选择未出现在账号的模型列表中',
+          _ => null,
+        };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(child: _entryLabel('通话模型')),
+            Flexible(
+              flex: 3,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: _EntryPress(
+                  label: '刷新通话模型',
+                  onTap:
+                      _hasKey &&
+                          _model.isNotEmpty &&
+                          !_fetchingLiveModels &&
+                          !_busy
+                      ? () => _loadLiveModels(force: true)
+                      : null,
+                  padding: EdgeInsets.zero,
+                  child: Text(
+                    _fetchingLiveModels ? '获取中…' : '刷新通话模型',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        _EntryDropdown(
+          label: model,
+          current: model,
+          fullWidth: true,
+          options: [
+            for (final id in options)
+              (
+                id: id,
+                label: id,
+                description: id == assistantDefaultLiveModel ? '默认模型' : null,
+              ),
+          ],
+          onSelected: _busy || options.length < 2
+              ? null
+              : (value) => _operate(() async {
+                  await assistantSetLiveModel(value);
+                  if (mounted) setState(() => _liveModel = value);
+                  return null;
+                }),
+        ),
+        if (note != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: _entryHint(note),
+          ),
+      ],
+    );
+  }
+
   Widget _liveVoice() {
     final app = widget.app;
     final enabled = app.pref('liveVoiceEnabled', true);
@@ -565,6 +692,8 @@ class _AiSettingsState extends State<_AiSettings> {
         ),
         if (enabled) ...[
           const SizedBox(height: 16),
+          _liveModelPicker(),
+          const SizedBox(height: 16),
           _entryLabel('通话音色'),
           const SizedBox(height: 4),
           _EntryDropdown(
@@ -588,7 +717,9 @@ class _AiSettingsState extends State<_AiSettings> {
           ),
           Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: _entryHint('音色将在下次通话生效。需要当前 OpenAI 账号支持 GPT-Live，通话单独计费。'),
+            child: _entryHint(
+              '通话模型和音色将在下次通话生效。需要当前 OpenAI 账号支持 GPT-Live，通话单独计费。',
+            ),
           ),
         ],
       ],

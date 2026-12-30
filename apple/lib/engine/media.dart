@@ -1710,7 +1710,7 @@ class _PipoAudioHandler extends BaseAudioHandler with SeekHandler {
         repeatMode: switch (mode) {
           'SingleLoop' => AudioServiceRepeatMode.one,
           'PlaylistLoop' || 'ShufflePlay' => AudioServiceRepeatMode.all,
-          'AiRadio' when isDesktop && !engine._mixing =>
+          'AiRadio' when !external && !engine._mixing =>
             AudioServiceRepeatMode.all,
           _ => AudioServiceRepeatMode.none,
         },

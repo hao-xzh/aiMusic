@@ -18,6 +18,7 @@ import 'package:xml/xml.dart';
 
 import 'assistant.dart'
     show AssistantCaption, AssistantOrb, assistantActive, assistantActivity;
+import 'assistant_presentation.dart';
 import 'browse.dart'
     show
         DiscCatalogBackground,
@@ -32,6 +33,9 @@ import 'desktop_disc.dart';
 import 'desktop_disc_catalog.dart';
 import 'desktop_film.dart';
 import 'hdr.dart';
+
+export 'assistant_presentation.dart'
+    show ObservedPlaybackArtwork, PlaybackLyricsObserver;
 
 part 'desktop_dock.dart';
 part 'player/artwork.dart';

@@ -1,21 +1,37 @@
 part of '../assistant.dart';
 
 class _AgentTask {
-  _AgentTask(this.text, this.prompt);
+  _AgentTask(String text, this.prompt, {this.mode = 'action', String? taskId})
+    : id = taskId ?? DateTime.now().microsecondsSinceEpoch.toString(),
+      inputs = [text];
 
   factory _AgentTask.fromJson(Json data) {
     final task = _AgentTask(
       _string(data['text']),
       _storedObjects(data['prompt']),
+      mode: _string(data['mode']).isEmpty ? 'action' : _string(data['mode']),
+      taskId: data['id'] as String?,
     );
-    final system = task.prompt.firstOrNull;
-    if (system != null && system['role'] == 'system') {
-      final prompt = _string(system['content']);
-      if (!prompt.contains(_queuePrompt)) {
-        system['content'] = '$prompt\n$_queuePrompt';
-      }
+    if (data['supplements'] case final List rows) {
+      task.inputs.addAll(
+        rows.whereType<String>().where((text) => text.isNotEmpty),
+      );
     }
-    task.round = data['round'] is int ? (data['round'] as int).clamp(0, 12) : 0;
+    task.consumed = (data['consumed'] as int? ?? 1).clamp(
+      1,
+      task.inputs.length,
+    );
+    task.round = data['round'] as int? ?? 0;
+    task.failures = data['failures'] as int? ?? 0;
+    task.allowWeb = data['allowWeb'] != false;
+    task.plan.addAll(_storedObjects(data['plan']));
+    task.forgotten.addAll(
+      _json(data['forgotten']).map((key, value) => MapEntry(key, value as int)),
+    );
+    task.contextLimit = (data['contextLimit'] as int? ?? 64000).clamp(
+      8000,
+      64000,
+    );
     task.stage = _storedObjects(data['stage']);
     task.results = _storedObjects(
       data['results'],
@@ -38,7 +54,67 @@ class _AgentTask {
     return task;
   }
 
-  final String text;
+  final String id;
+  final List<String> inputs;
+  String get text => inputs.first;
+  int consumed = 1;
+  bool get hasUpdates => consumed < inputs.length || revisingSpeech != null;
+  Completer<void>? revisingSpeech;
+
+  void finishRevision() {
+    revisingSpeech?.complete();
+    revisingSpeech = null;
+  }
+
+  final String mode;
+  final plan = <Json>[];
+  final forgotten = <String, int>{};
+  int contextLimit = 64000;
+  int failures = 0;
+  bool allowWeb = true;
+  // Only the live socket which accepted the delegation can receive its result.
+  Future<void>? saving;
+  int? liveSession;
+  String? delegationId;
+  Completer<void> _changed = Completer<void>();
+
+  void signal() {
+    _changed.complete();
+    _changed = Completer<void>();
+  }
+
+  void append(String value) {
+    inputs.add(value);
+    failures = 0;
+    signal();
+  }
+
+  // Finish the protocol's tool-call pairs before sending any new user input.
+  // Calls already dispatched retain their real receipts, including failures.
+  void consumeUpdates() {
+    if (!hasUpdates) return;
+    while (results.length < stage.length) {
+      record(stage[results.length], {
+        'ok': false,
+        'status': 'superseded',
+        'message': '用户已补充要求，这个操作未执行。',
+      });
+    }
+    finishStage();
+    for (final input in inputs.skip(consumed)) {
+      prompt.add({'role': 'user', 'content': input});
+    }
+    consumed = inputs.length;
+  }
+
+  void finishStage() {
+    if (stage.isEmpty) return;
+    prompt.addAll(results);
+    results = [];
+    stage = [];
+    round++;
+  }
+
   final List<Json> prompt;
   final steps = <_Step>[];
   final cards = <Track>[];
@@ -62,7 +138,16 @@ class _AgentTask {
       );
 
   Json toJson() => {
+    'id': id,
     'text': text,
+    'mode': mode,
+    if (inputs.length > 1) 'supplements': inputs.skip(1).toList(),
+    'consumed': consumed,
+    'plan': plan,
+    'forgotten': forgotten,
+    'contextLimit': contextLimit,
+    'failures': failures,
+    'allowWeb': allowWeb,
     'prompt': prompt,
     'round': round,
     'stage': stage,
@@ -98,8 +183,9 @@ class _AgentTask {
     final reference = receipts.containsKey(id)
         ? '$round:${results.length}:$id'
         : id;
-    receipts[reference] = result;
     final encoded = jsonEncode(result);
+    receipts[reference] = result;
+    if (receipts.length > 48) receipts.remove(receipts.keys.first);
     results.add({
       'role': 'tool',
       'tool_call_id': id,
@@ -108,7 +194,13 @@ class _AgentTask {
           : jsonEncode({
               'ok': result['ok'],
               'message': result['message'],
-              if (result.containsKey('status')) 'status': result['status'],
+              for (final key in [
+                'status',
+                'draft_id',
+                'draft_policy',
+                'next_offset',
+              ])
+                if (result.containsKey(key)) key: result[key],
               '_result_view': {
                 'tool_call_id': reference,
                 'read_tool': 'get_tool_result',

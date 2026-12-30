@@ -202,10 +202,18 @@ class DesktopDock extends StatelessWidget {
     final artwork = phone && track.cover.trim().isEmpty
         ? app.artworkTrack
         : null;
-    final print = DiscFace(
-      artwork != null && artwork.key == track.key ? artwork : track,
-      resolution: 128,
-      borrowPrint: phone,
+    final shown = artwork != null && artwork.key == track.key ? artwork : track;
+    final print = ObservedPlaybackArtwork(
+      surface: 'player_cover:mini',
+      trackKey: track.key,
+      source: shown.cover,
+      builder: (_, frame, error) => DiscFace(
+        shown,
+        resolution: 128,
+        borrowPrint: phone,
+        observeFrame: frame,
+        observeError: error,
+      ),
     );
     final disc = SizedBox.square(
       dimension: 44,

@@ -27,7 +27,11 @@ part 'desktop_bar.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isAndroid && isPhoneDevice) {
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    try {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    } on MissingPluginException {
+      // Android can start the shared engine for a saved task before the Activity.
+    }
   }
   final app = AppState();
   await app.initialize();
@@ -116,6 +120,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     app.setForeground(state == AppLifecycleState.resumed);
     final active = state == AppLifecycleState.resumed;
+    if (active) resumeAssistantIfSuspended(app);
     if (!mounted || !phoneLayout(context)) return;
     final visible = playerWindowVisible(state);
     if (_playerScreenOwner != null && (_windowVisible != visible || active)) {
@@ -768,7 +773,13 @@ class _Scene extends StatelessWidget {
     if (page == PageId.together) return RoomDialog(app.room);
     final phone = phoneLayout(context);
     if (page == PageId.chat && !isDesktop && !phone) {
-      return AssistantPage(app);
+      // The tablet overlay bypasses the phone/desktop Scaffold below.
+      return Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: AssistantPage(app),
+      );
     }
     if (page == PageId.queue) {
       final queue = QueuePage(

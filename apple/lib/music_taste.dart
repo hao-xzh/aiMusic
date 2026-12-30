@@ -16,7 +16,7 @@ class MusicTaste {
   static int _stamp(Json row) =>
       row['updatedAt'] is num ? (row['updatedAt'] as num).toInt() : 0;
 
-  static Map<String, Json> _byKey(Object? rows, {required bool desktop}) {
+  static Map<String, Json> _byKey(Object? rows) {
     final result = <String, Json>{};
     if (rows is! List) return result;
     for (final row in rows.whereType<Json>()) {
@@ -25,11 +25,9 @@ class MusicTaste {
         'value': String value,
         'liked': bool _,
       }) {
-        if (desktop && row['fromSettings'] == true) continue;
+        if (row['fromSettings'] == true) continue;
         final kind = dimension.trim().toLowerCase();
-        final key = desktop
-            ? musicTasteKey(kind, value)
-            : (row['key'] as String? ?? '$kind:${value.toLowerCase()}');
+        final key = musicTasteKey(kind, value);
         if (kind.isEmpty || key.endsWith(':') || value.trim().isEmpty) continue;
         final previous = result[key];
         if (previous != null && _stamp(previous) > _stamp(row)) continue;
@@ -39,30 +37,42 @@ class MusicTaste {
     return result;
   }
 
-  /// Import the unscoped legacy list once, for the original account only.
-  /// This must run before inserting the in-memory view into settings.
-  static bool migrate(
-    Json settings,
-    String settingsKey, {
-    required bool desktop,
-  }) {
+  /// Import unscoped memory into the current account, then persist canonical
+  /// keys for each already-scoped account independently.
+  static bool migrate(Json settings, String settingsKey) {
     final legacy = settings.remove('tastePreferences');
-    if (legacy is! List) return false;
-    final key = memoryKey(settingsKey);
-    settings.putIfAbsent(
-      key,
-      () => _byKey(legacy, desktop: desktop).values.toList(),
-    );
-    return true;
+    if (legacy is List) {
+      settings.putIfAbsent(memoryKey(settingsKey), () => legacy);
+    }
+    var changed = legacy is List;
+    final keys = settings.keys.where((key) => key.startsWith('tasteMemory:'));
+    for (final key in keys) {
+      final rows = settings[key];
+      if (rows is! List) continue;
+      final normalized = _byKey(rows).values.toList();
+      if (rows.length == normalized.length &&
+          normalized.indexed.every((entry) {
+            final (index, row) = entry;
+            final previous = rows[index];
+            return previous is Json &&
+                row['key'] == previous['key'] &&
+                row['dimension'] == previous['dimension'];
+          })) {
+        continue;
+      }
+      settings[key] = normalized;
+      changed = true;
+    }
+    return changed;
   }
 
-  factory MusicTaste.read(Json settings, String key, {required bool desktop}) {
-    final memory = _byKey(settings[memoryKey(key)], desktop: desktop);
+  factory MusicTaste.read(Json settings, String key) {
+    final memory = _byKey(settings[memoryKey(key)]);
     final text = settings[key];
     final stamp = settings['$key.updatedAt'];
     final facts = <String, Json>{
       ...memory,
-      if (desktop && text is String && text.isNotEmpty)
+      if (text is String && text.isNotEmpty)
         for (final fact in musicSettingsFacts(text, stamp is int ? stamp : 0))
           fact['key'] as String: fact,
     };

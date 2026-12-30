@@ -468,6 +468,7 @@ abstract class Pipo extends ChangeNotifier {
   Future<void> logout(String provider);
   List<Track> get home;
   List<Playlist> get playlists;
+  bool get playlistDirectoryComplete;
   List<Track> get history;
   List<Track> get library;
   Future<void> refresh();
@@ -556,11 +557,15 @@ class Cover extends StatelessWidget {
     this.size,
     this.radius = 0,
     this.fit = BoxFit.cover,
+    this.observeFrame,
+    this.observeError,
   });
   final String source;
   final double? size;
   final double radius;
   final BoxFit fit;
+  final ImageFrameBuilder? observeFrame;
+  final ImageErrorListener? observeError;
   @override
   Widget build(BuildContext context) {
     final edge = size;
@@ -589,8 +594,11 @@ class Cover extends StatelessWidget {
           image: image,
           fit: fit,
           gaplessPlayback: true,
-          errorBuilder: (_, _, _) =>
-              Image.asset(defaultCover, cacheWidth: width, fit: fit),
+          frameBuilder: observeFrame,
+          errorBuilder: (_, error, stack) {
+            observeError?.call(error, stack);
+            return Image.asset(defaultCover, cacheWidth: width, fit: fit);
+          },
         ),
       ),
     );

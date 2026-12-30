@@ -64,7 +64,6 @@ abstract class PlaybackEngine extends Pipo {
     Iterable<String> requestedArtists = const [],
     bool specificallyRequested = false,
   }) =>
-      !isDesktop ||
       specificallyRequested ||
       _recommendations.accepts(track, requestedArtists);
 
@@ -401,7 +400,7 @@ abstract class PlaybackEngine extends Pipo {
       final automatic = snapshot['automatic'];
       final order = snapshot['shuffleOrder'];
       final homeGroups = snapshot['homeGroups'];
-      final autoIndices = isDesktop && automatic is List
+      final autoIndices = automatic is List
           ? automatic.whereType<int>().toSet()
           : const <int>{};
       _entries.addAll(
@@ -435,7 +434,7 @@ abstract class PlaybackEngine extends Pipo {
         final at = following < 0 ? indices.length - 1 : following;
         _mixing = saved['mix'] == true;
         _playingEntry = _entries[at];
-        if (isDesktop && !_mixing && modern) {
+        if (!_mixing && modern) {
           _setQueuePlan(_QueuePlan.restore(snapshot['plan']));
           _pausedRadioPlan = _QueuePlan.restore(snapshot['pausedRadioPlan']);
           _filterUpcoming();
@@ -678,8 +677,7 @@ abstract class PlaybackEngine extends Pipo {
     Set<String> requestedKeys = const {},
     bool preserveCurrent = false,
   }) async {
-    if (!isDesktop ||
-        externalPlayback ||
+    if (externalPlayback ||
         tracks.isEmpty ||
         tracks.any((track) => !supportsMusicSource(track.provider))) {
       return false;
@@ -904,14 +902,25 @@ abstract class PlaybackEngine extends Pipo {
       if (seen?.contains(_entries[i].token) != true) return _entries[i];
     }
     if (!manual && _playingTrial && _entries.length == 1) return null;
+    // Let an assistant queue try its original intent at the tail before
+    // falling back to songs already in the queue.
+    final radioPlan = _mode == 'AiRadio' && _plan?.home == false ? _plan : null;
     if (!_mixing &&
         (_mode == 'PlaylistLoop' ||
             _mode == 'ShufflePlay' ||
-            (isDesktop && _mode == 'AiRadio' && (!manual || afterRefill)))) {
+            (_mode == 'AiRadio' &&
+                (afterRefill || !manual && radioPlan == null)))) {
       // Reordering during resolution can put a rejected entry before a
       // playable one. Visit only the remaining prefix on wraparound.
       for (var i = 0; i <= at; i++) {
-        if (seen?.contains(_entries[i].token) != true) return _entries[i];
+        final item = _entries[i];
+        if (seen?.contains(item.token) == true) continue;
+        if (radioPlan != null &&
+            (manual && item == _playingEntry ||
+                item.automatic && !radioPlan.allows(this, item.track))) {
+          continue;
+        }
+        return item;
       }
     }
     return null;
@@ -994,7 +1003,7 @@ abstract class PlaybackEngine extends Pipo {
           !_mixing &&
           run?.extendedRadio != true) {
         run?.extendedRadio = true;
-        await _extendRadio(force: true);
+        await _extendRadio(force: manual || run != null);
         if (!current()) return;
         while (!manual && _pendingSelection != null) {
           await _pendingSelection!.future;
@@ -1288,9 +1297,7 @@ abstract class PlaybackEngine extends Pipo {
         .toList();
     _recommendations.downrank(removed);
     _entries.retainWhere((e) => e == active);
-    if (_plan != null ||
-        _pausedRadioPlan != null ||
-        (isDesktop && _mode == 'AiRadio')) {
+    if (_plan != null || _pausedRadioPlan != null || _mode == 'AiRadio') {
       _setQueuePlan(_QueuePlan('OrderOnce'));
     }
     _queueChanged(refill: false);
@@ -1339,7 +1346,7 @@ abstract class PlaybackEngine extends Pipo {
     _invalidateStage(queueEdit: true);
     _persistPlayback();
     _publish(queueChanged: true);
-    if (isDesktop && refill && _started && _intentToPlay && !_finished) {
+    if (refill && _started && _intentToPlay && !_finished) {
       unawaited(_extendRadio());
     }
   }
@@ -1761,7 +1768,7 @@ abstract class PlaybackEngine extends Pipo {
       if (_valid(owner) && _intentToPlay == value) _playbackFailed();
     }
     if (!_valid(owner) || _intentToPlay != value) return;
-    if (isDesktop && value && _started) unawaited(_extendRadio());
+    if (value && _started) unawaited(_extendRadio());
     _persistPlayback();
     _publish();
   }
@@ -2473,7 +2480,7 @@ abstract class PlaybackEngine extends Pipo {
             _writtenQueueRevisions[key] != revision
         ? [for (final entry in _entries) entry.shuffleOrder]
         : null;
-    final automatic = isDesktop && _writtenQueueRevisions[key] != revision
+    final automatic = _writtenQueueRevisions[key] != revision
         ? [
             for (final (i, entry) in _entries.indexed)
               if (entry.automatic) i,

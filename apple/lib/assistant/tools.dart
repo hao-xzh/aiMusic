@@ -16,6 +16,16 @@ const _strings = {'type': 'array', 'items': _text, 'maxItems': 80};
 
 Json _choice(List<String> items) => {'type': 'string', 'enum': items};
 
+final _trackLanguageSchema = _choice([
+  'mandarin',
+  'english',
+  'cantonese',
+  'japanese',
+  'korean',
+  'other',
+  'unknown',
+]);
+
 class _Tool {
   const _Tool(
     this.name,
@@ -81,7 +91,11 @@ bool _matchesObject(Json schema, Json value) {
   return _Tool('', '', '', props, required).validates(value);
 }
 
-const _taskOnlyTools = {'get_execution_context', 'get_tool_result'};
+const _taskOnlyTools = {
+  'plan_actions',
+  'get_execution_context',
+  'get_tool_result',
+};
 
 final _tools = <String, _Tool>{
   _retryFavoriteTool.name: _retryFavoriteTool,
@@ -92,7 +106,9 @@ final _tools = <String, _Tool>{
     const _Tool(
       'search_tracks',
       '查找歌曲',
-      'Search available music catalogs, on-device library and recent results. Use real track keys for further actions.',
+      'Search enabled music catalogs and signed-in NetEase cloud disk, or use local for device files. '
+          'Read search_source, matching_sources, unavailable_sources and no_match_sources. '
+          'Use exact_match for a song or version explicitly named by the user, and use only real returned track keys.',
       {
         'query': _text,
         'platform': _text,
@@ -139,9 +155,10 @@ final _tools = <String, _Tool>{
           'For queue edits use expected_revision from state and a unique operation_id. '
           'Use insert without anchor_key to play next while preserving the queue, set jump=true only to play immediately. '
           'Use replace for a new requested queue; use play for a chosen queued or searched song. '
-          'When starting a new local desktop queue from keys, give the real intent_mode and structured music constraints, including genres, languages, moods or scenes when applicable. '
+          'When starting a new local queue from keys, give the real intent_mode and structured music constraints, including genres, languages, moods or scenes when applicable. '
           'The new queue defaults to same_intent. Choose disabled for explicit stopping or a fixed total, and single_loop only for explicit single-track repeat. '
-          'Use next without a track key for the queued next song. The receipt records applied operations.',
+          'Use next without a track key for the queued next song. A named next song is inserted after the current song without jumping. '
+          'Move accepts ordered track_keys and defaults to placing them just after the current song. The receipt records applied operations.',
       {
         'operation': _choice([
           'state',
@@ -183,13 +200,18 @@ final _tools = <String, _Tool>{
       'commit_queue',
       '更新播放队列',
       'Apply a validated select_tracks draft or explicit ordered track keys, using the latest playback revision. '
-          'A draft retains its order, required tracks, and replace/insert behavior. '
-          'For direct keys on the local desktop player, provide the same intent and constraints as select_tracks.',
+          'A draft retains its order, required tracks and timing. '
+          'For direct keys, provide the same intent and constraints as select_tracks. '
+          'Use insert_next to queue the whole batch after the current song, or set jump_to_inserted to switch now. '
+          'With replace_queue, preserve_current replaces the upcoming tracks while keeping the current song. play_now starts the new queue.',
       {
         'draft_id': _text,
         'track_keys': _strings,
         'expected_revision': _integer,
         'operation_id': _text,
+        'operation': _choice(['replace_queue', 'play_now', 'insert_next']),
+        'preserve_current': _boolean,
+        'jump_to_inserted': _boolean,
         ..._directSelectionFields,
       },
       ['expected_revision', 'operation_id'],
@@ -200,50 +222,83 @@ final _tools = <String, _Tool>{
       'Skip to the already queued next song.',
       {},
     ),
-    const _Tool(
+    _Tool(
       'like_current',
       '更新收藏',
-      'Like or unlike the current song. Reads the actual favorite state afterwards.',
-      {'like': _boolean},
-      ['like'],
+      'Like or unlike the current song. Set favorites_only only for an explicit liked-songs destination. '
+          'Use track_language for the actual sung language, with unknown when uncertain.',
+      {
+        'like': _boolean,
+        'favorites_only': _boolean,
+        'track_language': _trackLanguageSchema,
+      },
     ),
-    const _Tool(
+    _Tool(
       'like_track',
       '更新收藏',
-      'Like or unlike a track found through Pipo.',
-      {'like': _boolean, 'track_key': _text},
-      ['like', 'track_key'],
+      'Like or unlike a specific track using a real key or its exact title and optional artist. '
+          'Set favorites_only only for an explicit liked-songs destination. Use track_language for the actual sung language.',
+      {
+        'like': _boolean,
+        'track_key': _text,
+        'title': _text,
+        'artist': _text,
+        'favorites_only': _boolean,
+        'track_language': _trackLanguageSchema,
+      },
     ),
-    const _Tool(
+    _Tool(
       'modify_playlist_current',
       '更新歌单',
-      'Add or remove the current song or specified existing tracks from an actual playlist you can edit.',
+      'Add or remove the current song or specified existing tracks from an editable playlist. '
+          'Set add=true and replace_other_versions=true when explicitly asked to replace the other versions with this one.',
       {
         'playlist_id': _text,
         'playlist_name': _text,
         'platform': _text,
-        'operation': _text,
+        'operation': _choice(['add', 'remove']),
+        'add': _boolean,
+        'replace_other_versions': _boolean,
         'track_keys': _strings,
       },
-      ['operation'],
     ),
     const _Tool(
       'create_playlist_from_tracks',
       '创建歌单',
-      'Create a playlist and add tracks with keys returned by tools. Only call when explicitly requested.',
+      'Create a playlist using name or playlist_name and add tracks by their real keys or exact title and optional artist. Only call when explicitly requested.',
       {
         'name': _text,
+        'playlist_name': _text,
         'platform': _text,
         'track_keys': _strings,
+        'tracks': {'type': 'array', 'items': _namedTrackSchema, 'maxItems': 50},
         'operation_id': _text,
       },
-      ['name', 'operation_id'],
+      ['operation_id'],
+    ),
+    const _Tool(
+      'plan_actions',
+      '安排任务',
+      'Track or revise user goals for this task by stable ID. Existing actions with other IDs are kept. Planning alone does not execute actions.',
+      {
+        'actions': {
+          'type': 'array',
+          'maxItems': 32,
+          'items': {
+            'type': 'object',
+            'properties': {'id': _text, 'description': _text, 'tool': _text},
+            'required': ['id', 'description'],
+            'additionalProperties': false,
+          },
+        },
+      },
+      ['actions'],
     ),
     const _Tool(
       'get_execution_context',
       '读取当前任务记录',
       'Read this task’s preserved user request, actions, tracks, and tool receipt references. Does not re-execute anything.',
-      {'section': _text, 'offset': _integer, 'limit': _integer},
+      {'section': _text, 'query': _text, 'offset': _integer, 'limit': _integer},
     ),
     const _Tool(
       'get_tool_result',
@@ -252,6 +307,8 @@ final _tools = <String, _Tool>{
       {
         'tool_call_id': _text,
         'json_pointer': _text,
+        'json_pointers': {'type': 'array', 'items': _text, 'maxItems': 6},
+        'max_chars': _integer,
         'offset': _integer,
         'limit': _integer,
       },
@@ -274,6 +331,7 @@ final _tools = <String, _Tool>{
         'liked': _boolean,
         'scope': _choice(['long_term']),
         'evidence': _text,
+        'source_sequence': _integer,
         'expected_revision': _integer,
         'offset': _integer,
         'limit': _integer,
@@ -326,7 +384,7 @@ class _AssistantTools {
   _AssistantTools(this.owner);
 
   final _Assistant owner;
-  final receipts = <String, ({String input, Json output})>{};
+  final receipts = <(String?, String), ({String input, Json output})>{};
   int revision = 0;
   int _index = -1;
   bool _playing = false;
@@ -336,6 +394,7 @@ class _AssistantTools {
   bool mutating = false;
   _FavoriteRetry? favoriteRetry;
   final selectionDrafts = <String, _SelectionDraft>{};
+  Json lastListeningRequest = {};
 
   _ToolTurn createTurn([_AgentTask? task]) => _ToolTurn(this, task);
 
@@ -363,11 +422,13 @@ class _AssistantTools {
     String name,
     Future<Json> Function() run,
     bool Function()? valid,
+    String? taskId,
   ) async {
     if (mutating) return _failed('正在处理另一条播放或资料指令，请稍后再试。');
     final operationId = _string(args['operation_id']);
     final encoded = _effectKey(name, args);
-    final saved = receipts[operationId];
+    final key = (taskId, operationId);
+    final saved = receipts[key];
     if (operationId.isNotEmpty && saved != null) {
       return saved.input == encoded ? saved.output : _failed('操作编号已被使用。');
     }
@@ -377,7 +438,7 @@ class _AssistantTools {
       if (valid?.call() == false) return _failed('任务已停止。');
       if (operationId.isNotEmpty && result['ok'] == true) {
         if (receipts.length >= 128) receipts.remove(receipts.keys.first);
-        receipts[operationId] = (output: result, input: encoded);
+        receipts[key] = (output: result, input: encoded);
       }
       return result;
     } finally {
@@ -392,8 +453,9 @@ class _ToolTurn {
   final _AssistantTools _shared;
   final _AgentTask? _task;
   Pipo get app => _shared.owner.app;
-  bool get _localAssistantQueue => isDesktop && !app.externalPlayback;
+  bool get _localAssistantQueue => !app.externalPlayback;
   final found = <String, Track>{};
+  final _exactSearchKeys = <String>{};
 
   List<Json> get schemas => [
     for (final tool in _tools.values)
@@ -460,7 +522,9 @@ class _ToolTurn {
       found[track.key] = track;
     }
     while (found.length > 240) {
-      found.remove(found.keys.first);
+      final key = found.keys.first;
+      found.remove(key);
+      _exactSearchKeys.remove(key);
     }
   }
 
@@ -477,11 +541,11 @@ class _ToolTurn {
     }
     if (valid?.call() == false) return _failed('任务已停止。');
     Future<Json> mutate(Future<Json> Function() run) =>
-        _shared.mutate(args, name, run, valid);
+        _shared.mutate(args, name, run, valid, _task?.id);
     try {
       switch (name) {
         case 'search_tracks':
-          return await _search(args);
+          return await _search(args, valid);
         case 'list_playlists':
           final query = _string(args['query']).toLowerCase();
           final platform = _string(args['platform']);
@@ -524,6 +588,9 @@ class _ToolTurn {
           }
           return await mutate(() => _playback(args, valid, userText: userText));
         case 'commit_queue':
+          if (_string(args['operation_id']).isEmpty) {
+            return _failed('需要唯一的播放操作编号。');
+          }
           return await mutate(() => _commitSelected(args, valid, userText));
         case 'skip_current':
           return await mutate(
@@ -534,23 +601,32 @@ class _ToolTurn {
           );
         case 'like_current':
         case 'like_track':
-          return await mutate(() => _favorite(args, name, valid));
+          return await mutate(() => _libraryFavorite(args, name, valid));
         case 'retry_favorite':
           return await mutate(() => _retryFavorite(valid));
         case 'analyze_online_media':
           return await _onlineMediaMetadata(args, valid);
         case 'modify_playlist_current':
         case 'create_playlist_from_tracks':
-          return await mutate(() => _modifyPlaylist(args, name, valid));
+          return await mutate(() => _libraryPlaylist(args, name, valid));
+        case 'plan_actions':
+          return _task?.savePlan(args) ?? _failed('当前没有可记录的对话任务。');
         case 'get_execution_context':
           return _readTask(args);
         case 'get_tool_result':
           return _readReceipt(args);
         case 'taste_memory':
           if (args['operation'] == 'search') {
-            return await _shared.owner.taste(args, userText, valid);
+            return await _shared.owner.taste(
+              args,
+              userText,
+              valid,
+              task: _task,
+            );
           }
-          return await mutate(() => _shared.owner.taste(args, userText, valid));
+          return await mutate(
+            () => _shared.owner.taste(args, userText, valid, task: _task),
+          );
       }
     } on _AssistantFailure catch (error) {
       return _failed(error.message);
@@ -572,50 +648,158 @@ class _ToolTurn {
     return _failed('工具不可用。');
   }
 
-  Future<Json> _search(Json args) async {
+  Future<Json> _search(Json args, bool Function()? valid) async {
     final query = _string(args['query']);
     if (query.isEmpty) return _failed('需要提供歌曲、歌手或专辑。');
     final platform = _string(args['platform']);
+    final enabled = app.orderedSearchSources;
+    final publicPlatform = platform == 'netease_cloud' ? 'netease' : platform;
+    if (platform.isNotEmpty &&
+        platform != 'local' &&
+        !enabled.contains(publicPlatform)) {
+      return {
+        ..._failed('此搜索来源未启用。'),
+        'error': 'platform_disabled',
+        'platform': platform,
+      };
+    }
+    final scope = _shared.owner._accountScope;
     final offset = (args['offset'] as int? ?? 0).clamp(0, 3000);
-    final local = _known.where(
-      (track) =>
-          _matches(track, query.toLowerCase()) &&
-          (platform.isEmpty || track.provider == platform),
-    );
-    List<Track> remote;
-    try {
-      remote = platform == 'local'
-          ? []
-          : platform == 'netease_cloud'
-          ? (await app.cloud())
-                .where((track) => _matches(track, query.toLowerCase()))
-                .toList()
-          : await app.search(
-              query,
-              provider: platform.isEmpty ? null : platform,
-              offset: offset,
-            );
-    } on Exception {
-      if (local.isEmpty) rethrow;
-      remote = [];
-    }
-    var matches = _distinct([...remote, if (offset == 0) ...local]);
-    if (args['exact_match'] == true) {
-      final normalized = _normalized(query);
-      final exact = matches.where((track) {
-        final title = _normalized(track.title);
-        final credit = _normalized('${track.title} ${track.artist}');
-        return title == normalized || credit == normalized;
-      }).toList();
-      if (exact.isNotEmpty) matches = exact;
-    }
     final limit = (args['limit'] as int? ?? 12).clamp(1, 20);
-    final visible = matches.take(limit).toList();
+    final exact = args['exact_match'] == true;
+    final normalized = _normalized(query);
+    bool exactMatch(Track track) =>
+        normalized == _normalized(track.title) ||
+        normalized == _normalized('${track.title} ${track.artist}') ||
+        normalized == _normalized('${track.artist} ${track.title}');
+    bool literalMatch(Track track) =>
+        exactMatch(track) || _matches(track, query.toLowerCase());
+    final sources = [
+      if (platform.isEmpty) ...enabled,
+      if (enabled.contains(platform)) platform,
+      if (platform == 'netease_cloud' ||
+          (platform.isEmpty && enabled.contains('netease') ||
+                  platform == 'netease') &&
+              app.accounts['netease'] != null)
+        'netease_cloud',
+      if (platform.isEmpty || platform == 'local') 'local',
+    ];
+    final groups = await Future.wait(
+      sources.map((source) async {
+        try {
+          final rows = switch (source) {
+            'netease_cloud' =>
+              (await app.cloud()).where(literalMatch).skip(offset),
+            'local' => _distinct(
+              _known.where(
+                (track) => track.provider == 'local' && literalMatch(track),
+              ),
+            ).skip(offset),
+            _ => await app.search(query, provider: source, offset: offset),
+          };
+          final tracks = _distinct(rows);
+          return (source: source, tracks: tracks, available: true);
+        } on StateError {
+          return (source: source, tracks: <Track>[], available: false);
+        } on Exception {
+          return (source: source, tracks: <Track>[], available: false);
+        }
+      }),
+    );
+    if (valid?.call() == false) return _failed('任务已停止。');
+    if (scope != _shared.owner._accountScope) return _failed('音乐账号已变化，请重新搜索。');
+
+    if (platform.isEmpty || enabled.contains(platform)) {
+      final recent = _distinct(
+        _known.where(
+          (track) =>
+              enabled.contains(track.provider) &&
+              (platform.isEmpty || track.provider == platform) &&
+              track.extra['cloud'] != true &&
+              literalMatch(track),
+        ),
+      ).skip(offset).take(limit + 1).toList();
+      if (recent.isNotEmpty) {
+        groups.add((source: 'recent_results', tracks: recent, available: true));
+      }
+    }
+
+    final preferred = app.preferredRecommendationSource;
+    final ordered = [
+      ...groups.where((group) => group.source == preferred),
+      ...groups.where((group) => group.source != preferred),
+    ];
+    final bySource = {
+      for (final group in ordered)
+        group.source: exact
+            ? [
+                ...group.tracks.where(exactMatch),
+                ...group.tracks.where((track) => !exactMatch(track)),
+              ]
+            : group.tracks,
+    };
+    final provenance = <String, Set<String>>{};
+    final seen = <Track>[];
+    final byQuery = <String, Track>{};
+    for (var i = 0; i < limit; i++) {
+      for (final tracks in bySource.values) {
+        if (i >= tracks.length) continue;
+        final track = tracks[i];
+        byQuery.putIfAbsent(track.key, () => track);
+      }
+    }
+    for (final group in bySource.entries) {
+      for (final track in group.value.take(limit)) {
+        (provenance[track.key] ??= <String>{}).add(group.key);
+        seen.add(track);
+      }
+    }
+    final unavailable = groups
+        .where((group) => !group.available)
+        .map((group) => group.source)
+        .toList();
+    final visible = [
+      if (exact) ...byQuery.values.where(exactMatch),
+      ...byQuery.values.where((track) => !exact || !exactMatch(track)),
+    ];
     _remember(visible);
+    if (exact) {
+      _exactSearchKeys.addAll(
+        visible.where(exactMatch).map((track) => track.key),
+      );
+    }
     return {
-      'ok': true,
-      'tracks': visible.map(_trackRow).toList(),
-      'next_offset': matches.length > limit ? offset + limit : null,
+      'ok': visible.isNotEmpty,
+      'query': query,
+      'tracks': visible.map((track) {
+        final matched = <String>{
+          ...provenance[track.key]!,
+          for (final other in seen)
+            if (other.key != track.key && sameMusicRecording(track, other))
+              ...provenance[other.key]!,
+        };
+        return {
+          ..._trackRow(track),
+          'search_source': provenance[track.key]!.first,
+          'matching_sources': matched.toList(),
+          if (exact) 'exact_match': exactMatch(track),
+          if (!exact && !app.allowsRecommendation(track))
+            'low_selection_priority': true,
+        };
+      }).toList(),
+      'preferred_platform': preferred,
+      'unavailable_sources': unavailable,
+      'no_match_sources': [
+        for (final group in groups)
+          if (group.available && group.tracks.isEmpty) group.source,
+      ],
+      'next_offset': groups.any((group) => group.tracks.length > limit)
+          ? offset + limit
+          : null,
+      if (visible.isEmpty)
+        'error': unavailable.isEmpty
+            ? 'no_search_results'
+            : 'music_search_unavailable',
     };
   }
 
@@ -654,6 +838,7 @@ class _ToolTurn {
       'current': current == null ? null : _trackRow(current),
       'playing': app.playing,
       'buffering': app.loading,
+      'playback_error': app.playbackError,
       'position_ms': app.clock.value,
       'duration_ms': app.durationMs,
       'index': app.index,
@@ -661,6 +846,9 @@ class _ToolTurn {
       'queue_count': app.queue.length,
       'queue': slice.rows.map(_trackRow).toList(),
       'next_offset': slice.next,
+      'observation_source': 'live_player',
+      'observed_at_ms': DateTime.now().millisecondsSinceEpoch,
+      'presentation': assistantPresentation(current?.key),
     };
   }
 
@@ -679,14 +867,64 @@ class _ToolTurn {
     bool Function()? valid, {
     String userText = '',
     Json? selectionPolicy,
+    bool directCommit = false,
   }) async {
     final local = _localAssistantQueue;
     var operation = _string(args['operation']);
     if (args['expected_revision'] != _shared.playerRevision) {
       return _failed('播放队列或播放状态已变化，请先查询。');
     }
+    final specified =
+        args.containsKey('track_key') || args.containsKey('track_keys');
+    if (args.containsKey('track_key') && args.containsKey('track_keys')) {
+      return _failed('请只提供一组曲目编号。');
+    }
     final tracks = _resolve(args);
     final selected = tracks.firstOrNull;
+    final intent = _selectionArguments(args);
+    if (operation == 'next' && specified) {
+      if (selected == null) return _failed('需要指定下一首曲目。');
+      operation = 'insert';
+      args = {...args, 'jump': false}..remove('anchor_key');
+    }
+    if (directCommit && selected != null) {
+      final issue = _selectionContractIssue(intent, keys: tracks);
+      if (issue != null) return issue;
+      if (tracks.length > 50 ||
+          tracks.map((track) => track.key).toSet().length != tracks.length) {
+        return _failed('提交需要 1–50 首不重复的曲目。');
+      }
+      final playlistName = _string(intent['playlist_name']);
+      if (playlistName.isNotEmpty) {
+        final scope = _shared.owner._accountScope;
+        final platform = _string(intent['platform']);
+        final playlist =
+            platform == 'netease_cloud' || ['我的网盘', '网盘'].contains(playlistName)
+            ? await app.cloud()
+            : await app.tracks(_playlist(intent));
+        final keys = playlist.map((track) => track.key).toSet();
+        if (!tracks.every((track) => keys.contains(track.key))) {
+          return _failed('提交的曲目不全在指定歌单内。');
+        }
+        if (valid?.call() == false ||
+            scope != _shared.owner._accountScope ||
+            args['expected_revision'] != _shared.playerRevision) {
+          return _failed('播放状态已变化，请先查询。');
+        }
+      }
+      if (!local) {
+        final issue = _queueSelectionIssue(
+          tracks,
+          intent,
+          userText,
+          null,
+          <String>{},
+          checkPreference: false,
+        );
+        if (issue != null) return issue;
+      }
+    }
+    if (_task?.hasUpdates == true) return _failed('用户已补充条件，未应用旧指令。');
     if (app.externalPlayback && operation != 'set_mode') {
       final confirmed = await app.applyRoomCommand(operation, tracks, args);
       if (valid?.call() == false) return _failed('任务已停止。');
@@ -705,10 +943,6 @@ class _ToolTurn {
         'status': 'confirmed',
         'message': '房间已确认指令，请查询房间状态核对播放结果。',
       };
-    }
-    if (local && operation == 'next' && selected != null) {
-      operation = 'insert';
-      args = {...args, 'jump': false}..remove('anchor_key');
     }
     final queued = selected == null
         ? -1
@@ -743,25 +977,31 @@ class _ToolTurn {
             key != 'count' &&
             args.containsKey(key),
       );
-      final policy = selectionPolicy ?? (hasNewGoal ? null : matchingDraft);
+      final policy =
+          selectionPolicy ??
+          (hasNewGoal || directCommit ? null : matchingDraft);
+      if (policy == null && !directCommit && args.containsKey('intent_mode')) {
+        final issue = _selectionContractIssue(intent, keys: tracks);
+        if (issue != null) return issue;
+      }
       final requested = <String>{};
       final issue = _queueSelectionIssue(
         tracks,
-        args,
+        intent,
         userText,
         policy,
         requested,
       );
       if (issue != null) return issue;
       if (newLocalQueue) {
-        final continuation = matchingDraft?['has_closer'] == true
+        final continuation = policy?['has_closer'] == true
             ? 'disabled'
             : _continuationMode(
-                args,
-                fallback: _continuationMode(matchingDraft ?? {}),
+                intent,
+                fallback: _continuationMode(policy ?? {}),
               );
         final goal = policy == null
-            ? _continuationGoal(args, _namedArtists(args, userText))
+            ? _continuationGoal(intent, _namedArtists(intent, userText))
             : _json(policy['goal']);
         final playback = app.playAssistantQueue(
           tracks,
@@ -775,7 +1015,20 @@ class _ToolTurn {
         if (!await playback) {
           return _failed(app.playbackError ?? '新播放队列未应用，请重新查询播放状态。');
         }
+        if (valid?.call() == false) return _failed('任务已停止。');
         appliedContinuation = continuation;
+        _shared.lastListeningRequest = {
+          'intent_mode': requested.length == tracks.length
+              ? 'exact_track'
+              : 'open_recommendation',
+          ...goal,
+          'continuation_mode': continuation,
+          'anchor_track_key': selected.key,
+          'anchor_track_keys': tracks
+              .take(50)
+              .map((track) => track.key)
+              .toList(),
+        };
       }
     }
     var message = '已更新播放队列';
@@ -837,9 +1090,15 @@ class _ToolTurn {
         message = '已暂停';
       case 'next':
         final at = app.index;
-        if (at < 0 || app.queue.length <= 1) return _failed('队列里没有下一首。');
+        final current = app.current;
+        if (at < 0 ||
+            (app.queue.length <= 1 && app.playbackMode != 'AiRadio')) {
+          return _failed('队列里没有下一首。');
+        }
         await app.next();
-        if (app.index == at) return _failed('队列里没有下一首。');
+        if (app.index == at && app.current?.key == current?.key) {
+          return _failed(app.playbackError ?? '队列里没有下一首。');
+        }
         message = '已切换到下一首';
       case 'previous':
         final at = app.index;
@@ -882,15 +1141,36 @@ class _ToolTurn {
           app.removeAt(index);
         }
       case 'move':
-        if (selected == null) return _failed('需要指定移动的曲目。');
-        final from = app.queue.indexWhere((track) => track.key == selected.key);
-        final at = app.queue.indexWhere(
-          (track) => track.key == _string(args['anchor_key']),
-        );
-        if (from < 0 || at < 0 || from == app.index || from == at) {
+        if (tracks.isEmpty) return _failed('需要指定移动的曲目。');
+        final keys = tracks.map((track) => track.key).toSet();
+        final currentKey = app.current?.key;
+        final explicit = _string(args['anchor_key']);
+        final queuedKeys = app.queue.map((track) => track.key).toList();
+        var anchorIndex = explicit.isEmpty
+            ? app.index
+            : queuedKeys.indexOf(explicit);
+        if (anchorIndex < 0 ||
+            anchorIndex >= queuedKeys.length ||
+            (explicit.isNotEmpty &&
+                anchorIndex != queuedKeys.lastIndexOf(explicit)) ||
+            keys.contains(queuedKeys[anchorIndex]) ||
+            keys.contains(currentKey) ||
+            keys.length != tracks.length ||
+            keys.any(
+              (key) =>
+                  !queuedKeys.contains(key) ||
+                  queuedKeys.indexOf(key) != queuedKeys.lastIndexOf(key),
+            )) {
           return _failed('请选择有效的移动位置。');
         }
-        app.reorder(from, at + 1);
+        for (final key in keys) {
+          final from = queuedKeys.indexOf(key);
+          final after = anchorIndex + 1;
+          app.reorder(from, after);
+          queuedKeys.removeAt(from);
+          anchorIndex = from < after ? after - 1 : after;
+          queuedKeys.insert(anchorIndex, key);
+        }
       default:
         return _failed('未知播放操作。');
     }
@@ -929,6 +1209,8 @@ class _ToolTurn {
       '',
       'overview',
       'actions',
+      'plan',
+      'drafts',
       'tracks',
       'tool_results',
       'user_inputs',
@@ -946,13 +1228,29 @@ class _ToolTurn {
           'message': entry.value['message'],
         },
       ),
-      'user_inputs' => [task.text],
+      'user_inputs' => [
+        for (final (index, input) in task.inputs.indexed)
+          {'sequence': index, 'text': input},
+      ],
+      'plan' => task.plan,
+      'drafts' =>
+        task.receipts.values
+            .where((item) => item.containsKey('draft_id'))
+            .map(
+              (item) => {
+                'draft_id': item['draft_id'],
+                'policy': item['draft_policy'],
+              },
+            ),
       'history' => _shared.owner.messages.map(
         (message) => {'role': message.role, 'text': message.text},
       ),
       '' || 'overview' => [
         {
           'request': task.text,
+          'latest_input': task.inputs.last,
+          'input_sequence': task.inputs.length - 1,
+          'plan': task.plan,
           'round': task.round,
           'read_only': task.readOnly,
           'receipt_count': task.receipts.length,
@@ -960,7 +1258,16 @@ class _ToolTurn {
       ],
       _ => [],
     };
-    final page = _page(data, args, max: 24);
+    final query = _string(args['query']).toLowerCase();
+    final page = _page(
+      query.isEmpty
+          ? data
+          : data.where(
+              (item) => jsonEncode(item).toLowerCase().contains(query),
+            ),
+      args,
+      max: 24,
+    );
     return {
       'ok': true,
       'section': section.isEmpty ? 'overview' : section,
@@ -973,6 +1280,19 @@ class _ToolTurn {
     final reference = _string(args['tool_call_id']);
     Object? data = _task?.receipts[reference];
     if (data == null) return _failed('该回执不在当前任务的记录中。');
+    final pointers = args['json_pointers'] as List? ?? [];
+    if (pointers.isNotEmpty) {
+      final single = {...args}..remove('json_pointers');
+      final parts = [
+        for (final path in pointers)
+          _readReceipt({...single, 'json_pointer': path}),
+      ];
+      return {
+        'ok': parts.every((row) => row['ok'] == true),
+        'tool_call_id': reference,
+        'results': parts,
+      };
+    }
     final pointer = _string(args['json_pointer']);
     if (pointer.isNotEmpty) {
       if (!pointer.startsWith('/')) return _failed('回执路径格式无效。');
@@ -991,6 +1311,37 @@ class _ToolTurn {
         }
       }
     }
+    if (data is String) {
+      final offset = (args['offset'] as int? ?? 0).clamp(0, data.length);
+      final end = math.min(
+        data.length,
+        offset + (args['max_chars'] as int? ?? 2000).clamp(1, 4000),
+      );
+      return {
+        'ok': true,
+        'tool_call_id': reference,
+        'json_pointer': pointer,
+        'result': data.substring(offset, end),
+        'next_offset': end < data.length ? end : null,
+      };
+    }
+    // Large nested values use one stable character cursor. Do not page the
+    // rows first and then apply the same offset a second time to the excerpt.
+    final encoded = jsonEncode(data);
+    if (encoded.length > 10000 && data is Map) {
+      final offset = (args['offset'] as int? ?? 0).clamp(0, encoded.length);
+      final end = math.min(
+        encoded.length,
+        offset + (args['max_chars'] as int? ?? 2000).clamp(1, 4000),
+      );
+      return {
+        'ok': true,
+        'tool_call_id': reference,
+        'json_pointer': pointer,
+        'json_excerpt': encoded.substring(offset, end),
+        'next_offset': end < encoded.length ? end : null,
+      };
+    }
     final page = switch (data) {
       List<Object?> rows => _page(rows, args, max: 24),
       Map row => _page(
@@ -1006,72 +1357,6 @@ class _ToolTurn {
       'json_pointer': pointer,
       'result': page?.rows ?? data,
       'next_offset': page?.next,
-    };
-  }
-
-  Future<Json> _favorite(Json args, String tool, bool Function()? valid) async {
-    final track = tool == 'like_current'
-        ? app.current
-        : _find(_string(args['track_key']));
-    if (track == null) return _failed('没找到需要收藏的曲目。');
-    return _applyFavorite(track, args['like'] == true, valid);
-  }
-
-  Future<Json> _modifyPlaylist(
-    Json args,
-    String tool,
-    bool Function()? valid,
-  ) async {
-    var tracks = _resolve(args);
-    if (tool == 'create_playlist_from_tracks') {
-      if (_string(args['operation_id']).isEmpty ||
-          _string(args['name']).isEmpty) {
-        return _failed('需要指定歌单名称。');
-      }
-      final platform = _string(args['platform']);
-      final provider = platform.isEmpty ? 'netease' : platform;
-      if (tracks.any((track) => track.provider != provider)) {
-        return _failed('歌曲与歌单来源不匹配或歌单不可编辑');
-      }
-      if (provider == 'qq' &&
-          tracks.any((track) => track.extra['numericId'] == null)) {
-        return _failed('找不到指定曲目，请重新搜索。');
-      }
-      final playlist = await app.createPlaylist(
-        _string(args['name']),
-        provider: provider,
-      );
-      if (valid?.call() == false) return _failed('任务已停止。');
-      if (tracks.isNotEmpty) {
-        Json partial() => {
-          'ok': true,
-          'status': 'partial',
-          'message': '已创建歌单，添加歌曲未确认。',
-          'playlist': playlist.toJson(),
-        };
-        try {
-          await app.modifyPlaylist(playlist, tracks);
-        } on StateError {
-          return partial();
-        } on Exception {
-          return partial();
-        }
-        if (valid?.call() == false) return _failed('任务已停止。');
-      }
-      if (isDesktop) _recordPlaylist(tracks);
-      return {'ok': true, 'message': '已创建歌单', 'playlist': playlist.toJson()};
-    }
-    final playlist = _playlist(args);
-    final operation = _string(args['operation']);
-    if (!['add', 'remove'].contains(operation)) return _failed('需要指定添加或移除。');
-    final current = app.current;
-    if (tracks.isEmpty && current != null) tracks = [current];
-    if (tracks.isEmpty) return _failed('没有指定曲目。');
-    await app.modifyPlaylist(playlist, tracks, remove: operation == 'remove');
-    return {
-      'ok': true,
-      'message': operation == 'remove' ? '已从歌单移除曲目' : '已添加曲目到歌单',
-      'playlist': playlist.toJson(),
     };
   }
 }

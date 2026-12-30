@@ -10,13 +10,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'assistant_presentation.dart';
 import 'bridge.dart';
 import 'core.dart';
 import 'desktop_artwork.dart';
@@ -29,6 +29,10 @@ import 'player.dart' show MiniPlayerSurface;
 
 part 'assistant/catalog_tools.dart';
 part 'assistant/conversation.dart';
+part 'assistant/library_actions.dart';
+part 'assistant/live_models.dart';
+part 'assistant/presets.dart';
+part 'assistant/task_context.dart';
 part 'assistant/mcp.dart';
 part 'assistant/mixtape.dart';
 part 'assistant/playlist_card.dart';
@@ -49,12 +53,17 @@ Listenable assistantActivity(Pipo app) => _assistant(app).live.activity;
 void showAssistantCaption(Pipo app, String text) =>
     _assistant(app).showCaption(text);
 
+void resumeAssistantIfSuspended(Pipo app) {
+  final owner = _assistants[app];
+  if (owner != null && owner._suspended) unawaited(owner.resume());
+}
+
 Future<void> clearAssistantConversation(Pipo app) => _assistant(app).clear();
 
 Future<void> startAssistantServices(Pipo app) async {
   final assistant = _assistant(app);
   assistant._accountChanged();
-  unawaited(assistant.resume());
+  unawaited(assistant.resumeOnStartup());
   if (app.pref('localMcpEnabled', false)) {
     await assistant.mcp.enable(true);
   }

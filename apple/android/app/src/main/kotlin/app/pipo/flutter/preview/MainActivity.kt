@@ -43,9 +43,11 @@ class MainActivity : AudioServiceActivity() {
     private var resumed = false
     private var pending: MethodChannel.Result? = null
     private val images = Executors.newSingleThreadExecutor()
+    internal val canStartAgentService: Boolean get() = started
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        AgentBackgroundPlugin.install(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         systemUi = MethodChannel(messenger, "app.pipo.flutter/system_ui").also { channel ->
             channel.setMethodCallHandler { call, result ->

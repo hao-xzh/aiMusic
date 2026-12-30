@@ -20,6 +20,7 @@ class _QueuePlan {
   late final List<String> excludes = selectionExcludes(goal);
   late final Set<String> albums = selectionCatalogNames(goal);
   late final Map<String, Set<String>> dimensions = selectionDimensions(goal);
+  late final strictDimensions = selectionDimensions(goal, includeStyle: false);
   late final Set<String> artistKeys = {
     for (final name in [...artists, ...included])
       musicTasteValue('artist', name),
@@ -55,7 +56,7 @@ class _QueuePlan {
     if (!app.allowsRecommendation(track, requestedArtists: namedArtists)) {
       return false;
     }
-    final credits = _Recommendations._artists(track);
+    final credits = _Recommendations._artists(track, canonical: true);
     if (home &&
         app.musicTaste.score(track, credits, _Recommendations._genres(track)) <
             0) {
@@ -69,13 +70,16 @@ class _QueuePlan {
       return false;
     }
     return goal['strict_semantics'] != true ||
-        matchesStrictDimensions(track, dimensions);
+        matchesStrictDimensions(track, strictDimensions);
   }
 
   int relevance(Track track, Set<String> anchorGenres) {
     var value = 0;
     if (artistKeys.isNotEmpty &&
-        _Recommendations._artists(track).any(artistKeys.contains)) {
+        _Recommendations._artists(
+          track,
+          canonical: true,
+        ).any(artistKeys.contains)) {
       value += similar ? -1 : 5;
     }
     for (final dimension in dimensions.entries) {
@@ -84,7 +88,10 @@ class _QueuePlan {
       }
     }
     if (anchorGenres.isNotEmpty &&
-        _Recommendations._genres(track).any(anchorGenres.contains)) {
+        _Recommendations._genres(
+          track,
+          canonical: true,
+        ).any(anchorGenres.contains)) {
       value += 2;
     }
     return value;
@@ -110,12 +117,11 @@ extension QueueRecommendations on PlaybackEngine {
     _tasteRefill?.cancel();
     // A mode toggle keeps this queue's recommendation context. Replacing
     // the queue or changing accounts discards it in _setQueuePlan.
-    final resume =
-        isDesktop && pref('playbackMode', 'PlaylistLoop') == 'AiRadio';
+    final resume = pref('playbackMode', 'PlaylistLoop') == 'AiRadio';
     _plan = resume
         ? _QueuePlan('AiRadio', home: source.home, goal: source.goal)
         : null;
-    _pausedRadioPlan = !resume && isDesktop ? source : null;
+    _pausedRadioPlan = resume ? null : source;
     _continuation = null;
     _radioRetryAfter = null;
     _queueDataChanged();
@@ -127,12 +133,13 @@ extension QueueRecommendations on PlaybackEngine {
 
   bool _filterUpcoming() {
     final at = _localIndex;
-    if (at < 0 || _mixing || !isDesktop) return false;
+    if (at < 0 || _mixing) return false;
+    final plan = _plan ?? _pausedRadioPlan;
     final previous = _entries.length;
     for (var i = previous - 1; i > at; i--) {
       final item = _entries[i];
       if (item.automatic &&
-          !(_plan?.allows(this, item.track) ??
+          !(plan?.allows(this, item.track) ??
               allowsRecommendation(item.track))) {
         _entries.removeAt(i);
       }
@@ -143,10 +150,7 @@ extension QueueRecommendations on PlaybackEngine {
   }
 
   void refreshQueueTaste() {
-    if (!isDesktop ||
-        _disposed ||
-        !_ready ||
-        _playbackOwner(accounts) != _playbackAccount) {
+    if (_disposed || !_ready || _playbackOwner(accounts) != _playbackAccount) {
       return;
     }
     _continuation = null;
@@ -184,8 +188,7 @@ extension QueueRecommendations on PlaybackEngine {
     }
     if (_continuation case final continuation?) return continuation;
     if (!force && _entries.length - _localIndex - 1 > 3) return Future.value();
-    if ((!force || !isDesktop) &&
-        _radioRetryAfter?.isAfter(DateTime.now()) == true) {
+    if (!force && _radioRetryAfter?.isAfter(DateTime.now()) == true) {
       return Future.value();
     }
     final generation = _generation;

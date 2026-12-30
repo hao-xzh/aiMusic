@@ -33,7 +33,32 @@ const selectionFields = <String, List<String>>{
   'languages': ['languages', 'language', 'vocalLanguage'],
   'moods': ['moods', 'mood', 'tags'],
   'scenes': ['scenes', 'scene', 'tags'],
+  'textures': ['textures', 'texture', 'tags'],
+  'quality_words': ['quality_words', 'qualityWords', 'tags'],
+  'vocal_types': ['vocal_types', 'vocalTypes', 'vocalType'],
+  'ref_styles': ['ref_styles', 'refStyles', 'styles', 'genre', 'genres'],
 };
+
+Json selectionStyle(Json args) =>
+    args['style'] is Json ? args['style'] as Json : const {};
+
+String? selectionEnergy(Track track) {
+  final energy = track.extra['energy'];
+  if (energy is String) {
+    final value = energy.trim().toLowerCase();
+    if (const {'low', 'mid_low', 'mid', 'mid_high', 'high'}.contains(value)) {
+      return value;
+    }
+  }
+  if (energy is num && energy >= 0 && energy <= 1) {
+    if (energy < .3) return 'low';
+    if (energy < .45) return 'mid_low';
+    if (energy <= .62) return 'mid';
+    if (energy < .8) return 'mid_high';
+    return 'high';
+  }
+  return null;
+}
 
 String selectionMetadataTerm(String value) {
   final normalized = selectionKey(value);
@@ -64,8 +89,67 @@ Set<String> selectionCatalogNames(Json args) {
       : const <String, dynamic>{};
   return [
     if (catalog['name'] is String) catalog['name'] as String,
-    ...selectionTerms(catalog['aliases']),
-  ].map(selectionKey).where((name) => name.isNotEmpty).toSet();
+    ...selectionCatalogAliases(catalog),
+  ].where(_catalogAliasIsSpecific).map(selectionKey).toSet();
+}
+
+List<String> selectionCatalogAliases(Json catalog) =>
+    selectionTerms(catalog['aliases']).where(_catalogAliasIsSpecific).toList();
+
+bool _catalogAliasIsSpecific(String name) {
+  const generic = {
+    'music',
+    'song',
+    'songs',
+    'album',
+    'soundtrack',
+    'ost',
+    'musical',
+    'movie',
+    'film',
+    'game',
+    'anime',
+    'original',
+    'motion',
+    'picture',
+    'score',
+    'cast',
+    'recording',
+    'broadway',
+    'deluxe',
+    'edition',
+    'version',
+    'series',
+    'a',
+    'an',
+    'the',
+  };
+  const genericCjk = {
+    '音乐',
+    '歌曲',
+    '专辑',
+    '原声',
+    '原声带',
+    '音乐剧',
+    '电影',
+    '影视',
+    '游戏',
+    '动漫',
+    '作品',
+    '系列',
+  };
+  final key = selectionKey(name);
+  if (key.isEmpty || genericCjk.contains(key)) return false;
+  final words = RegExp(
+    r'[a-z0-9]+',
+  ).allMatches(name.toLowerCase()).map((part) => part.group(0)!).toList();
+  if (words.isEmpty ||
+      RegExp(r'[^a-z0-9]', caseSensitive: false).hasMatch(key)) {
+    return true;
+  }
+  final distinctive = words.where((word) => !generic.contains(word)).length;
+  return distinctive > 0 &&
+      (words.length == 1 || words.length > 3 || distinctive > 1);
 }
 
 bool hasSelectionDimension(
@@ -96,15 +180,26 @@ bool excludedFromSelection(Track track, List<String> excludes) => excludes.any(
   ].any((text) => selectionKey(text).contains(term)),
 );
 
-List<String> selectionExcludes(Json args) => selectionTerms(
-  args['exclude_terms'],
-).map(selectionKey).where((term) => term.isNotEmpty).toList();
+List<String> selectionExcludes(Json args) => [
+  ...selectionTerms(args['exclude_terms']),
+  ...selectionTerms(selectionStyle(args)['avoid_tags']),
+].map(selectionKey).where((term) => term.isNotEmpty).toSet().toList();
 
-Map<String, Set<String>> selectionDimensions(Json args) => {
-  for (final key in selectionFields.keys)
-    if (selectionTerms(args[key]).isNotEmpty)
-      key: selectionTerms(args[key]).map(selectionMetadataTerm).toSet(),
-};
+Map<String, Set<String>> selectionDimensions(
+  Json args, {
+  bool includeStyle = true,
+}) {
+  final style = includeStyle ? selectionStyle(args) : const {};
+  final dimensions = <String, Set<String>>{};
+  for (final key in selectionFields.keys) {
+    final terms = [
+      ...selectionTerms(args[key]),
+      ...selectionTerms(style[key]),
+    ].map(selectionMetadataTerm).where((term) => term.isNotEmpty).toSet();
+    if (terms.isNotEmpty) dimensions[key] = terms;
+  }
+  return dimensions;
+}
 
 bool matchesStrictDimensions(
   Track track,

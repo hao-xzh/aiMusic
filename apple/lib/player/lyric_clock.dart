@@ -38,6 +38,8 @@ class DesktopLyricClock extends ChangeNotifier {
   int _revision = -1;
   bool _advancing = false;
 
+  int get lyricLineCount => _rows.length;
+
   // Synchronise only from already-loaded player and dock documents. Loading
   // lyrics, network requests and the media cache retain their existing owners.
   void sync() => _sync(null);

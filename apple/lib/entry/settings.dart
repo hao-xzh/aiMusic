@@ -303,12 +303,6 @@ class _SettingsState extends State<_Settings> {
               : (value) => _perform(() => app.setPref('personaId', value)),
         ),
       ),
-      _preferenceToggle(
-        '每日问候',
-        'aiNarration',
-        false,
-        subtitle: '每天首次打开时，Pipo 会在播放页打个招呼',
-      ),
       _preferenceToggle('隐藏 AI 助手悬浮球', 'hideAiPetOrb', true),
       if (phoneLayout(context))
         _preferenceToggle('隐藏状态栏', 'hideStatusBar', true),

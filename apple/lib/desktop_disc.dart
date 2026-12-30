@@ -432,6 +432,8 @@ class DiscFace extends StatelessWidget {
     this.resolution = gallerySize,
     this.flight,
     this.borrowPrint = false,
+    this.observeFrame,
+    this.observeError,
   });
   // Keep the shuttle on the same image-cache key as the departing face.
   static const gallerySize = 896;
@@ -441,6 +443,8 @@ class DiscFace extends StatelessWidget {
   final int resolution;
   final Animation<double>? flight;
   final bool borrowPrint;
+  final ImageFrameBuilder? observeFrame;
+  final ImageErrorListener? observeError;
 
   Widget _print({required List<Widget> layers}) {
     const grain = IgnorePointer(child: CustomPaint(painter: FilmGrain()));
@@ -475,19 +479,28 @@ class DiscFace extends StatelessWidget {
     int width, {
     VoidCallback? onReady,
     ImageFrameBuilder? pending,
+    ImageFrameBuilder? observeFrame,
+    ImageErrorListener? observeError,
   }) => Image(
     image: image,
     fit: BoxFit.cover,
     // A diverted flight may now belong to a different record.
     gaplessPlayback: pending == null,
     frameBuilder: onReady == null
-        ? pending
+        ? observeFrame == null
+              ? pending
+              : (context, child, frame, sync) {
+                  observeFrame(context, child, frame, sync);
+                  return pending?.call(context, child, frame, sync) ?? child;
+                }
         : (_, child, frame, _) {
             if (frame == 0) onReady();
             return child;
           },
-    errorBuilder: (_, _, _) =>
-        Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover),
+    errorBuilder: (_, error, stack) {
+      observeError?.call(error, stack);
+      return Image.asset(defaultCover, cacheWidth: width, fit: BoxFit.cover);
+    },
   );
 
   @override
@@ -505,6 +518,8 @@ class DiscFace extends StatelessWidget {
                       (flight != null || borrowPrint) && phoneLayout(context)
                       ? pendingPrint(track.cover, decodingWidth: resolution)
                       : null,
+                  observeFrame: observeFrame,
+                  observeError: observeError,
                 ),
             const DecoratedBox(
               decoration: BoxDecoration(

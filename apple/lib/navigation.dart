@@ -233,6 +233,11 @@ class _MiniDockState extends State<_MiniDock> {
   List<(int, int, String)> _lines = const [];
   (AppState, ValueNotifier<int>, String?, int)? _lyricSource;
   int _lyricRequest = 0;
+  bool _loadingLyrics = false, _lyricsFailed = false;
+  late final _lyricsObserver = PlaybackLyricsObserver(
+    fullPlayer: false,
+    read: _readPresentation,
+  );
   ValueNotifier<int>? _clock;
   final _subtitle = ValueNotifier<String>('');
   DesktopLyricClock? _timing;
@@ -301,6 +306,50 @@ class _MiniDockState extends State<_MiniDock> {
   void initState() {
     super.initState();
     update();
+    _lyricsObserver.attach();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _lyricsObserver.attach();
+  }
+
+  @override
+  void deactivate() {
+    _lyricsObserver.detach();
+    super.deactivate();
+  }
+
+  Json? _readPresentation() {
+    final track = app.current;
+    if (!_visible ||
+        track == null ||
+        _lyricSource != (app, app.clock, track.key, app.lyricVersion)) {
+      return null;
+    }
+    final artwork = widget.phone && track.cover.trim().isEmpty
+        ? app.artworkTrack
+        : null;
+    final shown = artwork != null && artwork.key == track.key ? artwork : track;
+    final lineCount = _loadingLyrics || _lyricsFailed
+        ? 0
+        : _timing?.lyricLineCount ?? _lines.length;
+    return {
+      'media_id': track.key,
+      'title': track.title,
+      'artist': track.artist,
+      'album': track.album,
+      'has_artwork_uri': shown.cover.trim().isNotEmpty,
+      'lyrics_status': _loadingLyrics
+          ? 'loading'
+          : _lyricsFailed
+          ? 'load_failed'
+          : lineCount == 0
+          ? 'no_lyrics_returned'
+          : 'loaded',
+      'lyrics_line_count': lineCount,
+    };
   }
 
   @override
@@ -334,6 +383,8 @@ class _MiniDockState extends State<_MiniDock> {
     _boundary?.cancel();
     _lyricSource = source;
     final request = ++_lyricRequest;
+    _loadingLyrics = track != null;
+    _lyricsFailed = false;
     _lines = const [];
     _subtitle.value = '';
     if (track != null) unawaited(_loadLyrics(owner, track, request));
@@ -356,8 +407,12 @@ class _MiniDockState extends State<_MiniDock> {
         _lines = dockLyricRows(json, duration);
         _advanceLine();
       }
+      _loadingLyrics = false;
     } on Exception {
       // While lyrics are unavailable the dock displays the artist.
+      if (!mounted || request != _lyricRequest) return;
+      _loadingLyrics = false;
+      _lyricsFailed = true;
     }
   }
 
@@ -415,7 +470,18 @@ class _MiniDockState extends State<_MiniDock> {
                           children: [
                             Hero(
                               tag: 'mini:${track.key}',
-                              child: Cover(track.cover, size: 40, radius: 7),
+                              child: ObservedPlaybackArtwork(
+                                surface: 'player_cover:mini',
+                                trackKey: track.key,
+                                source: track.cover,
+                                builder: (_, frame, error) => Cover(
+                                  track.cover,
+                                  size: 40,
+                                  radius: 7,
+                                  observeFrame: frame,
+                                  observeError: error,
+                                ),
+                              ),
                             ),
                             Expanded(
                               child: Padding(

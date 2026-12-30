@@ -705,3 +705,24 @@ Mac 的首页、资料库、搜索、音乐口味和设置共用左侧图标栏�
 | NSSpeechRecognitionUsageDescription | Runner/Info.plist。助手听写从 voice.dart 第 66、119 行调用 SpeechToText 初始化与识别，iOS 插件申请授权并发起 SFSpeechRecognizer 识别任务 | [语音识别](https://developer.apple.com/documentation/bundleresources/information-property-list/nsspeechrecognitionusagedescription) |
 
 歌单换封面从 browse/playlist_detail.dart 进入 PipoChannels.swift 的系统选择器，只取用户选中的文件。登录显示二维码供外部扫码。后台播放使用 audio 模式。公开封面查询没有访问设备的音乐资料库，已移除原有媒体库声明和授权通道。核对依据为 Apple 的[照片选择器](https://developer.apple.com/documentation/photokit/delivering-an-enhanced-privacy-experience-in-your-photos-app)与[媒体库声明](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapplemusicusagedescription)。
+
+## 2026-12-30 · Flutter 五端 Agent 与 Live
+
+- 对照原生 Android 的 Agent 预设、工具循环、选曲和通话意图路由，在 `apple/lib/assistant/` 对齐五种人格、任务计划、追加与纠正、按账号保存的待处理任务、回执查询和有界重试。新输入使未执行的旧操作失效，已发出的写操作保留真实结果。中断时结果未知的操作恢复后只读核对。原生 Android 工程没有修改，音频制作与分轨保持移除。
+- `tools.dart`、`catalog_tools.dart`、`library_actions.dart` 和 `apple/lib/engine/` 接入点名插播、批量移动、草稿校验、按意图续播、指定版本、歌单收藏和偏好。仅操作已支持的来源，写入受登录和歌单权限限制。一起听沿用房间确认。本机封面与歌词通过已挂载组件的加载结果提供观测，未挂载时不推断显示成功。
+- `surfaces.dart`、`main.dart` 和 `entry/settings.dart` 取消每日问候和开关、回复图标、工具底色，发送后按列表真实可见高度跟随末尾，手动浏览历史时暂停跟随。通话可缩回文字对话。
+- `voice.dart`、`live_models.dart` 和 `entry/ai_settings.dart` 仅发送必要的 Live 会话配置与工具委托规则。拨号不预填历史、画像和播放清单。用户开口或播放器切换时静默更新状态，真实委托交给聊天模型执行并回传结果。通话模型独立保存，使用当前 OpenAI 账号动态获取可用于现有 Live 协议的模型。列表获取失败时保留选择。
+- `apple/android/` 通过前台服务和 JobScheduler 接续已保存任务。系统拒绝后台运行时保留断点。iOS 沿用系统授予的后台时间，桌面端随应用进程执行。五端共享业务代码，后台运行时间受操作系统限制。
+- 手机播放页层级合入 `51836e7`。播放页或歌词页打开全屏队列、上滑预览、返回、反拖取消时，固定控制条在飞行的 CD 上层。保持原有手势与动画速度。
+- 静态检查通过 `dart analyze --fatal-infos lib` 和 `git diff --check`。未运行自动化测试、模拟器、真机或真实模型调用，未验证实际听感、通话识别、后台回收恢复和动效。
+
+手动复核路径
+
+1. 手机、平板和桌面打开对话，发「排五首适合夜跑的歌」，在选歌时追加「只要国语，当前这首不要切」。观察键盘收起后最新消息、工具展开和执行结果，再向上翻历史确认不会自动跳回。空输入点停止。
+2. 播放中分别发送「下一首放指定歌曲」和「下一首」，检查插入与切歌。指定多个已有曲目移动到当前曲后，核对顺序。询问当前曲、歌词与封面，核对播放器实况。
+3. 设置 → AI 配置 → OpenAI → GPT-Live 实时通话 → 刷新通话模型，选择后退出再进入，确认聊天模型未改变。拨号、闲聊、手动切歌再询问当前曲，委托排歌后改口，并在通话中切回文字输入。
+4. Android 在排歌时切后台后返回，确认任务接续与结束时的通知。手机播放页和歌词页分别点开全屏队列、上滑、反拖取消和返回，观察 CD 与底部控制条层级。
+
+Android 试用包
+
+- 本机从包含 `51836e7` 的 Flutter 工程构建 `0.4.34（84）`，包名 `app.pipo.flutter.preview`，仅 arm64-v8a，使用与 83 相同的本地测试签名。已核对最终包版本、签名、6 个动态库、服务声明、CRC、16 KB ZIP 对齐与归档文件一致性。APK 大小为 32,125,257 字节。APK 与对应符号位于本机 `release-apks/Pipo-Flutter-Xiaomi17Ultra-0.4.34-84-*`。本机构建不含 Apple 或 Windows 产物。

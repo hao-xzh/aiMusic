@@ -34,6 +34,7 @@ class _AssistantPageState extends State<AssistantPage>
   bool _away = false;
   bool _canCall = false;
   bool _hadLive = false;
+  bool _callMinimized = false;
   bool _presentingSetup = false;
 
   @override
@@ -108,6 +109,7 @@ class _AssistantPageState extends State<AssistantPage>
     final active = _owner.live.active;
     if (_hadLive == active) return;
     _hadLive = active;
+    _callMinimized = false;
     if (mounted) setState(() {});
     if (!active) _followLatest();
   }
@@ -171,19 +173,24 @@ class _AssistantPageState extends State<AssistantPage>
     if (!_follow) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_follow || !_scroll.hasClients) return;
-      final end = _scroll.position.maxScrollExtent;
       if (animate) {
         unawaited(
           _scroll.animateTo(
-            end,
+            _scroll.position.maxScrollExtent,
             duration: const Duration(milliseconds: 220),
             curve: flipCurve,
           ),
         );
-      } else if (_scroll.offset < end - 2) {
-        _scroll.jumpTo(end);
+      } else {
+        _pinLatest();
       }
     });
+  }
+
+  void _pinLatest() {
+    if (!_follow || !_scroll.hasClients) return;
+    final position = _scroll.position;
+    if (position.extentAfter > 2) position.jumpTo(position.maxScrollExtent);
   }
 
   void _browse() {
@@ -219,12 +226,11 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Future<void> _send() async {
-    if (_owner.pending) {
-      _owner.stop();
+    final draft = _input.text;
+    if (draft.trim().isEmpty) {
+      if (_owner.pending) await _owner.stop();
       return;
     }
-    final draft = _input.text;
-    if (draft.trim().isEmpty) return;
     final epoch = _inputEpoch;
     await _dictation.cancel();
     if (!mounted || epoch != _inputEpoch || _input.text != draft) return;
@@ -385,8 +391,14 @@ class _AssistantPageState extends State<AssistantPage>
       color: isDesktop || widget.phone ? DesktopPalette.background : _chatBg,
       child: SafeArea(
         bottom: !widget.phone,
-        child: call.active
-            ? _CallPanel(call: call, minimize: _close)
+        child: call.active && !_callMinimized
+            ? _CallPanel(
+                call: call,
+                minimize: () {
+                  setState(() => _callMinimized = true);
+                  _followLatest();
+                },
+              )
             : widget.phone
             ? LayoutBuilder(
                 builder: (context, box) =>
@@ -626,6 +638,12 @@ class _AssistantPageState extends State<AssistantPage>
             )
           : const SizedBox.expand();
     }
+    return LayoutBuilder(builder: (_, box) => _messageList(box.maxHeight));
+  }
+
+  Widget _messageList(double height) {
+    final desktop = isDesktop;
+    final turns = _owner.messages;
     final thinking = _owner.pending;
     return Stack(
       fit: StackFit.expand,
@@ -633,13 +651,10 @@ class _AssistantPageState extends State<AssistantPage>
         NotificationListener<Notification>(
           onNotification: (notice) {
             if (notice is ScrollNotification) return _movement(notice);
-            if (notice is ScrollMetricsNotification &&
-                notice.depth == 0 &&
-                widget.phone &&
-                phoneLandscape(context) &&
-                _follow &&
-                notice.metrics.extentAfter > 2) {
-              _followLatest();
+            if (notice is ScrollMetricsNotification && notice.depth == 0) {
+              // The dock and tabs return after the keyboard closes. Their
+              // final layout can be later than the message's first frame.
+              _pinLatest();
             }
             return false;
           },
@@ -663,40 +678,13 @@ class _AssistantPageState extends State<AssistantPage>
                       : _ToolLog(
                           steps: List.of(steps),
                           active: true,
+                          availableHeight: height,
                           onBrowse: _browse,
                           key: const ValueKey('active-tools'),
                         ),
                 );
               }
               final turn = turns[index];
-              Widget response() {
-                final content = Column(
-                  key: ObjectKey(turn),
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (turn.steps.isNotEmpty)
-                      _ToolLog(steps: turn.steps, onBrowse: _browse),
-                    if (turn.text.isNotEmpty) _ChatText(turn.text),
-                    ..._results(turn),
-                  ],
-                );
-                if (!widget.phone) return content;
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Padding(
-                      padding: EdgeInsets.only(right: 10, top: 3),
-                      child: Icon(
-                        Icons.auto_awesome_rounded,
-                        color: DesktopPalette.gold,
-                        size: 17,
-                      ),
-                    ),
-                    Expanded(child: content),
-                  ],
-                );
-              }
-
               return Padding(
                 padding: EdgeInsets.symmetric(
                   vertical: desktop || widget.phone ? 10 : 4,
@@ -724,7 +712,16 @@ class _AssistantPageState extends State<AssistantPage>
                           child: SelectableText(turn.text, style: _chatStyle),
                         ),
                       )
-                    : response(),
+                    : Column(
+                        key: ObjectKey(turn),
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (turn.steps.isNotEmpty)
+                            _ToolLog(steps: turn.steps, onBrowse: _browse),
+                          if (turn.text.isNotEmpty) _ChatText(turn.text),
+                          ..._results(turn),
+                        ],
+                      ),
               );
             },
           ),
@@ -799,8 +796,9 @@ class _AssistantPageState extends State<AssistantPage>
   Widget _composer() => ListenableBuilder(
     listenable: _composerChanges,
     builder: (context, _) {
-      final canSend =
-          !_owner.starting && (_owner.pending || _input.text.trim().isNotEmpty);
+      final hasDraft = _input.text.trim().isNotEmpty;
+      final stopping = _owner.pending && !hasDraft;
+      final canSend = !_owner.starting && (hasDraft || stopping);
       final listening = _dictation.busy;
       final inputHint = _owner.messages.isEmpty ? '想听什么，直接告诉我' : '输入消息…';
       final desktop = isDesktop;
@@ -808,7 +806,16 @@ class _AssistantPageState extends State<AssistantPage>
       final micColor = widget.phone
           ? DesktopPalette.paper
           : const Color(0xbff2f3f6);
-      final voice = _canCall && !listening
+      final voice = _owner.live.active
+          ? IconButton(
+              tooltip: '返回语音通话',
+              icon: Icon(Icons.call_rounded, color: micColor, size: 21),
+              onPressed: () {
+                _focus.unfocus();
+                setState(() => _callMinimized = false);
+              },
+            )
+          : _canCall && !listening
           ? PopupMenuButton<String>(
               tooltip: '语音输入',
               clipBehavior: widget.phone ? Clip.antiAlias : Clip.none,
@@ -847,7 +854,9 @@ class _AssistantPageState extends State<AssistantPage>
           maxLines: desktop ? 5 : 1,
           onChanged: (_) => unawaited(_dictation.cancel()),
           onSubmitted: (_) {
-            if (!_owner.pending && canSend) unawaited(_send());
+            if (!_owner.starting && _input.text.trim().isNotEmpty) {
+              unawaited(_send());
+            }
           },
           decoration: InputDecoration(
             hintText: inputHint,
@@ -862,7 +871,7 @@ class _AssistantPageState extends State<AssistantPage>
       final send = SizedBox.square(
         dimension: 44,
         child: IconButton(
-          tooltip: _owner.pending ? '停止当前任务' : '发送',
+          tooltip: stopping ? '停止当前任务' : '发送',
           onPressed: canSend ? _send : null,
           icon: DecoratedBox(
             decoration: BoxDecoration(
@@ -872,11 +881,9 @@ class _AssistantPageState extends State<AssistantPage>
             child: SizedBox.square(
               dimension: 32,
               child: Icon(
-                _owner.pending
-                    ? Icons.stop_rounded
-                    : Icons.arrow_upward_rounded,
+                stopping ? Icons.stop_rounded : Icons.arrow_upward_rounded,
                 color: canSend ? _actionInk : const Color(0x61f2f3f6),
-                size: _owner.pending ? 21 : 18,
+                size: stopping ? 21 : 18,
               ),
             ),
           ),
@@ -945,12 +952,14 @@ class _ToolLog extends StatefulWidget {
     required this.steps,
     required this.onBrowse,
     this.active = false,
+    this.availableHeight,
     super.key,
   });
 
   final List<_Step> steps;
   final VoidCallback onBrowse;
   final bool active;
+  final double? availableHeight;
 
   @override
   State<_ToolLog> createState() => _ToolLogState();
@@ -961,8 +970,9 @@ class _ToolLogState extends State<_ToolLog> {
 
   @override
   Widget build(BuildContext context) {
-    final expanded = _expanded ?? widget.active;
-    final desktop = isDesktop;
+    // Reserve space for the latest bubble and the log header in short windows.
+    final available = widget.availableHeight ?? double.infinity;
+    final expanded = _expanded ?? (widget.active && available >= 166);
     final failed = widget.steps.where((step) => step.failed).length;
     final status = widget.active
         ? '执行中'
@@ -1021,17 +1031,16 @@ class _ToolLogState extends State<_ToolLog> {
               ? const SizedBox(width: double.infinity)
               : ConstrainedBox(
                   constraints: BoxConstraints(
-                    maxHeight: (MediaQuery.sizeOf(context).height * .42).clamp(
-                      56,
-                      300,
+                    maxHeight: math.min(
+                      (MediaQuery.sizeOf(context).height * .42).clamp(
+                        56.0,
+                        300.0,
+                      ),
+                      math.max(40.0, available - 126),
                     ),
                   ),
                   child: Material(
-                    type: desktop
-                        ? MaterialType.transparency
-                        : MaterialType.canvas,
-                    color: desktop ? null : const Color(0xff1a202b),
-                    borderRadius: desktop ? null : BorderRadius.circular(12),
+                    type: MaterialType.transparency,
                     child: ListView.separated(
                       shrinkWrap: true,
                       primary: false,
@@ -1954,47 +1963,21 @@ class _LiquidPainter extends CustomPainter {
       old.phase != phase || old.energy != energy || old.waveform != waveform;
 }
 
-class AssistantCaption extends StatefulWidget {
+class AssistantCaption extends StatelessWidget {
   const AssistantCaption(this.app, {super.key});
 
   final Pipo app;
 
   @override
-  State<AssistantCaption> createState() => _AssistantCaptionState();
-}
-
-class _AssistantCaptionState extends State<AssistantCaption> {
-  late final _owner = _assistant(widget.app);
-  bool _narrating = false;
-
-  @override
-  void initState() {
-    super.initState();
-    widget.app.addListener(_preferencesChanged);
-    _preferencesChanged();
-  }
-
-  void _preferencesChanged() {
-    final next = widget.app.pref('aiNarration', false);
-    if (next && !_narrating) unawaited(_owner.greet());
-    _narrating = next;
-  }
-
-  @override
-  void dispose() {
-    widget.app.removeListener(_preferencesChanged);
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final hidden = widget.app.pref('hideAiPetOrb', true);
+    final owner = _assistant(app);
+    final hidden = app.pref('hideAiPetOrb', true);
     return IgnorePointer(
       child: ListenableBuilder(
-        listenable: Listenable.merge([_owner.caption, _owner.live]),
+        listenable: Listenable.merge([owner.caption, owner.live]),
         builder: (context, _) {
-          final text = hidden && !_owner.live.active
-              ? _owner.caption.value
+          final text = hidden && !owner.live.active
+              ? owner.caption.value
               : null;
           return AnimatedSwitcher(
             duration: const Duration(milliseconds: 260),
@@ -2020,32 +2003,20 @@ class _AssistantCaptionState extends State<AssistantCaption> {
                         borderRadius: BorderRadius.circular(22),
                       ),
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(8, 9, 14, 9),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ClipOval(
-                              child: SvgPicture.asset(
-                                'assets/pipo_vinyl_icon.svg',
-                                width: 20,
-                                height: 20,
-                              ),
-                            ),
-                            const SizedBox(width: 9),
-                            Flexible(
-                              child: Text(
-                                text,
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  height: 18 / 13,
-                                  color: _chatInk,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ],
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        child: Text(
+                          text,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            height: 18 / 13,
+                            color: _chatInk,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
                     ),

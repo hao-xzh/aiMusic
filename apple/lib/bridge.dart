@@ -53,7 +53,41 @@ class Bridge {
 }
 
 class BridgeException implements Exception {
-  const BridgeException(this.code);
+  const BridgeException(this.code, {this.retryAfterMs = 0});
+
+  // Only a bounded error category and delay may leave the bridge isolate.
+  factory BridgeException._model(String error) {
+    final raw = error.toLowerCase();
+    if (raw.contains('native_web_search_unavailable')) {
+      return const BridgeException('web_search_unavailable');
+    }
+    if (raw.contains('context_length_exceeded') ||
+        raw.contains('context_window_exceeded')) {
+      return const BridgeException('context_full');
+    }
+    final status = RegExp(r'\bhttp\s+([45]\d\d)\b').firstMatch(raw)?[1];
+    if (status != null) {
+      if (status.startsWith('5') ||
+          const {'408', '425', '429'}.contains(status)) {
+        final delay = RegExp(
+          r'\bretry_after_ms=(\d{1,8})\b',
+        ).firstMatch(raw)?[1];
+        return BridgeException(
+          'model_busy',
+          retryAfterMs: (int.tryParse(delay ?? '') ?? 0).clamp(0, 60000),
+        );
+      }
+      return const BridgeException('native_failure');
+    }
+    if (RegExp(
+      r'\b(transport_\w+|response_json_\w+|timeout|timed out|network)\b|流式响应在完成前中断|读取响应体失败|响应解析失败|sse事件格式错误',
+    ).hasMatch(raw)) {
+      return const BridgeException('model_transport');
+    }
+    return const BridgeException('native_failure');
+  }
+
+  final int retryAfterMs;
 
   final String code;
 
@@ -145,6 +179,9 @@ dynamic _invokeAndDecode(String command, String payload) {
       // Keep raw payloads inside the worker and expose only controlled errors.
       final error = value['error'];
       if (error is String && error.trim().isNotEmpty) {
+        if (command == 'ai_chat_tools' && value['_pipoAiRequest'] is Map) {
+          throw BridgeException._model(error);
+        }
         throw const BridgeException('native_failure');
       }
       if (value['_pipoAiRequest'] is Map<String, dynamic>) {

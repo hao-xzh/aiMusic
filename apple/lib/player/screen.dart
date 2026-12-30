@@ -47,6 +47,12 @@ class _PlayerPageState extends State<PlayerPage>
   String? _lyricTrackKey, _sampledSource, _menuTrackKey;
   int? _lyricVersion;
   int _lyricRequest = 0;
+  int _lyricLineCount = 0;
+  bool _lyricsFailed = false;
+  late final _lyricsObserver = PlaybackLyricsObserver(
+    fullPlayer: true,
+    read: _readPresentation,
+  );
   List<_Lyric> _lyrics = const [];
   ImageStream? _stream;
   ImageStreamListener? _imageListener;
@@ -95,6 +101,40 @@ class _PlayerPageState extends State<PlayerPage>
   void initState() {
     super.initState();
     _updateLyrics();
+    _lyricsObserver.attach();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _lyricsObserver.attach();
+  }
+
+  @override
+  void deactivate() {
+    _lyricsObserver.detach();
+    super.deactivate();
+  }
+
+  Json? _readPresentation() {
+    final track = _app.current;
+    if (track == null || track.key != _lyricTrackKey) return null;
+    final loading = _loadingLyrics || _lyricVersion != _app.lyricVersion;
+    return {
+      'media_id': track.key,
+      'title': track.title,
+      'artist': track.artist,
+      'album': track.album,
+      'has_artwork_uri': _app.artworkTrack?.cover.trim().isNotEmpty ?? false,
+      'lyrics_status': loading
+          ? 'loading'
+          : _lyricsFailed
+          ? 'load_failed'
+          : _lyricLineCount == 0
+          ? 'no_lyrics_returned'
+          : 'loaded',
+      'lyrics_line_count': loading ? 0 : _lyricLineCount,
+    };
   }
 
   void _startPlayerMode() {
@@ -160,6 +200,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   Future<void> _fetchLyrics(Track track, Pipo app, int request) async {
     var updated = const <_Lyric>[];
+    var failed = false;
     try {
       final payload = await app.lyrics(track);
       if (!mounted || app != _app || _lyricRequest != request) return;
@@ -167,10 +208,13 @@ class _PlayerPageState extends State<PlayerPage>
       updated = _readLyrics(payload, duration);
     } on Exception {
       // The lyric viewport shows its existing empty state for unavailable lyrics.
+      failed = true;
     }
     if (!mounted || app != _app || _lyricRequest != request) return;
     setState(() {
       _lyrics = updated;
+      _lyricLineCount = updated.where((line) => !line.interlude).length;
+      _lyricsFailed = failed;
       _loadingLyrics = false;
     });
   }

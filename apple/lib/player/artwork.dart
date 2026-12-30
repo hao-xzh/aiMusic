@@ -384,18 +384,42 @@ class _PlayerPicture extends StatelessWidget {
   static Widget cover(
     BuildContext context,
     String source,
-    ImageProvider image,
-  ) => Image(
-    key: ValueKey(source),
-    excludeFromSemantics: true,
-    image: image,
-    fit: BoxFit.cover,
-    frameBuilder: phoneLayout(context) ? DiscFace.pendingPrint(source) : null,
-    errorBuilder: (_, _, _) => Image.asset(defaultCover, fit: BoxFit.cover),
-  );
+    ImageProvider image, {
+    ImageFrameBuilder? observeFrame,
+    ImageErrorListener? observeError,
+  }) {
+    final pending = phoneLayout(context) ? DiscFace.pendingPrint(source) : null;
+    return Image(
+      key: ValueKey(source),
+      excludeFromSemantics: true,
+      image: image,
+      fit: BoxFit.cover,
+      frameBuilder: observeFrame == null
+          ? pending
+          : (context, child, frame, sync) {
+              observeFrame(context, child, frame, sync);
+              return pending?.call(context, child, frame, sync) ?? child;
+            },
+      errorBuilder: (_, error, stack) {
+        observeError?.call(error, stack);
+        return Image.asset(defaultCover, fit: BoxFit.cover);
+      },
+    );
+  }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ObservedPlaybackArtwork(
+    surface: 'player_cover:full',
+    trackKey: track?.key,
+    source: track?.cover ?? '',
+    builder: _picture,
+  );
+
+  Widget _picture(
+    BuildContext context,
+    ImageFrameBuilder observeFrame,
+    ImageErrorListener observeError,
+  ) {
     final source = track?.cover ?? '';
     final zoom = horizontal ? 1.0 : 1.025;
     final motionUrl = motion ? track?.extra['motionArtworkUrl'] : null;
@@ -434,7 +458,13 @@ class _PlayerPicture extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [...previous, ?current],
               ),
-              child: cover(context, source, coverProvider(source)),
+              child: cover(
+                context,
+                source,
+                coverProvider(source),
+                observeFrame: observeFrame,
+                observeError: observeError,
+              ),
             ),
           ),
         if (motionUrl is String && Uri.tryParse(motionUrl)?.scheme == 'https')
