@@ -668,7 +668,10 @@ class _QueueShelfState extends State<_QueueShelf>
               (wideQueue
                   ? const EdgeInsets.symmetric(horizontal: 14)
                   : EdgeInsets.zero)
-        : const EdgeInsets.only(top: desktopTitleInset, bottom: 10);
+        : (isPadDevice
+                  ? MediaQuery.paddingOf(context).copyWith(bottom: 0)
+                  : EdgeInsets.zero) +
+              const EdgeInsets.only(top: desktopTitleInset, bottom: 10);
     final motion = full ? _catalogueMotion : null;
     final locked = _selecting || _transitioning;
     Widget reveal(Widget child, double start, double end) {

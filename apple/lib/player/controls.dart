@@ -428,6 +428,7 @@ class _PlayerButtonState extends State<_PlayerButton> {
     return DesktopHint(
       message: widget.label,
       excludeFromSemantics: true,
+      visibleUnderRoute: _sharedTransportVisible,
       child: Semantics(
         label: widget.label,
         button: true,

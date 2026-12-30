@@ -438,8 +438,12 @@ class _ElasticProgressState extends State<_ElasticProgress>
                   ),
               ],
             );
-            return widget.aboveQueue && (hint != null || top < 0)
-                ? _PhoneQueuePaint(child: strand)
+            // The moving transport already carries the entire strand above
+            // the shuttle. Only lift it separately over a settled catalogue.
+            return widget.aboveQueue &&
+                    (hint != null || top < 0) &&
+                    Visibility.of(context)
+                ? _QueuePaint(child: strand)
                 : strand;
           },
         ),

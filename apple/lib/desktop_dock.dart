@@ -62,6 +62,9 @@ class DesktopGlass extends StatelessWidget {
         .tone;
     final rail = _edge == _GlassEdge.rail;
     final floating = _edge == _GlassEdge.dock;
+    if (floating && isPadDevice) {
+      _queueTransition(context)?.registerTabletDock(context);
+    }
     final playback = floating || _edge == _GlassEdge.transport;
     const corner = Radius.circular(19);
     final radius = switch (_edge) {

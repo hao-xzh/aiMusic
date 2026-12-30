@@ -4,56 +4,6 @@ part of '../player.dart';
 const _phoneFocusedArc = .127;
 const _portraitPanelCorners = BorderRadius.vertical(top: Radius.circular(26));
 const _landscapePanelCorners = BorderRadius.vertical(top: Radius.circular(22));
-const _phoneQueueReveal = Interval(.04, .76, curve: Curves.easeInOut);
-
-// Only the solid part of the full catalogue hides the lyric viewport. The
-// disc, shared glass transport and translucent popups keep their own clocks.
-class _QueueLyricCover extends StatefulWidget {
-  const _QueueLyricCover({required this.motion, required this.child});
-  final Animation<double>? motion;
-  final Widget child;
-
-  @override
-  State<_QueueLyricCover> createState() => _QueueLyricCoverState();
-}
-
-class _QueueLyricCoverState extends State<_QueueLyricCover> {
-  bool get _opaque => (widget.motion?.value ?? 0) >= _phoneQueueReveal.end;
-  late bool _covered;
-
-  @override
-  void initState() {
-    super.initState();
-    _covered = _opaque;
-    widget.motion?.addListener(_changed);
-  }
-
-  @override
-  void didUpdateWidget(_QueueLyricCover oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.motion == widget.motion) return;
-    oldWidget.motion?.removeListener(_changed);
-    _covered = _opaque;
-    widget.motion?.addListener(_changed);
-  }
-
-  void _changed() {
-    final next = _opaque;
-    if (_covered != next) setState(() => _covered = next);
-  }
-
-  @override
-  void dispose() {
-    widget.motion?.removeListener(_changed);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => Visibility.maintain(
-    visible: !_covered,
-    child: TickerMode(enabled: !_covered, child: widget.child),
-  );
-}
 
 bool _hasPhoneTranslation(_Lyric line) =>
     line.translation.isNotEmpty ||
@@ -115,7 +65,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
         !assistantActive(app);
     bool inQueue() =>
         app.page == PageId.queue ||
-        (transition.phoneCatalogue != null &&
+        (transition.playerCatalogue != null &&
             (_coveringRoute?.isAnimating ?? false));
     final title = playlistQueueTitles[app.queue] ?? app.current?.album ?? '';
     final header = Padding(
@@ -252,8 +202,7 @@ extension _PhonePlayerLayout on _PlayerPageState {
                         return Positioned.fromRect(
                           rect: discFrame(visible),
                           child: _phoneDiscVisibility(
-                            hidden:
-                                (!wide && preview) || _menuTrackKey == art.key,
+                            hidden: preview || _menuTrackKey == art.key,
                             child: Semantics(
                               label: wide
                                   ? art.title
@@ -273,8 +222,6 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                   track: art,
                                   tag: _discTag(art),
                                   visible: visible,
-                                  underTransportOnly:
-                                      wide && (preview || inQueue()),
                                   playing: app.playing,
                                   active:
                                       animateArt &&
@@ -313,44 +260,29 @@ extension _PhonePlayerLayout on _PlayerPageState {
         ),
       ],
     );
-    // During a pop app.page already points at the player. Hold the foreground
-    // until its covering route finishes, including an interrupted back drag.
-    final queueFlight = inQueue() && (_coveringRoute?.isAnimating ?? false);
-    final controls = CompositedTransformTarget(
-      link: transition.phoneTransport,
-      child: ValueListenableBuilder(
-        valueListenable: transition.previewMotion,
-        builder: (_, preview, child) => _PhoneTransportPlane(
-          aboveFlight: preview != null || queueFlight,
-          child: child!,
-        ),
-        child: _TransportEntrance(
-          route: route,
-          moving: transition._moving,
-          child: _PhoneTransport(
-            app: app,
-            focused: focused,
-            liftSeek: queue && !queueFlight,
-            lyrics: _loadingLyrics ? null : _lyrics,
-            onMore: (track) {
-              if (queue) {
-                transition.phoneCatalogue?._playingActions(track);
-              } else {
-                _discActions(track);
-              }
-            },
-            onLyrics: queue && !wide
-                ? () => transition.phoneCatalogue?._returnToLyrics(!_immersive)
-                : toggleFocus,
-            onQueue: () {
-              if (queue) {
-                transition.phoneCatalogue?._returnToPlayer();
-              } else {
-                app.go(PageId.queue);
-              }
-            },
-          ),
-        ),
+    final controls = _layeredTransport(
+      transition,
+      child: _PhoneTransport(
+        app: app,
+        focused: focused,
+        lyrics: _loadingLyrics ? null : _lyrics,
+        onMore: (track) {
+          if (queue) {
+            transition.playerCatalogue?._playingActions(track);
+          } else {
+            _discActions(track);
+          }
+        },
+        onLyrics: queue && !wide
+            ? () => transition.playerCatalogue?._returnToLyrics(!_immersive)
+            : toggleFocus,
+        onQueue: () {
+          if (queue) {
+            transition.playerCatalogue?._returnToPlayer();
+          } else {
+            app.go(PageId.queue);
+          }
+        },
       ),
     );
     final player = Stack(
@@ -396,53 +328,6 @@ extension _PhonePlayerLayout on _PlayerPageState {
           !reduce &&
           app.playing &&
           (art != null || _lyrics.isNotEmpty),
-    );
-  }
-}
-
-// Reserve the final panel height immediately. Hero therefore measures its
-// real landing slot before the slide starts, even when the lyric loads late.
-class _TransportEntrance extends StatusTransitionWidget {
-  const _TransportEntrance({
-    required Animation<double> route,
-    required this.moving,
-    required this.child,
-  }) : super(animation: route);
-  final ValueListenable<String?> moving;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) return child;
-    // The panel needs the landing status, not every step of the CD flight.
-    // Its own tween still runs at the display's full refresh rate.
-    return ValueListenableBuilder(
-      valueListenable: moving,
-      child: child,
-      builder: (_, source, content) {
-        final landed = animation.isCompleted && source == null;
-        return TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0, end: landed ? 1 : 0),
-          duration: Duration(milliseconds: landed ? 400 : 240),
-          curve: filmEase,
-          child: content,
-          builder: (_, value, panel) => IgnorePointer(
-            ignoring: !landed || value < .96,
-            child: ExcludeSemantics(
-              excluding: !landed || value < .96,
-              child: FractionalTranslation(
-                translation: Offset(0, 1 - value),
-                // Keep the landing geometry while the panel is fully below
-                // the window. Resume the glass and clock on its first pixel.
-                child: Visibility.maintain(
-                  visible: value > 0,
-                  child: TickerMode(enabled: value > 0, child: panel!),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }
@@ -520,7 +405,6 @@ class _PhoneTransport extends StatelessWidget {
     required this.onMore,
     required this.onQueue,
     required this.focused,
-    required this.liftSeek,
     required this.lyrics,
   });
 
@@ -528,7 +412,7 @@ class _PhoneTransport extends StatelessWidget {
   final ValueChanged<Track> onMore;
   final VoidCallback? onLyrics;
   final VoidCallback onQueue;
-  final bool focused, liftSeek;
+  final bool focused;
   final List<_Lyric>? lyrics;
 
   Future<void> _favorite(Track track) async {
@@ -664,8 +548,7 @@ class _PhoneTransport extends StatelessWidget {
         key: ValueKey((track?.key, app.clock)),
         app: app,
         color: ink,
-        // While the whole transport is in front, the spring travels with it.
-        aboveQueue: liftSeek,
+        aboveQueue: queue,
         lyricAt: timing.lyricAt,
       ),
     );
@@ -799,20 +682,6 @@ class _PhoneTransport extends StatelessWidget {
   }
 }
 
-// Retain only the stationary under-glass strip when the queue covers the
-// player. The moving disc has its own layer and never inherits this mask.
-class _UnderPhoneTransport extends CustomClipper<Rect> {
-  const _UnderPhoneTransport(this.visible);
-  final double visible;
-
-  @override
-  Rect getClip(Size size) =>
-      Rect.fromLTRB(0, visible * size.height, size.width, size.height);
-
-  @override
-  bool shouldReclip(_UnderPhoneTransport old) => visible != old.visible;
-}
-
 // Keep the rack clear of the live controls underneath the queue.
 class _AbovePhoneTransport extends CustomClipper<Path> {
   const _AbovePhoneTransport(this.panel, this.corners);
@@ -830,100 +699,9 @@ class _AbovePhoneTransport extends CustomClipper<Path> {
       panel != old.panel || corners != old.corners;
 }
 
-// The route Hero and the drag preview both paint in the inner Navigator's
-// overlay. Keep a single live transport in the player's layout and hit tree.
-// Only its composited paint moves above the flight, so the glass still samples
-// the moving rim and the initiating drag never changes gesture recognizers.
-class _PhoneTransportPlane extends StatefulWidget {
-  const _PhoneTransportPlane({required this.aboveFlight, required this.child});
-  final bool aboveFlight;
-  final Widget child;
-
-  @override
-  State<_PhoneTransportPlane> createState() => _PhoneTransportPlaneState();
-}
-
-class _PhoneTransportPlaneState extends State<_PhoneTransportPlane> {
-  final _panel = GlobalKey();
-
-  @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.passthrough,
-    clipBehavior: Clip.none,
-    children: [
-      Visibility.maintain(
-        visible: !widget.aboveFlight,
-        child: RepaintBoundary(key: _panel, child: widget.child),
-      ),
-      if (widget.aboveFlight)
-        Positioned.fill(
-          child: _PhoneQueuePaint(child: _TransportPaint(_panel)),
-        ),
-    ],
-  );
-}
-
-class _TransportPaint extends LeafRenderObjectWidget {
-  const _TransportPaint(this.panel);
-  final GlobalKey panel;
-
-  @override
-  RenderBox createRenderObject(BuildContext context) =>
-      _RenderTransportPaint(panel);
-}
-
-class _RenderTransportPaint extends RenderBox {
-  _RenderTransportPaint(this.panel);
-  final GlobalKey panel;
-
-  @override
-  bool get alwaysNeedsCompositing => true;
-
-  @override
-  bool get sizedByParent => true;
-
-  @override
-  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    final layer = panel.currentContext?.findRenderObject();
-    if (layer is RenderBox && layer.attached && layer.hasSize) {
-      context.paintChild(layer, offset);
-    }
-  }
-}
-
-// The same root overlay also keeps the elastic seek preview above the rack.
-class _PhoneQueuePaint extends StatefulWidget {
-  const _PhoneQueuePaint({required this.child});
-  final Widget child;
-
-  @override
-  State<_PhoneQueuePaint> createState() => _PhoneQueuePaintState();
-}
-
-class _PhoneQueuePaintState extends State<_PhoneQueuePaint> {
-  final _portal = OverlayPortalController()..show();
-
-  @override
-  Widget build(BuildContext context) => OverlayPortal.overlayChildLayoutBuilder(
-    controller: _portal,
-    overlayLocation: OverlayChildLocation.rootOverlay,
-    overlayChildBuilder: (_, info) => Positioned.fromRect(
-      rect: MatrixUtils.transformRect(
-        info.childPaintTransform,
-        Offset.zero & info.childSize,
-      ),
-      child: IgnorePointer(child: widget.child),
-    ),
-    child: const SizedBox.expand(),
-  );
-}
-
 extension _PhoneQueueLayout on _QueuePageState {
   Widget _aboveTransport(BoxConstraints box, Widget catalogue) {
-    final panel = _phoneHost!.phoneTransport.leaderSize;
+    final panel = _playerHost!.transportLink.leaderSize;
     if (panel == null) return catalogue;
     final wide = phoneLandscape(context);
     // A change of the system bars can resize the controls without rotating.
@@ -932,23 +710,12 @@ extension _PhoneQueueLayout on _QueuePageState {
     return ClipPath(
       clipper: _AbovePhoneTransport(
         origin & panel,
-        // In landscape the room and CD already paint behind the glass.
-        // Stop the queue cover at the seam so it cannot fill those corners.
-        wide ? BorderRadius.zero : _portraitPanelCorners,
+        wide ? _landscapePanelCorners : _portraitPanelCorners,
       ),
       child: Padding(
         padding: EdgeInsets.only(bottom: panel.height),
         child: catalogue,
       ),
-    );
-  }
-
-  void _returnToLyrics(bool focused) {
-    final app = widget.app;
-    if (app.page != PageId.queue) return;
-    if (_list) _showList(false);
-    _playerShelf.currentState?._collapseToPlayer(
-      onCentered: () => _phoneHost?._openPhonePlayer(app, lyrics: focused),
     );
   }
 
@@ -965,7 +732,7 @@ extension _PhoneQueueLayout on _QueuePageState {
   }
 
   Rect _phoneDockFrame(Size size) {
-    final anchor = _queueTransition(context)!.phoneDock;
+    final anchor = _queueTransition(context)!.dockBounds;
     if (anchor != null &&
         anchor.top > 0 &&
         anchor.right <= size.width &&
@@ -989,7 +756,7 @@ extension _PhoneQueueLayout on _QueuePageState {
     _QueueList list,
     Animation<double> motion,
   ) {
-    final opacity = motion.drive(CurveTween(curve: _phoneQueueReveal));
+    final opacity = motion.drive(CurveTween(curve: _queueReveal));
     return LayoutBuilder(
       builder: (context, space) => FadeTransition(
         opacity: opacity,
@@ -1007,7 +774,7 @@ extension _PhoneQueueLayout on _QueuePageState {
   Widget _phoneQueueLayer(BoxConstraints box, Widget catalogue) {
     final panel = _aboveTransport(box, catalogue);
     final current = widget.app.artworkTrack;
-    final transfer = _phoneHost!;
+    final transfer = _playerHost!;
     final start = transfer.previewStart;
     final motion = widget.lift;
     if (motion == null ||
@@ -1018,7 +785,7 @@ extension _PhoneQueueLayout on _QueuePageState {
     }
     // Only the catalogue is cut around the controls. Project the shuttle
     // above that mask using the very same padded rack dimensions.
-    final height = transfer.phoneTransport.leaderSize?.height ?? 0.0;
+    final height = transfer.transportLink.leaderSize?.height ?? 0.0;
     final size = box.deflate(EdgeInsets.only(bottom: height)).biggest;
     final inset = _phoneRackInsets(context, size, full: true);
     final target = DiscFan.focusBounds(
@@ -1264,7 +1031,7 @@ class _QueueHandleState extends State<_QueueHandle>
       _host = _queueTransition(context);
       _startViewport = _host?._viewport;
       if (widget.dock case final view?) _host?.captureDock(view);
-      final dock = _host?.phoneDock;
+      final dock = _host?.dockBounds;
       _travel = _source == PageId.player || dock == null
           ? MediaQuery.sizeOf(context).height
           : _phonePopupHeight(context, dock);

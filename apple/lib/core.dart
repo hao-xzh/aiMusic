@@ -152,6 +152,10 @@ PhoneViewport phoneViewportOf(BuildContext context) =>
 // Settings builders and navigation policy also run outside the widget tree.
 // Use the same display breakpoint as the app's single root view.
 bool get isPhoneDevice => _isPhone(ui.PlatformDispatcher.instance.implicitView);
+// The iPad player uses the desktop layout, including in a narrow split view.
+// Host capabilities (audio, windows and system APIs) still use isDesktop.
+bool get isPadDevice => Platform.isIOS && !isPhoneDevice;
+bool get usesDesktopLayout => isDesktop || isPadDevice;
 bool get sharedDesktopStyle => isDesktop || isPhoneDevice;
 
 // A system sheet can take input focus without hiding the phone window.

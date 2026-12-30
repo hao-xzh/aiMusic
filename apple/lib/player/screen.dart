@@ -387,7 +387,14 @@ class _PlayerPageState extends State<PlayerPage>
             );
           }
           if (_macPlayer) {
-            _reportListeningVisibility(false);
+            _reportListeningVisibility(
+              isPadDevice &&
+                  currentRoute &&
+                  _hdrRouteReady &&
+                  width < 680 &&
+                  width <= height &&
+                  !_immersive,
+            );
             return PopScope<void>(
               canPop: !_immersive,
               onPopInvokedWithResult: (didPop, _) {
@@ -458,9 +465,12 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  List<Widget> _assistantDecorations(double coverEnd) => [
+  List<Widget> _assistantDecorations(
+    double coverEnd, {
+    double? captionBottom,
+  }) => [
     Positioned(
-      bottom: MediaQuery.paddingOf(context).bottom + 32,
+      bottom: captionBottom ?? MediaQuery.paddingOf(context).bottom + 32,
       left: 24,
       right: 24,
       child: Center(child: AssistantCaption(_app)),
@@ -911,9 +921,18 @@ class _PlayerPageState extends State<PlayerPage>
 
   Widget _queueButton(Color color, {bool horizontal = false}) => _PlayerButton(
     _macPlayer && _app.page == PageId.queue ? '收起播放队列' : '播放队列',
-    () => _macPlayer && _app.page == PageId.queue
-        ? _app.back()
-        : _app.go(PageId.queue),
+    () {
+      if (!_macPlayer || _app.page != PageId.queue) {
+        _app.go(PageId.queue);
+        return;
+      }
+      final catalogue = _queueTransition(context)?.playerCatalogue;
+      if (catalogue == null) {
+        _app.back();
+      } else {
+        catalogue._returnToPlayer();
+      }
+    },
     selected: _macPlayer && _app.page == PageId.queue,
     color: color,
     glyph: horizontal ? null : _Glyph.queue,
@@ -1037,6 +1056,7 @@ class _TrackTitle extends StatelessWidget {
     return DesktopHint(
       message: subtitle.isEmpty ? title : '$title\n$subtitle',
       excludeFromSemantics: true,
+      visibleUnderRoute: _sharedTransportVisible,
       child: metadata,
     );
   }

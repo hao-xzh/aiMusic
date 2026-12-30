@@ -57,4 +57,4 @@ part 'player/screen.dart';
 part 'player/shelf.dart';
 part 'player/shelf_geometry.dart';
 
-bool get _macPlayer => !kIsWeb && isDesktop;
+bool get _macPlayer => !kIsWeb && usesDesktopLayout;

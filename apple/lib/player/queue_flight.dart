@@ -40,10 +40,13 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     _motion =
         !MediaQuery.disableAnimationsOf(context) &&
         TickerMode.valuesOf(context).enabled;
-    if (!_macPlayer) {
+    if (isMobilePlatform) {
       final viewport = phoneViewportOf(context);
       if ((_viewport != null && _viewport != viewport) || !_motion) {
         _progress.stop();
+      }
+      if (isPadDevice && _viewport != viewport && _dockView != null) {
+        _measureAfterLayout();
       }
       _viewport = viewport;
     }
@@ -61,6 +64,20 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
 
   void _updateSpin() {
     final app = widget.app;
+    if (isPadDevice && _dockPage != app.page) {
+      _dockPage = app.page;
+      // A tab may have been sliding into place at first layout. Capture the
+      // final resting bounds on navigation, never on every flight frame.
+      if (_dockView != null &&
+          (app.page == PageId.player || app.page == PageId.queue)) {
+        if (SchedulerBinding.instance.schedulerPhase ==
+            SchedulerPhase.persistentCallbacks) {
+          _measureAfterLayout();
+        } else {
+          measureDock();
+        }
+      }
+    }
     if (_awaitingJump && app.page != PageId.queue) {
       _awaitingJump = false;
       _operation++;
@@ -100,8 +117,8 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   GlobalKey? liftedQueue;
   // The player is laid out before its transparent catalogue. Share the live
   // panel's laid-out extent, including its safe inset and compact wrapping.
-  late final phoneTransport = LayerLink();
-  _QueuePageState? phoneCatalogue;
+  late final transportLink = LayerLink();
+  _QueuePageState? playerCatalogue;
   final previewing = ValueNotifier<String?>(null);
   Rect? previewStart;
   final previewMotion = ValueNotifier<Animation<double>?>(null);
@@ -119,10 +136,31 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   }
 
   WeakReference<BuildContext>? _dockView;
-  Rect? _phoneDock;
+  PageId? _dockPage;
+  Rect? _dockBounds;
   PhoneViewport? _dockViewport;
+  bool _dockMeasureScheduled = false;
 
-  Rect? get phoneDock => _dockViewport == _viewport ? _phoneDock : null;
+  Rect? get dockBounds => _dockViewport == _viewport ? _dockBounds : null;
+
+  // A tablet can show a tab bar or a rail. Remember the real glass rather
+  // than assuming that either shell has the Mac dock's horizontal origin.
+  void registerTabletDock(BuildContext view) {
+    final old = _dockView?.target;
+    final current = ModalRoute.isCurrentOf(view) ?? true;
+    if (identical(old, view) || (!current && old?.mounted == true)) return;
+    _dockView = WeakReference(view);
+    _measureAfterLayout();
+  }
+
+  void _measureAfterLayout() {
+    if (_dockMeasureScheduled) return;
+    _dockMeasureScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _dockMeasureScheduled = false;
+      if (mounted) measureDock();
+    });
+  }
 
   void captureDock(BuildContext view) {
     _dockView = WeakReference(view);
@@ -132,7 +170,9 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   void measureDock() {
     final view = _dockView?.target;
     final frame = view != null && view.mounted ? _queueOrigin(view) : null;
-    _phoneDock = frame == null ? null : _phoneGlassInset.deflateRect(frame);
+    _dockBounds = frame == null || isPadDevice
+        ? frame
+        : _phoneGlassInset.deflateRect(frame);
     _dockViewport = _viewport;
   }
 
@@ -177,7 +217,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
         !origin.isEmpty &&
         !MediaQuery.disableAnimationsOf(context);
     final operation = ++_operation;
-    if (!_macPlayer && _moving.value != null) {
+    if (isMobilePlatform && _moving.value != null) {
       _progress.stop();
       _clearFlight();
     }
@@ -219,9 +259,9 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       _moving.value = next.key;
     }
     if (_macPlayer) {
-      app.go(PageId.player);
+      app.openQueuePlayer();
     } else {
-      _openPhonePlayer(app);
+      _openQueuePlayer(app);
     }
     if (!startFlight) return;
     void stopIfStale() {
@@ -238,7 +278,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       if (!mounted ||
           _operation != operation ||
           _viewport != viewport ||
-          (!_macPlayer && !_motion)) {
+          (isMobilePlatform && !_motion)) {
         return;
       }
       final view = target.currentContext;
@@ -267,7 +307,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     _end = null;
   }
 
-  void _openPhonePlayer(Pipo app, {bool lyrics = false}) {
+  void _openQueuePlayer(Pipo app, {bool lyrics = false}) {
     final player = target.currentContext
         ?.findAncestorStateOfType<_PlayerPageState>();
     if (player != null && player.mounted) {
@@ -408,4 +448,194 @@ Rect? _queueOrigin(BuildContext? context, [Rect? rect]) {
     rect ?? Offset.zero & box.size,
   );
   return bounds.isFinite && !bounds.isEmpty ? bounds : null;
+}
+
+bool _sharedTransportVisible(BuildContext context) =>
+    context.findAncestorStateOfType<_TransportPlaneState>() != null &&
+    _queueTransition(context)?.playerCatalogue?._inFront == true;
+
+// The player owns one live transport throughout a catalogue round trip.
+// Only route boundaries and gesture start/stop change its paint order.
+extension _PlayerTransportLayout on _PlayerPageState {
+  Widget _layeredTransport(
+    _DesktopQueueTransitionState host, {
+    required Widget child,
+    bool foldOnExit = false,
+  }) {
+    final route = _routeAnimation ?? kAlwaysCompleteAnimation;
+    final gesture = Navigator.of(context).userGestureInProgressNotifier;
+    return CompositedTransformTarget(
+      link: host.transportLink,
+      child: ListenableBuilder(
+        listenable: Listenable.merge([host.previewMotion, gesture]),
+        child: _TransportEntrance(
+          route: route,
+          moving: host._moving,
+          folding:
+              foldOnExit &&
+              _enteredPlayer &&
+              route.status == AnimationStatus.reverse,
+          child: child,
+        ),
+        builder: (_, panel) {
+          // app.page changes before a pop finishes. A drag can also return
+          // to 1 while Hero still holds its shuttle until the pointer lifts.
+          final opening =
+              _app.page == PageId.queue && _coveringRoute?.isCompleted != true;
+          final catalogue = host.playerCatalogue;
+          final returning =
+              catalogue != null &&
+              ((_coveringRoute?.isAnimating ?? false) ||
+                  (gesture.value && catalogue._inFront));
+          return _TransportPlane(
+            aboveFlight:
+                host.previewMotion.value != null || opening || returning,
+            child: panel!,
+          );
+        },
+      ),
+    );
+  }
+}
+
+// Reserve the final panel height immediately. Hero therefore measures its
+// real landing slot before the slide starts, even when the lyric loads late.
+class _TransportEntrance extends StatusTransitionWidget {
+  const _TransportEntrance({
+    required Animation<double> route,
+    required this.moving,
+    required this.folding,
+    required this.child,
+  }) : super(animation: route);
+  final ValueListenable<String?> moving;
+  final bool folding;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) return child;
+    // Navigator measures the destination offstage with a completed animation.
+    // That measurement is not the end of the incoming flight.
+    final measuring = ModalRoute.of(context)?.offstage ?? false;
+    // The panel needs the landing status, not every step of the CD flight.
+    // Its own tween still runs at the display's full refresh rate.
+    return ValueListenableBuilder(
+      valueListenable: moving,
+      child: child,
+      builder: (_, source, content) {
+        final landed =
+            !measuring && source == null && (animation.isCompleted || folding);
+        return TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: landed ? 1 : 0),
+          duration: Duration(milliseconds: landed ? 400 : 240),
+          curve: filmEase,
+          child: content,
+          builder: (_, value, panel) => IgnorePointer(
+            ignoring: !landed || value < .96,
+            child: ExcludeSemantics(
+              excluding: !landed || value < .96,
+              child: FractionalTranslation(
+                translation: Offset(0, 1 - value),
+                // Keep the landing geometry while the panel is fully below
+                // the window. Resume the glass and clock on its first pixel.
+                child: Visibility.maintain(
+                  visible: value > 0,
+                  child: TickerMode(enabled: value > 0, child: panel!),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+// The route Hero and the drag preview both paint in the inner Navigator's
+// overlay. Keep a single live transport in the player's layout and hit tree.
+// Only its composited paint moves above the flight, so the glass still samples
+// the moving rim and the initiating drag never changes gesture recognizers.
+class _TransportPlane extends StatefulWidget {
+  const _TransportPlane({required this.aboveFlight, required this.child});
+  final bool aboveFlight;
+  final Widget child;
+
+  @override
+  State<_TransportPlane> createState() => _TransportPlaneState();
+}
+
+class _TransportPlaneState extends State<_TransportPlane> {
+  final _panel = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    clipBehavior: Clip.none,
+    children: [
+      Visibility.maintain(
+        visible: !widget.aboveFlight,
+        child: RepaintBoundary(key: _panel, child: widget.child),
+      ),
+      if (widget.aboveFlight)
+        Positioned.fill(child: _QueuePaint(child: _TransportPaint(_panel))),
+    ],
+  );
+}
+
+class _TransportPaint extends LeafRenderObjectWidget {
+  const _TransportPaint(this.panel);
+  final GlobalKey panel;
+
+  @override
+  RenderBox createRenderObject(BuildContext context) =>
+      _RenderTransportPaint(panel);
+}
+
+class _RenderTransportPaint extends RenderBox {
+  _RenderTransportPaint(this.panel);
+  final GlobalKey panel;
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final layer = panel.currentContext?.findRenderObject();
+    if (layer is RenderBox && layer.attached && layer.hasSize) {
+      context.paintChild(layer, offset);
+    }
+  }
+}
+
+// The same root overlay also keeps the elastic seek preview above the rack.
+class _QueuePaint extends StatefulWidget {
+  const _QueuePaint({required this.child});
+  final Widget child;
+
+  @override
+  State<_QueuePaint> createState() => _QueuePaintState();
+}
+
+class _QueuePaintState extends State<_QueuePaint> {
+  final _portal = OverlayPortalController()..show();
+
+  @override
+  Widget build(BuildContext context) => OverlayPortal.overlayChildLayoutBuilder(
+    controller: _portal,
+    overlayLocation: OverlayChildLocation.rootOverlay,
+    overlayChildBuilder: (_, info) => Positioned.fromRect(
+      rect: MatrixUtils.transformRect(
+        info.childPaintTransform,
+        Offset.zero & info.childSize,
+      ),
+      child: IgnorePointer(child: widget.child),
+    ),
+    child: const SizedBox.expand(),
+  );
 }

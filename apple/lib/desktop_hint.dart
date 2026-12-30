@@ -52,11 +52,13 @@ class DesktopHint extends StatefulWidget {
     required this.message,
     required this.child,
     this.excludeFromSemantics = false,
+    this.visibleUnderRoute,
   });
 
   final String message;
   final Widget child;
   final bool excludeFromSemantics;
+  final bool Function(BuildContext context)? visibleUnderRoute;
 
   @override
   State<DesktopHint> createState() => _DesktopHintState();
@@ -78,7 +80,11 @@ class _DesktopHintState extends State<DesktopHint> {
     _hide();
     if (event.buttons != 0 || widget.message.isEmpty) return;
     _delay = Timer(const Duration(milliseconds: 380), () {
-      if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
+      if (!mounted ||
+          (ModalRoute.isCurrentOf(context) == false &&
+              widget.visibleUnderRoute?.call(context) != true)) {
+        return;
+      }
       final box = context.findRenderObject() as RenderBox?;
       final overlay = Overlay.maybeOf(context);
       if (overlay == null || box == null || !box.attached || !box.hasSize) {

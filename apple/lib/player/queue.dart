@@ -43,6 +43,57 @@ class _QueueSlots {
   }
 }
 
+const _queueReveal = Interval(.04, .76, curve: Curves.easeInOut);
+
+// Only the solid part of the full catalogue hides the lyric viewport. The
+// disc, shared glass transport and translucent popups keep their own clocks.
+class _QueueLyricCover extends StatefulWidget {
+  const _QueueLyricCover({required this.motion, required this.child});
+  final Animation<double>? motion;
+  final Widget child;
+
+  @override
+  State<_QueueLyricCover> createState() => _QueueLyricCoverState();
+}
+
+class _QueueLyricCoverState extends State<_QueueLyricCover> {
+  bool get _opaque => (widget.motion?.value ?? 0) >= _queueReveal.end;
+  late bool _covered;
+
+  @override
+  void initState() {
+    super.initState();
+    _covered = _opaque;
+    widget.motion?.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_QueueLyricCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.motion == widget.motion) return;
+    oldWidget.motion?.removeListener(_changed);
+    _covered = _opaque;
+    widget.motion?.addListener(_changed);
+  }
+
+  void _changed() {
+    final next = _opaque;
+    if (_covered != next) setState(() => _covered = next);
+  }
+
+  @override
+  void dispose() {
+    widget.motion?.removeListener(_changed);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Visibility.maintain(
+    visible: !_covered,
+    child: TickerMode(enabled: !_covered, child: widget.child),
+  );
+}
+
 class QueuePage extends StatefulWidget {
   const QueuePage(
     this.app, {
@@ -58,7 +109,7 @@ class QueuePage extends StatefulWidget {
   final bool roomPlayback, overPlayer;
 
   static double popupTravel(BuildContext context) {
-    final frame = _queueTransition(context)?.phoneDock;
+    final frame = _queueTransition(context)?.dockBounds;
     return frame == null
         ? MediaQuery.sizeOf(context).height
         : _phonePopupHeight(context, frame);
@@ -92,33 +143,41 @@ class _PhoneQueueGate extends StatusTransitionWidget {
 
 class _QueuePageState extends State<QueuePage> {
   final _indexVisible = ValueNotifier(false);
-  _DesktopQueueTransitionState? _phoneHost;
+  _DesktopQueueTransitionState? _playerHost;
+  ModalRoute<dynamic>? _catalogueRoute;
   PhoneViewport? _viewport;
+
+  // The same Navigator also handles back drags on pages above the catalogue.
+  bool get _inFront =>
+      _catalogueRoute?.isCurrent == true &&
+      (_catalogueRoute?.secondaryAnimation?.isDismissed ?? true);
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!phoneLayout(context)) return;
-    if (_overPlayer) {
+    final phone = phoneLayout(context);
+    if (_overPlayer && !_joinedWindowsQueue && (phone || _macPlayer)) {
+      _catalogueRoute = ModalRoute.of(context);
       // A retiring route can still receive inset changes after a quick reopen.
       // Only the newly mounted catalogue takes ownership of the buttons.
-      if (_phoneHost == null) {
-        _phoneHost = _queueTransition(context)!;
-        _phoneHost!.phoneCatalogue = this;
+      if (_playerHost == null) {
+        _playerHost = _queueTransition(context)!;
+        _playerHost!.playerCatalogue = this;
       }
       return;
     }
+    if (!phone && !isPadDevice) return;
     final viewport = phoneViewportOf(context);
     if (_viewport == viewport) return;
     _viewport = viewport;
+    final host = _queueTransition(context)!;
+    final old = host.dockBounds;
     // Layout the underlying footer first after rotation. The library detail
     // can have its tab row collapsed, so use the live dock as the anchor.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _viewport != viewport) return;
-      final host = _queueTransition(context)!;
-      final old = host.phoneDock;
       host.measureDock();
-      if (host.phoneDock != old) setState(() {});
+      if (host.dockBounds != old) setState(() {});
     });
   }
 
@@ -143,6 +202,15 @@ class _QueuePageState extends State<QueuePage> {
     }
   }
 
+  void _returnToLyrics(bool focused) {
+    final app = widget.app;
+    if (app.page != PageId.queue) return;
+    if (_list) _showList(false);
+    _playerShelf.currentState?._collapseToPlayer(
+      onCentered: () => _playerHost?._openQueuePlayer(app, lyrics: focused),
+    );
+  }
+
   void _showList(bool value) {
     if (_list == value) return;
     if (_macPlayer || phoneLayout(context)) {
@@ -162,7 +230,9 @@ class _QueuePageState extends State<QueuePage> {
 
   @override
   void dispose() {
-    if (_phoneHost?.phoneCatalogue == this) _phoneHost?.phoneCatalogue = null;
+    if (_playerHost?.playerCatalogue == this) {
+      _playerHost?.playerCatalogue = null;
+    }
     _indexVisible.dispose();
     _shelfKeys.dispose();
     _indexKeys.dispose();
@@ -324,7 +394,7 @@ class _QueuePageState extends State<QueuePage> {
             ),
           ),
         ),
-        if (_overPlayer && phoneLayout(context))
+        if (_overPlayer && (isPadDevice || phoneLayout(context)))
           SafeArea(
             bottom: false,
             child: LayoutBuilder(
@@ -352,6 +422,12 @@ class _QueuePageState extends State<QueuePage> {
       }
     }
 
+    // Reserve the live transport's full extent, including the compact row.
+    // Both the shelf and its index must leave that hit-test area untouched.
+    final safe = isPadDevice ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+    final stageHeight = _macPlayer
+        ? _desktopTransportTop(context, box.biggest, safe)
+        : box.maxHeight;
     final catalogue = PopScope<void>(
       canPop: !_macPlayer && !_list,
       onPopInvokedWithResult: (popped, _) {
@@ -369,22 +445,22 @@ class _QueuePageState extends State<QueuePage> {
                 builder: (_, child) =>
                     AbsorbPointer(absorbing: !motion.isCompleted, child: child),
                 child: FadeTransition(
-                  opacity: motion.drive(
-                    CurveTween(
-                      curve: const Interval(.04, .76, curve: Curves.easeInOut),
-                    ),
-                  ),
+                  opacity: motion.drive(CurveTween(curve: _queueReveal)),
                   child: _catalogueContents(
                     shelf,
                     list,
                     box.maxWidth,
-                    box.maxHeight,
+                    stageHeight,
                   ),
                 ),
               ),
       ),
     );
-    return _macPlayer ? catalogue : _phoneQueueLayer(box, catalogue);
+    if (!_macPlayer) return _phoneQueueLayer(box, catalogue);
+    return Padding(
+      padding: EdgeInsets.only(bottom: box.maxHeight - stageHeight),
+      child: ClipRect(child: catalogue),
+    );
   }
 
   Widget _expandedBar(
@@ -402,7 +478,14 @@ class _QueuePageState extends State<QueuePage> {
             : route!.animation!.drive(
                 CurveTween(curve: const Cubic(.28, .04, .22, 1)),
               ));
-    final dock = phone ? _phoneDockFrame(box.biggest) : _dockFrame(box.biggest);
+    final measured = isPadDevice ? _queueTransition(context)?.dockBounds : null;
+    final dock = phone
+        ? _phoneDockFrame(box.biggest)
+        : measured ??
+              _playerDock(
+                box.biggest,
+                isPadDevice ? MediaQuery.paddingOf(context) : EdgeInsets.zero,
+              );
     final joined = _joinedWindowsQueue;
     final width = joined ? box.maxWidth : dock.width;
     final bottom = box.maxHeight - dock.top;
@@ -443,7 +526,7 @@ class _QueuePageState extends State<QueuePage> {
                 ),
               ),
             ),
-            if (phone)
+            if (phone || isPadDevice)
               for (final area in [
                 Rect.fromLTRB(0, dock.bottom, box.maxWidth, box.maxHeight),
                 Rect.fromLTRB(0, dock.top, dock.left, dock.bottom),
@@ -493,7 +576,10 @@ class _QueuePageState extends State<QueuePage> {
     final below = !landscape && width < 665;
     final padding = landscape ? 6.0 : 10.0;
     final height = math.min(
-      (rows * discIndexRowHeight + (landscape ? 54 : 70)).clamp(166.0, 422.0),
+      (rows * discIndexRowExtent(context) + (landscape ? 54 : 70)).clamp(
+        166.0,
+        422.0,
+      ),
       math.max(1.0, available - padding * 2),
     );
     final duration = MediaQuery.disableAnimationsOf(context)
@@ -748,6 +834,7 @@ class _QueueListState extends State<_QueueList> {
   Widget _desktopIndex(int first, int count) {
     final app = widget.app;
     final slots = widget.slots;
+    final rowHeight = discIndexRowExtent(context);
     return DiscIndexSurface(
       child: Column(
         children: [
@@ -782,10 +869,10 @@ class _QueueListState extends State<_QueueList> {
                 padding: const EdgeInsets.fromLTRB(10, 2, 13, 10),
                 buildDefaultDragHandles: false,
                 itemCount: count,
-                itemExtent: discIndexRowHeight,
+                itemExtent: rowHeight,
                 header: app.current == null
                     ? null
-                    : _indexRow(app.current!, null),
+                    : _indexRow(app.current!, null, rowHeight),
                 footer: count == 0
                     ? const Padding(
                         padding: EdgeInsets.all(8),
@@ -804,6 +891,7 @@ class _QueueListState extends State<_QueueList> {
                   child: _indexRow(
                     slots.tracks[first + i],
                     first + i,
+                    rowHeight,
                     drag: count > 1 ? i : null,
                   ),
                 ),
@@ -815,12 +903,12 @@ class _QueueListState extends State<_QueueList> {
     );
   }
 
-  Widget _indexRow(Track track, int? position, {int? drag}) {
+  Widget _indexRow(Track track, int? position, double rowHeight, {int? drag}) {
     final app = widget.app;
     final liked = app.liked(track);
     return Builder(
       builder: (row) => SizedBox(
-        height: discIndexRowHeight,
+        height: rowHeight,
         child: DiscIndexRow(
           number: (position ?? app.index) + 1,
           track: track,
@@ -837,7 +925,10 @@ class _QueueListState extends State<_QueueList> {
                         : transfer.play(
                             app,
                             position,
-                            _queueOrigin(row, discIndexArtwork(position + 1)),
+                            _queueOrigin(
+                              row,
+                              discIndexArtwork(position + 1, height: rowHeight),
+                            ),
                           ),
                   );
                 },

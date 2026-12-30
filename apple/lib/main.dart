@@ -280,8 +280,15 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
   );
 
   Widget _withQueueTransition(Widget navigator) {
-    if (isDesktop) {
-      return DesktopQueueTransition(app: app, child: navigator);
+    if (usesDesktopLayout) {
+      final desktop = DesktopQueueTransition(app: app, child: navigator);
+      if (!isPadDevice) return desktop;
+      // Keep Navigator, Hero and the album backdrop in full window space.
+      // Inset the controls inside each surface, never the iPad window.
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: desktop,
+      );
     }
     // Android system Back must reach the inner navigator first, including
     // the PopScopes for lyric focus and an open playlist on the root tab.
@@ -446,13 +453,15 @@ class _PipoRoutePage extends Page<void> {
     final entering = app.stack.length == 1;
     final player = id == PageId.player;
     final phone = phoneLayout(context);
-    final previous = (isDesktop || phone) && player && app.stack.length > 1
+    final previous =
+        (usesDesktopLayout || phone) && player && app.stack.length > 1
         ? app.stack[app.stack.length - 2]
         : null;
     final entryHero =
         hero ??
         switch (previous) {
-          PageId.home => 'case:${app.current?.key}',
+          PageId.home when sharedDesktopStyle => 'case:${app.current?.key}',
+          PageId.home => 'cover:${app.current?.key}',
           PageId.chat ||
           PageId.taste ||
           PageId.search ||
@@ -460,17 +469,18 @@ class _PipoRoutePage extends Page<void> {
           _ => null,
         };
     final queue = id == PageId.queue;
-    // A phone's full catalogue still uses the player's live transport.
+    // The full catalogue still uses the player's live transport.
     // Keep the longer disc flight independent of whether the route is opaque.
     final playerQueue =
         queue &&
-        (Platform.isMacOS || phone) &&
+        (Platform.isMacOS || isPadDevice || phone) &&
         app.stack.length > 1 &&
         app.stack[app.stack.length - 2] == PageId.player;
     final lifted = phone && queue ? QueuePage.takeLiftedKey(context) : null;
     final desktopTab = isDesktop && _hasNavigation(id);
     final sharedTab = desktopTab || (phone && _phoneTab(id));
-    final sharedMotion = isDesktop || phone;
+    final sharedMotion =
+        isDesktop || phone || (isPadDevice && (player || queue));
     final room = id == PageId.together;
     final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
@@ -498,7 +508,8 @@ class _PipoRoutePage extends Page<void> {
     double? closingFrom;
     return _PipoRoute(
       settings: this,
-      opaque: !(chatOverlay || room || (queue && (phone || !playerQueue))),
+      // The full catalogue shares the live player transport below it.
+      opaque: !(chatOverlay || room || queue),
       barrierDismissible: room,
       barrierLabel: room ? '关闭' : null,
       barrierColor: room ? Colors.black54 : null,
@@ -628,8 +639,8 @@ class _PipoRoutePage extends Page<void> {
             child: child,
           );
           // The dock panel and the full catalogue each own their reveal.
-          if (queue && isDesktop) return content;
-          if (player && isDesktop) {
+          if (queue && usesDesktopLayout) return content;
+          if (player && usesDesktopLayout) {
             final value = animation.value;
             if (animation.status.isForwardOrCompleted) {
               closingFrom = null;
@@ -642,7 +653,7 @@ class _PipoRoutePage extends Page<void> {
             }
             final start = closingFrom;
             return desktopPlayerTransition(
-              MediaQuery.sizeOf(context),
+              context,
               content,
               exposure: const Interval(
                 0,
@@ -1036,7 +1047,9 @@ class _PipoRoute extends PageRouteBuilder<void> {
   @override
   Widget buildModalBarrier() {
     // Both the dock panel and the phone catalogue leave the controls live.
-    if (sharedDesktopStyle && !opaque && settings.name == PageId.queue.name) {
+    if ((sharedDesktopStyle || isPadDevice) &&
+        !opaque &&
+        settings.name == PageId.queue.name) {
       return const SizedBox.shrink();
     }
     return super.buildModalBarrier();

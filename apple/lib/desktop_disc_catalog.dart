@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
@@ -130,12 +131,17 @@ class DiscBackdrop extends StatelessWidget {
 }
 
 const discIndexRowHeight = 52.0;
-Rect discIndexArtwork(int number) => Rect.fromLTWH(
-  number >= 1000 ? 46 : 38,
-  (discIndexRowHeight - 36) / 2,
-  36,
-  36,
-);
+double discIndexRowExtent(BuildContext context) {
+  if (!isPadDevice) return discIndexRowHeight;
+  final scaler = MediaQuery.textScalerOf(context);
+  final text =
+      (scaler.scale(14) * 1.25).ceil() + (scaler.scale(12) * 1.18).ceil();
+  // Two one-pixel margins and the gap between the title and artist.
+  return math.max(discIndexRowHeight, text + 5.0);
+}
+
+Rect discIndexArtwork(int number, {double height = discIndexRowHeight}) =>
+    Rect.fromLTWH(number >= 1000 ? 46 : 38, (height - 36) / 2, 36, 36);
 
 class DiscIndexButton extends StatelessWidget {
   const DiscIndexButton({
@@ -445,6 +451,7 @@ class _DiscIndexRowState extends State<DiscIndexRow> {
     final showActions =
         widget.actions != null &&
         (inspect ||
+            isPadDevice ||
             phoneLayout(context) ||
             MediaQuery.accessibleNavigationOf(context));
     final tone = selected ? DesktopPalette.gold : discInk;

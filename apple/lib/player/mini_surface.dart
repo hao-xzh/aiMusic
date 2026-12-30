@@ -16,6 +16,7 @@ class MiniPlayerSurface extends StatelessWidget {
   Widget build(BuildContext context) => _ArtworkTone(
     cover: cover,
     builder: (context, tone) {
+      if (isPadDevice) _queueTransition(context)?.registerTabletDock(context);
       final fill = overHomeWall
           ? tone.surface.withValues(alpha: .82)
           : tone.surface;

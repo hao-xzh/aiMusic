@@ -6,6 +6,39 @@ const _visibleDisc = .445;
 const _focusedDisc = .275;
 const _spinPeriod = Duration(milliseconds: 44880);
 
+bool _narrowPadPlayer(double width) => isPadDevice && width < 430;
+
+// The floating dock sits in the usable window. The transport shares its
+// top edge but extends the glass all the way under the home indicator.
+Rect _playerDock(Size window, EdgeInsets safe) =>
+    _dockFrame(safe.deflateSize(window)).shift(safe.topLeft);
+
+double _desktopTransportTop(
+  BuildContext context,
+  Size window,
+  EdgeInsets safe,
+) {
+  final dockTop = _playerDock(window, safe).top;
+  if (!isPadDevice) return math.max(0.0, dockTop);
+  final width = window.width - safe.horizontal;
+  final narrow = _narrowPadPlayer(width);
+  final stacked = stackedDesktopDock(width - desktopRailWidth);
+  final scaler = MediaQuery.textScalerOf(context);
+  // Keep the two-line title at the user's text size. All three consumers
+  // (stage, folding transition and queue) must use the same top edge.
+  final titleHeight =
+      (scaler.scale(16) * 1.18).ceil() + (scaler.scale(12) * 1.18).ceil() + 4.0;
+  final rows =
+      titleHeight +
+      (stacked ? _elasticProgressHeight : 0.0) +
+      (narrow ? 44.0 : 0.0);
+  final preferredTop = narrow ? window.height - safe.bottom - 144 : dockTop;
+  return math.max(
+    0.0,
+    math.min(preferredTop, window.height - safe.bottom - rows),
+  );
+}
+
 // Desktop and tablet stage geometry. Phones reserve a separate lyric column
 // in landscape and share the same transport edge and record artwork.
 double _stageDiscDiameter(double width, double height) =>
@@ -18,22 +51,29 @@ double _stageLyricWidth(double width) =>
 // Scale around the transport's top edge, with a changing aperture rather
 // than a different layout constraint on every frame. Hero flies above it.
 Widget desktopPlayerTransition(
-  Size size,
+  BuildContext context,
   Widget child, {
   required double exposure,
   required double collapse,
 }) {
-  final dock = _dockFrame(size);
+  final size = MediaQuery.sizeOf(context);
+  final safe = isPadDevice ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+  final measured = isPadDevice && collapse > 0
+      ? _queueTransition(context)?.dockBounds
+      : null;
+  final dock = measured ?? _playerDock(size, safe);
   final t = closeCurve.transform(collapse);
   final frame = Rect.lerp(Offset.zero & size, dock, t)!;
+  final transportTop = _desktopTransportTop(context, size, safe);
+  final anchor = ui.lerpDouble(transportTop, dock.top, t)!;
   final scale = size.isEmpty
       ? 1.0
       : math.max(
           frame.width / size.width,
-          (frame.bottom - dock.top) / (size.height - dock.top),
+          (frame.bottom - anchor) / (size.height - transportTop),
         );
   final x = frame.center.dx - size.width * scale / 2;
-  final y = dock.top * (1 - scale);
+  final y = anchor - transportTop * scale;
   return _PlayerFold(
     progress: t,
     stageScale: ((1 - t) / scale).clamp(0.0, 1.0),
@@ -68,8 +108,12 @@ class _PlayerFold extends InheritedWidget {
 }
 
 class _FoldingLayer extends StatelessWidget {
-  const _FoldingLayer({this.controls = false, required this.child});
-  final bool controls;
+  const _FoldingLayer({
+    this.controls = false,
+    this.covered = false,
+    required this.child,
+  });
+  final bool controls, covered;
   final Widget child;
 
   @override
@@ -84,7 +128,7 @@ class _FoldingLayer extends StatelessWidget {
     return Transform.scale(
       alignment: Alignment.bottomCenter,
       scale: fold?.stageScale ?? 1,
-      child: child,
+      child: ExcludeSemantics(excluding: covered, child: child),
     );
   }
 }
@@ -131,21 +175,51 @@ extension _DesktopPlayerLayout on _PlayerPageState {
   }
 
   Widget _desktopStage(double width, double height) {
-    final dock = _dockFrame(Size(width, height));
-    final compact = stackedDesktopDock(width - desktopRailWidth);
-    final stageHeight = math.max(1.0, dock.top);
-    final diameter = _stageDiscDiameter(width, stageHeight);
-    final lyricWidth = _stageLyricWidth(width);
-    final lyricTop = math.max(36.0, stageHeight * .068);
+    final safe = isPadDevice ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+    final usableWidth = math.max(1.0, width - safe.horizontal);
+    final transportTop = _desktopTransportTop(
+      context,
+      Size(width, height),
+      safe,
+    );
+    final compact = stackedDesktopDock(usableWidth - desktopRailWidth);
+    final stageHeight = math.max(1.0, transportTop - safe.top);
+    final diameter = _stageDiscDiameter(usableWidth, stageHeight);
+    final lyricWidth = _stageLyricWidth(usableWidth);
+    final lyricTop = math.max(
+      isPadDevice ? math.min(36.0, stageHeight * .19) : 36.0,
+      stageHeight * .068,
+    );
+    final toolbarTop = isPadDevice ? math.min(32.0, stageHeight * .17) : 32.0;
     // Keep the active line above the record as its visible arc changes.
     final lyricBottom = _lyrics.isEmpty
         ? math.min(stageHeight * .40, diameter * .356)
         : stageHeight * .065;
     final transition = _queueTransition(context);
+    final shared =
+        transition != null && defaultTargetPlatform != TargetPlatform.windows;
+    final queue = shared && _app.page == PageId.queue;
+    final queueMotion = queue || (shared && transition.playerCatalogue != null)
+        ? _coveringRoute
+        : null;
     final reduce = MediaQuery.disableAnimationsOf(context);
     final art = transition?.displayedTrack(_app) ?? _app.artworkTrack;
     final palette = _sample?.roomPalette ?? _emptyRoom;
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
+    final controls = Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        const DesktopGlass.transport(),
+        _FoldingLayer(
+          controls: true,
+          child: Padding(
+            padding: safe.copyWith(top: 0),
+            child: _desktopControls(usableWidth, compact, queue: queue),
+          ),
+        ),
+      ],
+    );
     return Stack(
       fit: StackFit.expand,
       clipBehavior: Clip.none,
@@ -159,18 +233,19 @@ extension _DesktopPlayerLayout on _PlayerPageState {
             playing: _app.playing,
             clearance: Offset(
               (lyricWidth / 2 + 12) / width,
-              (stageHeight - diameter * .54) / height,
+              (transportTop - diameter * .54) / height,
             ),
           ),
         ),
         Positioned(
-          left: 0,
-          top: 0,
-          right: 0,
+          left: safe.left,
+          top: safe.top,
+          right: safe.right,
           height: stageHeight,
           child: _FoldingLayer(
+            covered: queue,
             child: ClipRect(
-              clipper: _StageWindowClip(height),
+              clipper: _StageWindowClip(height - safe.top),
               child: Stack(
                 fit: StackFit.expand,
                 clipBehavior: Clip.none,
@@ -194,7 +269,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                     ),
                   ),
                   Positioned(
-                    left: (width - lyricWidth) / 2,
+                    left: (usableWidth - lyricWidth) / 2,
                     width: lyricWidth,
                     top: lyricTop,
                     bottom: lyricBottom,
@@ -223,11 +298,14 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                             child: Transform.scale(
                               alignment: Alignment.topCenter,
                               scale: .93 + .07 * p,
-                              child: _lines(
-                                colors,
-                                true,
-                                reveal: p,
-                                settled: !_content.isAnimating,
+                              child: _QueueLyricCover(
+                                motion: queueMotion,
+                                child: _lines(
+                                  colors,
+                                  true,
+                                  reveal: p,
+                                  settled: !_content.isAnimating,
+                                ),
                               ),
                             ),
                           );
@@ -253,7 +331,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                           _content.value,
                         )!;
                         return Positioned(
-                          left: (width - diameter) / 2,
+                          left: (usableWidth - diameter) / 2,
                           top: stageHeight - diameter * visible,
                           width: diameter,
                           height: diameter,
@@ -285,9 +363,18 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                         );
                       },
                     ),
+                  if (isPadDevice &&
+                      width < 680 &&
+                      width <= height &&
+                      !_immersive &&
+                      _app.page == PageId.player)
+                    ..._assistantDecorations(
+                      stageHeight * .54,
+                      captionBottom: 10,
+                    ),
                   Positioned(
                     left: 20,
-                    top: 32,
+                    top: toolbarTop,
                     child: _PlayerButton(
                       _immersive ? '退出歌词聚焦' : '收起播放器',
                       _collapse,
@@ -298,7 +385,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                   ),
                   Positioned(
                     right: 20,
-                    top: 32,
+                    top: toolbarTop,
                     child: Material(
                       type: MaterialType.transparency,
                       child: desktopSettingsButton(
@@ -315,29 +402,27 @@ extension _DesktopPlayerLayout on _PlayerPageState {
         Positioned(
           // The floating dock owns the bottom inset. The player's full-width
           // glass meets the window edge, sharing only its top with the dock.
-          top: dock.top,
+          top: transportTop,
           bottom: 0,
           left: 0,
           right: 0,
-          child: Stack(
-            fit: StackFit.expand,
-            clipBehavior: Clip.none,
-            children: [
-              const DesktopGlass.transport(),
-              _FoldingLayer(
-                controls: true,
-                child: _desktopControls(width, compact),
-              ),
-            ],
-          ),
+          child: !shared
+              ? controls
+              : _layeredTransport(
+                  transition,
+                  foldOnExit: true,
+                  child: controls,
+                ),
         ),
       ],
     );
   }
 
-  Widget _desktopControls(double width, bool compact) {
+  Widget _desktopControls(double width, bool compact, {required bool queue}) {
     final app = _app;
     final track = app.current;
+    final timing = DesktopLyricClock.of(app);
+    if (queue) timing._sync(_loadingLyrics ? null : _lyrics);
     final reduced = MediaQuery.disableAnimationsOf(context);
     final inset = (width * .029).clamp(14.0, 54.0);
     final title = AnimatedSwitcher(
@@ -361,7 +446,13 @@ extension _DesktopPlayerLayout on _PlayerPageState {
       children: [
         _lyricModeButton(
           _immersive,
-          track == null ? null : () => _setLyrics(!_immersive),
+          track == null
+              ? null
+              : queue
+              ? () => _queueTransition(
+                  context,
+                )?.playerCatalogue?._returnToLyrics(!_immersive)
+              : () => _setLyrics(!_immersive),
         ),
         if (_lyrics.any((line) => line.hasTranslation)) _translationToggle(app),
         _queueButton(ink),
@@ -371,13 +462,33 @@ extension _DesktopPlayerLayout on _PlayerPageState {
           color: ink,
           glyph: _Glyph.taste,
         ),
+        if (isPadDevice) _togetherButton(ink),
       ],
     );
     final progress = _ElasticProgress(
       app: app,
       color: ink,
-      lyricAt: DesktopLyricClock.of(app).lyricAt,
+      aboveQueue: queue,
+      lyricAt: timing.lyricAt,
     );
+    if (_narrowPadPlayer(width)) {
+      return Padding(
+        padding: EdgeInsets.symmetric(horizontal: inset),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Row(
+              children: [
+                Expanded(child: title),
+                transport,
+              ],
+            ),
+            progress,
+            actions,
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: inset),
       child: _horizontalControls(
@@ -509,10 +620,9 @@ class _PlayingDisc extends StatefulWidget {
     required this.hdrActive,
     required this.tag,
     required this.visible,
-    this.underTransportOnly = false,
   });
   final Track track;
-  final bool playing, active, hdrActive, underTransportOnly;
+  final bool playing, active, hdrActive;
   final String tag;
   final double visible;
 
@@ -585,24 +695,17 @@ class _PlayingDiscState extends State<_PlayingDisc> {
             ),
             child: _disc,
           );
-    final print =
+    final child =
         _queueTransition(context)?.landing(enhanced, track) ?? enhanced;
-    final child = widget.underTransportOnly
-        ? ClipRect(clipper: _UnderPhoneTransport(visible), child: print)
-        : print;
     if (reduce) return child;
     // Keep this provider paired with the captured track during a redirected
     // flight. A later track can replace the State's cover before landing.
     final cover = _cover;
     final mini = phone && widget.tag.startsWith('mini:');
+    // Keep only the moving print visible through the fixed transport glass.
     return Hero(
       tag: widget.tag,
       transitionOnUserGestures: phone,
-      // The default outgoing placeholder hides the entire source until pop.
-      // Only the strip below the shuttle can remain in the phone player.
-      placeholderBuilder: widget.underTransportOnly
-          ? (_, _, strip) => strip
-          : null,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
       flightShuttleBuilder: (context, animation, direction, from, to) {
         final pushing = direction == HeroFlightDirection.push;
