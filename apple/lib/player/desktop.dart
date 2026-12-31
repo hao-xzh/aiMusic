@@ -462,9 +462,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
           color: ink,
           glyph: _Glyph.taste,
         ),
-        if (isPadDevice &&
-            (track == null || supportsMusicSource(track.provider)))
-          _togetherButton(ink),
+        if (isPadDevice) _togetherButton(ink),
       ],
     );
     final progress = _ElasticProgress(
