@@ -7,9 +7,11 @@ const _phoneLandscapeLyricInset = 4.0;
 const _landscapeRowGap = 6.0 * 4;
 const _landscapeRowMin = 52.0;
 
+typedef _LyricExpansion = ({int start, int end, int slot});
+
 typedef _MeasuredLyrics = ({
   List<_LyricSlot> slots,
-  List<(int, int)> expansions,
+  List<_LyricExpansion> expansions,
   bool hdrEligible,
 });
 
@@ -132,7 +134,7 @@ class _LyricsViewState extends State<_LyricsView>
   late bool _hdrEligible;
   Set<_LyricSlot> _painted = {};
   (int, int, int)? _lastInk;
-  final _expansions = <(int, int)>[];
+  final _expansions = <_LyricExpansion>[];
   bool _clockRunning = false;
   int _lastLayoutPosition = 0, _enterAt = -1000, _fadeUntil = 0;
   double _entry = 1;
@@ -876,23 +878,37 @@ class _LyricsViewState extends State<_LyricsView>
     )!;
     final old = _lastLayoutPosition;
     _lastLayoutPosition = _position;
-    // Only a change within a companion's 400 ms reveal or a seek across
-    // it affects the row geometry. Never reshape paragraphs during a tick.
-    final move =
-        old != _position &&
-        _expansions.any(
-          (window) =>
-              math.min(old, _position) < window.$2 &&
-              math.max(old, _position) >= window.$1,
-        );
-    if (!move && translation == _translationProgress) return entering;
-    _translationProgress = translation;
-    if (_slots.isEmpty) return entering;
+    // Translation affects every row. Otherwise only interludes and backing
+    // vocals crossed in either direction can change height. Windows are in
+    // slot order, even when the voices overlap or start out of time order.
+    var first = _slots.length, last = -1;
+    if (translation != _translationProgress) {
+      _translationProgress = translation;
+      first = 0;
+      last = _slots.length - 1;
+    } else if (old != _position && _expansions.isNotEmpty) {
+      final from = math.min(old, _position);
+      final to = math.max(old, _position);
+      for (final window in _expansions) {
+        if (from >= window.end || to < window.start) continue;
+        if (last < 0) first = window.slot;
+        last = window.slot;
+      }
+    }
+    if (last < 0) return entering;
     final anchor = _active.clamp(0, _slots.length - 1);
     final previousTop = _slots[anchor].top;
-    var top = 0.0;
-    for (final slot in _slots) {
-      slot.reflow(top, _position, translation);
+    var top = _slots[first].top;
+    for (var i = first; i < _slots.length; i++) {
+      final slot = _slots[i];
+      if (i <= last) {
+        slot.reflow(top, _position, translation);
+      } else {
+        // Vocal positions are relative to the row. Keep the same sequence
+        // of additions as a full pass, without repeating their layout.
+        if (slot.top == top) break;
+        slot.top = top;
+      }
       top += slot.height;
     }
     final shift = _slots[anchor].top - previousTop;
@@ -977,7 +993,9 @@ class _LyricsViewState extends State<_LyricsView>
     }
     if (restored != null) {
       _slots = restored.slots;
-      _expansions.addAll(restored.expansions);
+      _expansions
+        ..clear()
+        ..addAll(restored.expansions);
       _hdrEligible = restored.hdrEligible;
       _timeline = _LyricTimeline(_slots);
     }
@@ -1030,9 +1048,20 @@ class _LyricsViewState extends State<_LyricsView>
       );
       if (widget.centered) {
         row.reflow(top, _position, _translationProgress);
-        if (line.interlude) _expansions.add((line.start, line.start + 100));
+        final slot = replacement.length;
+        if (line.interlude) {
+          _expansions.add((
+            start: line.start,
+            end: line.start + 100,
+            slot: slot,
+          ));
+        }
         for (final child in row.vocals.skip(1)) {
-          _expansions.add((child.start - 400, child.start));
+          _expansions.add((
+            start: child.start - 400,
+            end: child.start,
+            slot: slot,
+          ));
         }
       }
       replacement.add(row);

@@ -469,7 +469,10 @@ abstract class Pipo extends ChangeNotifier {
     bool specificallyRequested = false,
   });
   Json get accounts; // provider -> {id, nickname, avatarUrl}
-  Future<void> refreshAccounts({String? connectedProvider});
+  Future<void> refreshAccounts({
+    String? connectedProvider,
+    bool syncLibrary = true,
+  });
   Future<void> logout(String provider);
   List<Track> get home;
   List<Playlist> get playlists;
@@ -485,7 +488,7 @@ abstract class Pipo extends ChangeNotifier {
   Future<List<Track>> cloud();
   Future<Playlist> createPlaylist(String name, {String provider = 'netease'});
   Future<void> setPlaylistCover(Playlist group, String? file);
-  Future<void> returnToPortrait();
+  Future<void> setPlayerOrientation(Orientation target);
   bool get playingDolby;
   bool get externalPlayback;
   Future<void> modifyPlaylist(
@@ -504,6 +507,7 @@ abstract class Pipo extends ChangeNotifier {
       index >= 0 && index < queue.length ? queue[index] : null;
   // Artwork enrichment belongs to the player, never to a saved queue or history.
   Track? get artworkTrack => current;
+  Track? get nextArtworkTrack => null;
   bool get playing;
   bool get loading;
   int get positionMs;

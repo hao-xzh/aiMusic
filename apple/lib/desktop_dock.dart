@@ -91,7 +91,6 @@ class DesktopGlass extends StatelessWidget {
         : albumTint;
     const rim = BorderSide(width: .75, color: Color(0x3affffff));
     final surface = ClipRRect(
-      // The phone panel clips the glass and its straight top rule together.
       borderRadius: _clipRadius ?? radius,
       child: BackdropFilter(
         filter: _frost,
@@ -100,6 +99,7 @@ class DesktopGlass extends StatelessWidget {
             borderRadius: radius,
             border: switch (_edge) {
               _GlassEdge.rail => const Border(right: rim),
+              _GlassEdge.transport when _clipRadius != null => null,
               _GlassEdge.transport => const Border(top: rim),
               _GlassEdge.dock => const Border.fromBorderSide(rim),
               _GlassEdge.queue =>
@@ -115,7 +115,7 @@ class DesktopGlass extends StatelessWidget {
                   tint,
                   Colors.white,
                   .06,
-                )!.withAlpha(playback ? 178 : 195),
+                )!.withAlpha(playback ? 153 : 195),
                 Color.lerp(
                   tint,
                   tone.accent,
@@ -125,7 +125,7 @@ class DesktopGlass extends StatelessWidget {
                           : playback
                           ? .32
                           : .48),
-                )!.withAlpha(playback ? 190 : 205),
+                )!.withAlpha(playback ? 166 : 205),
               ],
             ),
           ),
@@ -150,6 +150,8 @@ class DesktopGlass extends StatelessWidget {
 }
 
 class DesktopDock extends StatelessWidget {
+  static const _discDiameter = 44.0;
+
   const DesktopDock(
     this.app, {
     super.key,
@@ -206,20 +208,16 @@ class DesktopDock extends StatelessWidget {
         ? app.artworkTrack
         : null;
     final shown = artwork != null && artwork.key == track.key ? artwork : track;
-    final print = ObservedPlaybackArtwork(
-      surface: 'player_cover:mini',
-      trackKey: track.key,
-      source: shown.cover,
-      builder: (_, frame, error) => DiscFace(
-        shown,
-        resolution: 128,
-        borrowPrint: phone,
-        observeFrame: frame,
-        observeError: error,
-      ),
+    final print = _PlayerPicture(
+      track: shown,
+      horizontal: true,
+      playing: false,
+      motion: false,
+      disc: true,
+      mini: true,
     );
     final disc = SizedBox.square(
-      dimension: 44,
+      dimension: _discDiameter,
       child: DiscPlane.flight(
         fromDisc: false,
         progress: 0,
@@ -232,11 +230,13 @@ class DesktopDock extends StatelessWidget {
         ),
       ),
     );
-    final hero = Hero(
-      tag: 'mini:${track.key}',
-      transitionOnUserGestures: phone,
-      createRectTween: (a, b) => RectTween(begin: a, end: b),
-      child: disc,
+    final hero = _DiscHeroOrigin(
+      Hero(
+        tag: 'mini:${track.key}',
+        transitionOnUserGestures: phone,
+        createRectTween: (a, b) => RectTween(begin: a, end: b),
+        child: disc,
+      ),
     );
     final info = Row(
       children: [

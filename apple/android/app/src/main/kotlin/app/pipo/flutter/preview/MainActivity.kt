@@ -13,6 +13,8 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.OrientationEventListener
 import android.view.WindowManager
@@ -31,6 +33,9 @@ class MainActivity : AudioServiceActivity() {
     private var picker: MethodChannel? = null
     private var systemUi: MethodChannel? = null
     private var addedKeepScreenOn = false
+    private var playerWindow: PlaybackWindow? = null
+    private val recentWindows = ArrayDeque<String>()
+    private var detachThermalListener: (() -> Unit)? = null
     private var wantsPlayerHighRefresh = false
     private var playerRefreshRate = 0f
     private var playerPowerReceiver: BroadcastReceiver? = null
@@ -60,7 +65,11 @@ class MainActivity : AudioServiceActivity() {
                         runCatching { power?.currentThermalStatus }.getOrNull()
                     } else null
                     result.success(
-                        "$version\nexport thermalStatus=${thermal ?: "unknown"} powerSave=${power?.isPowerSaveMode}"
+                        buildString {
+                            append("$version\nexport thermalStatus=${thermal ?: "unknown"} powerSave=${power?.isPowerSaveMode}")
+                            recentWindows.forEach { append("\n$it") }
+                            playerWindow?.let { append("\n${it.snapshot()} active") }
+                        }
                     )
                     return@setMethodCallHandler
                 }
@@ -210,6 +219,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun setKeepScreenOn(enabled: Boolean) {
+        observePlaybackWindow(enabled && started)
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         if (enabled && started) {
             if ((window.attributes.flags and flag) == 0) {
@@ -219,6 +229,46 @@ class MainActivity : AudioServiceActivity() {
         } else if (addedKeepScreenOn) {
             window.clearFlags(flag)
             addedKeepScreenOn = false
+        }
+    }
+
+    // Account only for the visible, playing interval. Two process counters
+    // and Android's change callback need no timer, sensor or frame listener.
+    private class PlaybackWindow {
+        val start = SystemClock.elapsedRealtime()
+        private val cpu = Process.getElapsedCpuTime()
+        var peak: Int? = null
+
+        fun snapshot(): String {
+            val wall = SystemClock.elapsedRealtime() - start
+            val used = Process.getElapsedCpuTime() - cpu
+            return "player.visible wallMs=$wall processCpuMs=$used thermalPeak=${peak ?: "unknown"}"
+        }
+    }
+
+    private fun observePlaybackWindow(visible: Boolean) {
+        if (visible == (playerWindow != null)) return
+        if (!visible) {
+            val previous = playerWindow ?: return
+            playerWindow = null
+            detachThermalListener?.invoke()
+            detachThermalListener = null
+            if (SystemClock.elapsedRealtime() - previous.start >= 5000) {
+                if (recentWindows.size == 5) recentWindows.removeFirst()
+                recentWindows.addLast(previous.snapshot())
+            }
+            return
+        }
+        val interval = PlaybackWindow()
+        playerWindow = interval
+        if (Build.VERSION.SDK_INT < 29) return
+        val power = getSystemService(PowerManager::class.java) ?: return
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            if (playerWindow === interval) interval.peak = maxOf(interval.peak ?: status, status)
+        }
+        runCatching {
+            power.addThermalStatusListener(listener)
+            detachThermalListener = { runCatching { power.removeThermalStatusListener(listener) } }
         }
     }
 

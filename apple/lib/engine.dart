@@ -197,6 +197,12 @@ abstract class PlaybackEngine extends Pipo {
   int get _localIndex => _entryPositions[_playingEntry] ?? -1;
   @override
   Track? get current => _playingEntry?.track;
+  @override
+  Track? get nextArtworkTrack {
+    final next = _nextEntry();
+    return next == _playingEntry ? null : next?.track;
+  }
+
   bool get localPlayRequested => _intentToPlay && !_finished;
   @override
   bool get playing =>

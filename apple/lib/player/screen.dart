@@ -58,6 +58,7 @@ class _PlayerPageState extends State<PlayerPage>
   ImageStreamListener? _imageListener;
   ImageInfo? _nextArtworkFrame;
   _ArtworkPixels? _sample;
+  final _nextPrint = _UpcomingPrint();
 
   Pipo get _app => widget.app;
   bool get _translated => _app.pref('lyricTranslation', false);
@@ -94,7 +95,10 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _refreshSurface(AnimationStatus _) {
     if (_routeAnimation?.isCompleted == true) _enteredPlayer = true;
-    if (mounted) setState(() {});
+    if (mounted) {
+      _preparePrint();
+      setState(() {});
+    }
   }
 
   @override
@@ -228,7 +232,18 @@ class _PlayerPageState extends State<PlayerPage>
     _nextArtworkFrame = null;
   }
 
+  void _preparePrint() {
+    _nextPrint.schedule(
+      context,
+      _hdrRouteReady ? _app.nextArtworkTrack?.cover : null,
+      current: _app.artworkTrack?.cover,
+      stillNext: (source) =>
+          mounted && _hdrRouteReady && _app.nextArtworkTrack?.cover == source,
+    );
+  }
+
   void _updateArtwork() {
+    _preparePrint();
     final source = _app.artworkTrack?.cover ?? '';
     if (_sampledSource == source) return;
     _sampledSource = source;
@@ -344,6 +359,7 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void dispose() {
     widget.onKeepScreenOn?.call(this, false);
+    _nextPrint.clear();
     _removeImageListener();
     _lyricEntrance?.cancel();
     _routeAnimation?.removeStatusListener(_refreshSurface);
@@ -371,20 +387,13 @@ class _PlayerPageState extends State<PlayerPage>
           }
           _startPlayerMode();
           if (phoneLayout(context)) {
-            // Keep portrait focus across rotation, but never consume a back
-            // gesture for a mode the landscape player does not display.
+            // Lyric focus only changes the stage, never the navigation stack.
             final wide = phoneLandscape(context);
             final focused = !wide && _immersive;
             _reportListeningVisibility(
               currentRoute && _hdrRouteReady && !focused && width <= height,
             );
-            return PopScope<void>(
-              canPop: !focused,
-              onPopInvokedWithResult: (didPop, _) {
-                if (!didPop && focused) _setLyrics(false);
-              },
-              child: _phoneStage(width, height, wide: wide, focused: focused),
-            );
+            return _phoneStage(width, height, wide: wide, focused: focused);
           }
           if (_macPlayer) {
             _reportListeningVisibility(
@@ -510,8 +519,8 @@ class _PlayerPageState extends State<PlayerPage>
       if (!horizontal && titleTop < coverHeight)
         Rect.fromLTWH(0, titleTop, width, coverHeight - titleTop),
     ];
-    final key = _app.current?.key;
-    final tag = widget.heroTag ?? (key == null ? null : 'cover:$key');
+    final track = _app.current;
+    final tag = track == null ? null : _discTag(track);
     final closeLyrics = _immersive && !horizontal;
     return Semantics(
       container: true,
@@ -774,12 +783,19 @@ class _PlayerPageState extends State<PlayerPage>
                   ignoring: _immersive,
                   child: Opacity(
                     opacity: 1 - controlsExit,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.topCenter,
-                      child: SizedBox(
-                        width: controlsWidth,
-                        child: _playbackControls(color, width, viewportHeight),
+                    child: _layeredTransport(
+                      null,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.topCenter,
+                        child: SizedBox(
+                          width: controlsWidth,
+                          child: _playbackControls(
+                            color,
+                            width,
+                            viewportHeight,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -878,7 +894,10 @@ class _PlayerPageState extends State<PlayerPage>
               height: 54,
               child: Padding(
                 padding: const EdgeInsets.only(top: 8),
-                child: _landscapeTransport(color),
+                child: _layeredTransport(
+                  null,
+                  child: _landscapeTransport(color),
+                ),
               ),
             ),
           ],

@@ -75,7 +75,6 @@ Widget desktopPlayerTransition(
   final x = frame.center.dx - size.width * scale / 2;
   final y = anchor - transportTop * scale;
   return _PlayerFold(
-    progress: t,
     stageScale: ((1 - t) / scale).clamp(0.0, 1.0),
     child: ClipRRect(
       clipBehavior: t > 0 ? Clip.antiAlias : Clip.none,
@@ -95,36 +94,22 @@ Widget desktopPlayerTransition(
 // The transport keeps its top edge. The stage above it fits into the
 // remaining height as one layer, without laying out the lyrics again.
 class _PlayerFold extends InheritedWidget {
-  const _PlayerFold({
-    required this.progress,
-    required this.stageScale,
-    required super.child,
-  });
-  final double progress, stageScale;
+  const _PlayerFold({required this.stageScale, required super.child});
+  final double stageScale;
 
   @override
   bool updateShouldNotify(_PlayerFold oldWidget) =>
-      progress != oldWidget.progress || stageScale != oldWidget.stageScale;
+      stageScale != oldWidget.stageScale;
 }
 
 class _FoldingLayer extends StatelessWidget {
-  const _FoldingLayer({
-    this.controls = false,
-    this.covered = false,
-    required this.child,
-  });
-  final bool controls, covered;
+  const _FoldingLayer({this.covered = false, required this.child});
+  final bool covered;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     final fold = context.dependOnInheritedWidgetOfExactType<_PlayerFold>();
-    if (controls) {
-      return Opacity(
-        opacity: 1 - _lyricReveal(fold?.progress ?? 0, .32, .61),
-        child: child,
-      );
-    }
     return Transform.scale(
       alignment: Alignment.bottomCenter,
       scale: fold?.stageScale ?? 1,
@@ -211,12 +196,9 @@ extension _DesktopPlayerLayout on _PlayerPageState {
       clipBehavior: Clip.none,
       children: [
         const DesktopGlass.transport(),
-        _FoldingLayer(
-          controls: true,
-          child: Padding(
-            padding: safe.copyWith(top: 0),
-            child: _desktopControls(usableWidth, compact, queue: queue),
-          ),
+        Padding(
+          padding: safe.copyWith(top: 0),
+          child: _desktopControls(usableWidth, compact, queue: queue),
         ),
       ],
     );
@@ -352,6 +334,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
                               child: _PlayingDisc(
                                 key: transition?.target,
                                 track: art,
+                                diameter: diameter,
                                 playing: _app.playing,
                                 active: landed,
                                 tag: _discTag(art),
@@ -406,13 +389,7 @@ extension _DesktopPlayerLayout on _PlayerPageState {
           bottom: 0,
           left: 0,
           right: 0,
-          child: !shared
-              ? controls
-              : _layeredTransport(
-                  transition,
-                  foldOnExit: true,
-                  child: controls,
-                ),
+          child: _layeredTransport(transition, child: controls),
         ),
       ],
     );
@@ -556,7 +533,7 @@ Widget _horizontalControls({
       );
 
 // Keep an album-coloured wash while the first frame is being prepared.
-class _ListeningRoom extends StatelessWidget {
+class _ListeningRoom extends StatefulWidget {
   const _ListeningRoom({
     required this.palette,
     required this.sample,
@@ -573,37 +550,76 @@ class _ListeningRoom extends StatelessWidget {
   final bool active, playing;
 
   @override
-  Widget build(BuildContext context) {
-    final art = sample;
-    final still = RepaintBoundary(
-      child: CustomPaint(
-        painter: FilmLight(
-          palette.first,
-          palette.middle,
-          palette.last,
-          palette.accent,
-        ),
+  State<_ListeningRoom> createState() => _ListeningRoomState();
+}
+
+class _ListeningRoomState extends State<_ListeningRoom> {
+  // The renderer blends two valid sleeves itself. Keep it mounted across a
+  // missing cover until the opaque fallback has actually hidden the old one.
+  late _ArtworkPixels? _held = widget.sample;
+  late _CoverPalette _palette = widget.palette;
+  bool _recovering = false;
+
+  @override
+  void didUpdateWidget(_ListeningRoom oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.sample != null) {
+      _recovering = _held == null;
+      _held = widget.sample;
+      _palette = widget.palette;
+    }
+  }
+
+  Widget _still(_CoverPalette palette) => RepaintBoundary(
+    child: CustomPaint(
+      painter: FilmLight(
+        palette.first,
+        palette.middle,
+        palette.last,
+        palette.accent,
       ),
-    );
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final art = _held;
+    final missing = widget.sample == null;
     return IgnorePointer(
       child: Stack(
         fit: StackFit.expand,
         children: [
-          ColoredBox(color: palette.surface),
-          if (art == null)
-            still
-          else
+          ColoredBox(color: _palette.surface),
+          if (art != null)
             PipoHdrBackdrop(
               pixels: art.bytes,
               width: art.width,
               height: art.height,
-              shadowTone: palette.surface,
-              viewport: size,
-              clearance: clearance,
-              active: active,
-              playing: playing,
-              fallback: still,
+              shadowTone: _palette.surface,
+              viewport: widget.size,
+              clearance: widget.clearance,
+              active: widget.active,
+              playing: !missing && widget.playing,
+              fadingToFallback: missing,
+              revealingFromFallback: _recovering,
+              fallback: _still(_palette),
             ),
+          AnimatedOpacity(
+            key: const ValueKey('empty-sleeve'),
+            opacity: missing ? 1 : 0,
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : _coverFade,
+            onEnd: () {
+              if (widget.sample == null && _held != null) {
+                setState(() => _held = null);
+              }
+            },
+            child: ColoredBox(
+              color: _emptyRoom.surface,
+              child: _still(_emptyRoom),
+            ),
+          ),
           const RepaintBoundary(child: CustomPaint(painter: FilmGrain())),
         ],
       ),
@@ -615,6 +631,7 @@ class _PlayingDisc extends StatefulWidget {
   const _PlayingDisc({
     super.key,
     required this.track,
+    required this.diameter,
     required this.playing,
     required this.active,
     required this.hdrActive,
@@ -624,7 +641,7 @@ class _PlayingDisc extends StatefulWidget {
   final Track track;
   final bool playing, active, hdrActive;
   final String tag;
-  final double visible;
+  final double diameter, visible;
 
   @override
   State<_PlayingDisc> createState() => _PlayingDiscState();
@@ -634,16 +651,22 @@ class _PlayingDiscState extends State<_PlayingDisc> {
   // Focus changes the visible arc every frame but leaves the print intact.
   late Widget _disc = _print();
   late ImageProvider _cover = coverProvider(widget.track.cover);
+  late String? _settledCover = widget.track.cover;
+
+  void _onSettled(String source) {
+    if (mounted && source == widget.track.cover && source != _settledCover) {
+      setState(() => _settledCover = source);
+    }
+  }
 
   Widget _print() {
-    final face = DiscFace(
-      widget.track,
-      artwork: _PlayerPicture(
-        track: widget.track,
-        horizontal: true,
-        playing: widget.playing,
-        motion: widget.active,
-      ),
+    final face = _PlayerPicture(
+      track: widget.track,
+      horizontal: true,
+      playing: widget.playing,
+      motion: widget.active,
+      disc: true,
+      onSettled: _onSettled,
     );
     return DiscPlane.playing(
       child: Builder(
@@ -660,12 +683,52 @@ class _PlayingDiscState extends State<_PlayingDisc> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.track.cover != widget.track.cover) {
       _cover = coverProvider(widget.track.cover);
+      _settledCover = null;
     }
     if (!identical(oldWidget.track, widget.track) ||
         oldWidget.playing != widget.playing ||
         oldWidget.active != widget.active) {
       _disc = _print();
     }
+  }
+
+  Widget _dockFlight(
+    Animation<double> motion,
+    Animation<double> spin,
+    Widget face,
+  ) {
+    final initialDiameter = widget.diameter;
+    return PlayerHighRefresh.wrap(
+      AnimatedBuilder(
+        animation: motion,
+        child: RotationTransition(turns: spin, child: face),
+        builder: (_, print) {
+          // Hero follows the destination's top-left, but freezes the first
+          // measured size. Keep the print, hub and camera at the live player
+          // diameter even if the insets or transport change in flight.
+          final d = mounted ? widget.diameter : initialDiameter;
+          final t = motion.value;
+          final side = ui.lerpDouble(DesktopDock._discDiameter, d, t)!;
+          return OverflowBox(
+            alignment: Alignment.topLeft,
+            minWidth: d,
+            maxWidth: d,
+            minHeight: d,
+            maxHeight: d,
+            child: Transform.scale(
+              alignment: Alignment.topLeft,
+              scale: side / d,
+              child: DiscPlane.flight(
+                progress: t,
+                fromDisc: false,
+                child: print!,
+              ),
+            ),
+          );
+        },
+      ),
+      motion: motion,
+    );
   }
 
   @override
@@ -676,34 +739,35 @@ class _PlayingDiscState extends State<_PlayingDisc> {
     final reduce = MediaQuery.disableAnimationsOf(context);
     final phone = phoneLayout(context);
     final video = track.extra['motionArtworkUrl'];
-    final enhanced = track.cover.isEmpty
-        ? _disc
-        : PipoHdrCover(
-            image: _cover,
-            horizontal: true,
-            zoom: 1,
-            active:
-                widget.hdrActive &&
-                !(video is String && Uri.tryParse(video)?.scheme == 'https'),
-            disc: (
-              turns: spin,
-              seconds: widget.playing && widget.active && !reduce
-                  ? _spinPeriod.inMilliseconds / 1000
-                  : 0.0,
-              visible: visible,
-              projection: DiscPlane.playingProjection,
-            ),
-            child: _disc,
-          );
+    final enhanced = PipoHdrCover(
+      image: _cover,
+      horizontal: true,
+      zoom: 1,
+      fadeDuration: Duration.zero,
+      active:
+          widget.hdrActive &&
+          track.cover.isNotEmpty &&
+          _settledCover == track.cover &&
+          !(video is String && Uri.tryParse(video)?.scheme == 'https'),
+      disc: (
+        turns: spin,
+        seconds: widget.playing && widget.active && !reduce
+            ? _spinPeriod.inMilliseconds / 1000
+            : 0.0,
+        visible: visible,
+        projection: DiscPlane.playingProjection,
+      ),
+      child: _disc,
+    );
     final child =
         _queueTransition(context)?.landing(enhanced, track) ?? enhanced;
     if (reduce) return child;
     // Keep this provider paired with the captured track during a redirected
     // flight. A later track can replace the State's cover before landing.
     final cover = _cover;
-    final mini = phone && widget.tag.startsWith('mini:');
+    final mini = widget.tag.startsWith('mini:');
     // Keep only the moving print visible through the fixed transport glass.
-    return Hero(
+    final hero = Hero(
       tag: widget.tag,
       transitionOnUserGestures: phone,
       createRectTween: (a, b) => RectTween(begin: a, end: b),
@@ -727,9 +791,60 @@ class _PlayingDiscState extends State<_PlayingDisc> {
         // The dock has a 128px thumbnail. The player already requests the
         // original, so share its network image stream instead of decoding a
         // third size just for the shuttle. Keep local originals bounded.
-        final sharedCover = mini && !fan && !queue
+        final sharedCover = phone && mini && !fan && !queue
             ? _PlayerPicture.flightCover(context, track.cover, cover)
             : null;
+        if (mini && !fan && !queue) {
+          final fromDock =
+              from.findAncestorWidgetOfExactType<DesktopDock>() != null;
+          final toDock =
+              to.findAncestorWidgetOfExactType<DesktopDock>() != null;
+          if (fromDock || toDock) {
+            Widget face = DiscFace(
+              track,
+              artwork: sharedCover,
+              borrowPrint: phone,
+            );
+            final blend = from
+                .findAncestorStateOfType<_DiscHeroOriginState>()
+                ?.blend;
+            if (blend != null &&
+                blend.target == track.cover &&
+                blend.opacity < 1) {
+              // Fade from the actual departure mix. Flight progress runs
+              // forward on both routes, independently of disc geometry.
+              final travel = pushing ? animation : ReverseAnimation(animation);
+              final previous = blend.previous;
+              face = Stack(
+                fit: StackFit.expand,
+                children: [
+                  DiscFace(
+                    previous,
+                    artwork: _PlayerPicture.cover(
+                      context,
+                      previous.cover,
+                      coverProvider(previous.cover),
+                      width: fromDock ? 128 : null,
+                    ),
+                  ),
+                  FadeTransition(
+                    opacity: travel.drive(
+                      Tween<double>(begin: blend.opacity, end: 1),
+                    ),
+                    child: face,
+                  ),
+                ],
+              );
+            }
+            // The top route owns the clock, even when it is Settings and
+            // the player stays underneath. Always map dock = 0, player = 1.
+            return _dockFlight(
+              fromDock == pushing ? animation : ReverseAnimation(animation),
+              spin,
+              face,
+            );
+          }
+        }
         return AnimatedBuilder(
           animation: Listenable.merge([animation, spin]),
           child: DiscFace(
@@ -759,6 +874,7 @@ class _PlayingDiscState extends State<_PlayingDisc> {
       },
       child: child,
     );
+    return _DiscHeroOrigin(hero);
   }
 }
 

@@ -7,6 +7,7 @@ import 'catalog_cache.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show Orientation;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path/path.dart' as path;
@@ -56,6 +57,24 @@ class _PlayerFrameStats {
   }
 }
 
+// At most one current and one upcoming lookup. A queue handoff transfers
+// ownership of the in-flight request as well as any already resolved cover.
+class _ArtworkLookup {
+  _ArtworkLookup(this.original, this.motion);
+
+  final Track original;
+  final bool motion;
+  Track? display;
+  PublicArtworkRequest? request;
+  Timer? delay;
+
+  void cancel() {
+    delay?.cancel();
+    request?.close();
+    request = null;
+  }
+}
+
 class AppState extends PlaybackEngine {
   final stack = <PageId>[PageId.welcome];
   @override
@@ -67,6 +86,7 @@ class AppState extends PlaybackEngine {
   bool get playerStartsWithLyrics => _playerStartsWithLyrics;
   int _generation = 0, _accountQuery = 0;
   Future<void>? _refreshingAccounts;
+  bool _checkingAccountStatus = false;
   Completer<void>? _signingOut;
   bool _disposed = false;
   late final SharedPreferences storage;
@@ -253,32 +273,59 @@ class AppState extends PlaybackEngine {
   }
 
   static const _coverChannel = MethodChannel('app.pipo.flutter/cover');
-  bool _portraitLocked = false;
+  Orientation? _playerOrientation;
+
+  // The full queue shares the player's controls, unlike the mini-player queue.
+  bool get _hasPlayerControls =>
+      page == PageId.player ||
+      (page == PageId.queue &&
+          stack.length > 1 &&
+          stack[stack.length - 2] == PageId.player);
 
   @override
-  Future<void> returnToPortrait() async {
-    if (!isPhoneDevice || page != PageId.player || _portraitLocked) return;
-    _portraitLocked = true;
-    _coverChannel.setMethodCallHandler((call) async {
-      if (call.method == 'upright') _releasePortrait();
-    });
+  Future<void> setPlayerOrientation(Orientation target) async {
+    if (!isPhoneDevice || !_hasPlayerControls || _playerOrientation == target) {
+      return;
+    }
+    if (_playerOrientation == Orientation.portrait) _stopPortraitWatch();
+    _playerOrientation = target;
     try {
-      await SystemChrome.setPreferredOrientations([
-        DeviceOrientation.portraitUp,
-      ]);
-      if (_portraitLocked) await _coverChannel.invokeMethod<void>('portrait');
+      await SystemChrome.setPreferredOrientations(
+        target == Orientation.landscape
+            ? [
+                DeviceOrientation.landscapeLeft,
+                DeviceOrientation.landscapeRight,
+              ]
+            : [DeviceOrientation.portraitUp],
+      );
+      // Manual landscape lasts until the user switches back or leaves the
+      // player. As before, release portrait once the phone itself is upright.
+      if (_playerOrientation != target || target == Orientation.landscape) {
+        return;
+      }
+      _coverChannel.setMethodCallHandler((call) async {
+        if (call.method == 'upright' &&
+            _playerOrientation == Orientation.portrait) {
+          _releasePlayerOrientation();
+        }
+      });
+      await _coverChannel.invokeMethod<void>('portrait');
     } on PlatformException {
-      _releasePortrait();
+      if (_playerOrientation == target) _releasePlayerOrientation();
     } on MissingPluginException {
-      _releasePortrait();
+      if (_playerOrientation == target) _releasePlayerOrientation();
     }
   }
 
-  void _releasePortrait() {
-    if (!_portraitLocked) return;
-    _portraitLocked = false;
+  void _stopPortraitWatch() {
     _coverChannel.setMethodCallHandler(null);
     unawaited(_stopWatchingOrientation());
+  }
+
+  void _releasePlayerOrientation() {
+    if (_playerOrientation == null) return;
+    if (_playerOrientation == Orientation.portrait) _stopPortraitWatch();
+    _playerOrientation = null;
     unawaited(SystemChrome.setPreferredOrientations([]));
   }
 
@@ -422,7 +469,7 @@ class AppState extends PlaybackEngine {
     listening.correctionCaption.addListener(_showCorrection);
     if (supportsListeningRoom) room.addListener(_roomChanged);
     await initEngine();
-    addListener(_onArtworkTrackChanged);
+    addListener(_syncArtwork);
     if (migrated || migrateSources) {
       // The effective view is usable even if this disk write must be retried
       // with the next settings change.
@@ -604,7 +651,6 @@ class AppState extends PlaybackEngine {
       heroTag = 'queue:${current?.key}';
     }
     if (destination == PageId.player) _playerStartsWithLyrics = showLyrics;
-    if (page == PageId.player) _releasePortrait();
     if (destination != PageId.queue && destination != PageId.player) {
       heroTag = null;
     }
@@ -620,6 +666,7 @@ class AppState extends PlaybackEngine {
     } else {
       stack.add(destination);
     }
+    if (!_hasPlayerControls) _releasePlayerOrientation();
     routeChanges.value++;
     _updateVisibility();
     if (destination == PageId.taste) {
@@ -636,8 +683,8 @@ class AppState extends PlaybackEngine {
   @override
   void back() {
     if (stack.length > 1) {
-      if (page == PageId.player) _releasePortrait();
       stack.removeLast();
+      if (!_hasPlayerControls) _releasePlayerOrientation();
       if (![PageId.player, PageId.queue].contains(page)) heroTag = null;
       routeChanges.value++;
       _updateVisibility();
@@ -756,28 +803,48 @@ class AppState extends PlaybackEngine {
   }
 
   @override
-  Future<void> refreshAccounts({String? connectedProvider}) async {
+  Future<void> refreshAccounts({
+    String? connectedProvider,
+    bool syncLibrary = true,
+  }) async {
     while (_signingOut != null) {
       await _signingOut!.future;
       if (connectedProvider == null && accounts.isEmpty) return;
     }
     if (_disposed) return;
     final pending = _refreshingAccounts;
-    if (connectedProvider == null && pending != null) return pending;
-    final request = _loadAccounts(connectedProvider: connectedProvider);
+    // A full refresh after login must supersede a Settings-only check that
+    // may already have read the previous account.
+    if (connectedProvider == null &&
+        pending != null &&
+        (!syncLibrary || !_checkingAccountStatus)) {
+      return pending;
+    }
+    _checkingAccountStatus = !syncLibrary && connectedProvider == null;
+    final request = _loadAccounts(
+      connectedProvider: connectedProvider,
+      statusOnly: _checkingAccountStatus,
+    );
     _refreshingAccounts = request;
     try {
       await request;
     } finally {
-      if (identical(_refreshingAccounts, request)) _refreshingAccounts = null;
+      if (identical(_refreshingAccounts, request)) {
+        _refreshingAccounts = null;
+        _checkingAccountStatus = false;
+      }
     }
   }
 
   Future<void> _loadAccounts({
     String? connectedProvider,
     bool restoreSaved = false,
+    bool statusOnly = false,
   }) async {
-    final id = ++_accountQuery;
+    // Opening Settings verifies the profiles but must not supersede a library
+    // refresh or home ranking already in progress for the same accounts.
+    var id = statusOnly ? _accountQuery : ++_accountQuery;
+    final qqReady = _qqAccountReady;
     final route = routeChanges.value;
     final updated = Json.of(accounts);
     final verified = <String>{};
@@ -814,6 +881,10 @@ class AppState extends PlaybackEngine {
     final previous = _owner;
     accounts = updated;
     final ownerChanged = previous != _owner;
+    final availabilityChanged = qqReady != _qqAccountReady;
+    if (statusOnly && (ownerChanged || availabilityChanged)) {
+      id = ++_accountQuery;
+    }
     if (ownerChanged) {
       _generation++;
       playbackSelectionRevision++;
@@ -849,7 +920,12 @@ class AppState extends PlaybackEngine {
     }
     _changed();
     if (!persisted) report('账号状态保存失败，请重试');
-    await refresh();
+    if (!statusOnly ||
+        ownerChanged ||
+        availabilityChanged ||
+        !_directoryComplete) {
+      await refresh();
+    }
   }
 
   @override
@@ -861,6 +937,7 @@ class AppState extends PlaybackEngine {
     if (_disposed || !accounts.containsKey(provider)) return;
     final done = _signingOut = Completer<void>();
     _refreshingAccounts = null;
+    _checkingAccountStatus = false;
     final id = ++_accountQuery;
     final bool persisted;
     try {
@@ -1905,71 +1982,119 @@ class AppState extends PlaybackEngine {
 
   @override
   Track? get artworkTrack {
-    if (room.active) return room.current;
-    final original = super.current;
-    return identical(original, _artSource)
-        ? _displayTrack ?? original
-        : original;
+    final track = current;
+    if (room.active || !identical(_art?.original, track)) return track;
+    return _art?.display ?? track;
   }
 
-  Track? _displayTrack, _artSource, _observedArtworkTrack;
-  PublicArtworkRequest? _artworkRequest;
-
-  void _onArtworkTrackChanged() {
-    final track = room.active ? null : super.current;
-    if (identical(track, _observedArtworkTrack)) return;
-    _observedArtworkTrack = track;
-    _syncArtwork();
+  Track? get _nextPrint {
+    if (_disposed || !_foreground || !playing || loading) {
+      return null;
+    }
+    if (room.active) {
+      return room.index < 0 ? null : room.queue.elementAtOrNull(room.index + 1);
+    }
+    return super.nextArtworkTrack;
   }
+
+  @override
+  Track? get nextArtworkTrack {
+    final track = _nextPrint;
+    return identical(_upcomingArt?.original, track)
+        ? _upcomingArt?.display ?? track
+        : track;
+  }
+
+  _ArtworkLookup? _art, _upcomingArt;
 
   void _resetArtwork() {
-    _artworkRequest?.close();
-    _artworkRequest = null;
-    _displayTrack = _artSource = null;
+    _art?.cancel();
+    _upcomingArt?.cancel();
+    _art = _upcomingArt = null;
   }
 
   void _syncArtwork() {
     final track = super.current;
-    final visible = _foreground && page == PageId.player && !room.active;
-    if (!visible || track == null || _disposed) {
-      if (_artworkRequest != null || !identical(track, _artSource)) {
+    if (_disposed ||
+        !_foreground ||
+        page != PageId.player ||
+        room.active ||
+        track == null) {
+      _upcomingArt?.cancel();
+      _upcomingArt = null;
+      if (_art?.request != null || !identical(_art?.original, track)) {
         _resetArtwork();
       }
       return;
     }
-    if (identical(_artSource, track)) return;
-    _resetArtwork();
+
     final motion = pref('publicMotionArtwork', false);
-    if (track.cover.trim().isNotEmpty && !motion) return;
-    _artSource = track;
-    unawaited(_requestArtwork(track, motion: motion));
+    if (!identical(track, _art?.original) || _art?.motion != motion) {
+      _art?.cancel();
+      if (identical(track, _upcomingArt?.original) &&
+          _upcomingArt?.motion == motion) {
+        final promoted = _art = _upcomingArt!;
+        _upcomingArt = null;
+        if (promoted.request == null && promoted.display == null) {
+          // An offline or timed-out prefetch must not consume the current
+          // song's normal lookup. Reuse successful and in-flight requests.
+          promoted.delay?.cancel();
+          promoted.delay = null;
+          unawaited(_requestArtwork(promoted));
+        }
+      } else {
+        _art = _ArtworkLookup(track, motion);
+        if (track.cover.trim().isEmpty || motion) {
+          unawaited(_requestArtwork(_art!));
+        }
+      }
+    }
+    final next = _nextPrint;
+    if (identical(next, _upcomingArt?.original) &&
+        _upcomingArt?.motion == motion) {
+      return;
+    }
+    _upcomingArt?.cancel();
+    _upcomingArt = null;
+    if (next == null || (next.cover.trim().isNotEmpty && !motion)) return;
+    final lookup = _upcomingArt = _ArtworkLookup(next, motion);
+    // Rapid skips should not each start an anonymous catalogue lookup.
+    lookup.delay = Timer(const Duration(milliseconds: 450), () {
+      lookup.delay = null;
+      if (identical(_upcomingArt, lookup) && identical(_nextPrint, next)) {
+        unawaited(_requestArtwork(lookup));
+      }
+    });
   }
 
-  Future<void> _requestArtwork(Track track, {required bool motion}) async {
-    final request = _artworkRequest = PublicArtworkRequest();
+  Future<void> _requestArtwork(_ArtworkLookup lookup) async {
+    final track = lookup.original;
+    final request = lookup.request = PublicArtworkRequest();
     try {
-      final result = await request.load(track, motion: motion);
-      if (_disposed ||
-          !identical(request, _artworkRequest) ||
-          !identical(track, super.current) ||
-          result == null) {
+      final result = await request.load(track, motion: lookup.motion);
+      if (_disposed || !identical(request, lookup.request) || result == null) {
         return;
       }
-      _displayTrack = Track.fromJson({
+      lookup.display = Track.fromJson({
         ...track.toJson(),
         if (track.cover.trim().isEmpty && result.cover != null)
           'cover': result.cover,
         if (result.motion != null)
           'extra': {...track.extra, 'motionArtworkUrl': result.motion},
       });
-      _changed();
+      if (identical(_art, lookup) ||
+          (identical(_upcomingArt, lookup) && result.cover != null)) {
+        _changed();
+      }
     } catch (e) {
-      if (!_disposed && identical(request, _artworkRequest)) {
+      if (!_disposed &&
+          identical(_art, lookup) &&
+          identical(request, lookup.request)) {
         _record('artwork', e);
       }
     } finally {
       request.close();
-      if (identical(request, _artworkRequest)) _artworkRequest = null;
+      if (identical(request, lookup.request)) lookup.request = null;
     }
   }
 
@@ -2122,8 +2247,8 @@ class AppState extends PlaybackEngine {
     for (final finish in _playerSamples.values.toList()) {
       finish();
     }
-    removeListener(_onArtworkTrackChanged);
-    _releasePortrait();
+    removeListener(_syncArtwork);
+    _releasePlayerOrientation();
     _resetArtwork();
     listening.correctionCaption.removeListener(_showCorrection);
     listening.dispose();

@@ -125,12 +125,18 @@ final class PlayerBackdrop {
     private var surfaces: BackdropSurfaces?
     private var blurredState: SIMD4<Float>?
     private var art: MTLTexture?
-    private typealias Sleeve = (previous: MTLTexture?, current: MTLTexture, weight: Float)
+    private typealias Sleeve = (
+        previous: MTLTexture?, current: MTLTexture, weight: Float,
+        fromTone: SIMD4<Float>, shownTone: SIMD4<Float>, progress: Double
+    )
     private var published: Sleeve?
     private var viewport: CGSize = .zero
     private var ambient = SIMD4<Float>(0.3, 0.3, 0.4, 0.35)
     private var limits = SIMD4<Float>(0.35, 0.5, 1, 0)
     private var edr: CAMetalLayer?
+    private static let edgeFadeSeconds = 1.1
+    private var edgeOpacity: Float = 1
+    private var edgeFade: (from: Float, start: Double)?
     private var timer: Timer?
     private var moving = false
     private(set) var active = false
@@ -140,7 +146,14 @@ final class PlayerBackdrop {
     private var stopped = false
     private var elapsed: Double = 0
     private var lastTime = CACurrentMediaTime()
-    private var transition: Double?
+    private static let fadeSeconds = 1.66
+    private var fadeStart: Double?
+    private var reduce = false
+    private var revision = 0
+    private var fading: Bool {
+        guard !reduce, let published else { return false }
+        return published.current !== art || published.previous != nil
+    }
     private var ready: FlutterResult?
 
     nonisolated static func prepare() {
@@ -182,12 +195,21 @@ final class PlayerBackdrop {
                 uploaded.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
                                  withBytes: bytes.baseAddress!, bytesPerRow: 4 * width)
             }
-            transition = CACurrentMediaTime()
+            revision &+= 1
+            fadeStart = nil
             art = uploaded
             blurredState = nil
         }
         guard art != nil, surfaces != nil, !stopped else { result(nil); return }
-        if reduce { transition = nil }
+        if self.reduce != reduce {
+            revision &+= 1
+            fadeStart = nil
+            self.reduce = reduce
+        }
+        updateEdgeOpacity(
+            args["fadingToFallback"] as? Bool == true ? 0 : 1,
+            revealing: args["revealingFromFallback"] as? Bool == true
+        )
         ambient = SIMD4(Float(tint[0]), Float(tint[1]), Float(tint[2]), Float(safe[0]))
         limits.x = Float(safe[0])
         limits.y = Float(safe[1])
@@ -204,9 +226,46 @@ final class PlayerBackdrop {
         if active {
             requestFrame()
         } else {
+            revision &+= 1
+            fadeStart = nil
             pending = false
         }
         schedule()
+    }
+
+    // Flutter's opaque fallback covers the SDR texture but cannot cover this
+    // native layer. Mirror its linear opacity, including a mid-fade reversal.
+    private func updateEdgeOpacity(_ target: Float, revealing: Bool) {
+        guard revealing || edgeOpacity != target || (reduce && edgeFade != nil) else { return }
+        let now = CACurrentMediaTime()
+        var from = edgeOpacity
+        if revealing {
+            from = 0
+        } else if let edgeFade {
+            let t = Float(min(1, (now - edgeFade.start) / Self.edgeFadeSeconds))
+            from = edgeFade.from + (edgeOpacity - edgeFade.from) * t
+        }
+        edgeOpacity = target
+        edgeFade = reduce || from == target ? nil : (from, now)
+        if let edr { applyEdgeOpacity(edr) }
+    }
+
+    private func applyEdgeOpacity(_ layer: CAMetalLayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        layer.removeAnimation(forKey: "fallbackOpacity")
+        layer.opacity = edgeOpacity
+        guard let edgeFade, CACurrentMediaTime() - edgeFade.start < Self.edgeFadeSeconds
+        else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = edgeFade.from
+        fade.toValue = edgeOpacity
+        fade.duration = Self.edgeFadeSeconds
+        // Reattaching on an EDR display must not restart the transition.
+        fade.beginTime = layer.convertTime(edgeFade.start, from: nil)
+        fade.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(fade, forKey: "fallbackOpacity")
     }
 
     // Keep the SDR texture beneath Flutter content. Only the extra edge
@@ -237,14 +296,17 @@ final class PlayerBackdrop {
         }
         layer.frame = host.bounds
         layer.drawableSize = surfaces.size
-        if layer.superlayer !== host { host.addSublayer(layer) }
+        if layer.superlayer !== host {
+            host.addSublayer(layer)
+            applyEdgeOpacity(layer)
+        }
         CATransaction.commit()
         limits.z = limit
         requestFrame()
     }
 
     private func schedule() {
-        if stopped || !active || (!moving && transition == nil) {
+        if stopped || !active || (!moving && !fading) {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {
@@ -275,10 +337,15 @@ final class PlayerBackdrop {
         let now = CACurrentMediaTime()
         if moving { elapsed += min(0.15, now - lastTime) }
         lastTime = now
-        let t = published == nil ? 1 : transition.map { min(1, (now - $0) / 1.66) } ?? 1
-        if t == 1 && transition != nil {
-            transition = nil
-            schedule()
+        let t: Double
+        if !fading {
+            t = 1
+        } else if let fadeStart {
+            t = min(1, max(0, (now - fadeStart) / Self.fadeSeconds))
+        } else {
+            // A hidden window keeps its last published progress. A newly
+            // uploaded sleeve starts at zero when its first frame is ready.
+            t = published?.current === art ? (published?.progress ?? 0) : 0
         }
         let state = SIMD4(Float(viewport.width), Float(viewport.height), Float(elapsed),
                           Float(t * t * (3 - 2 * t)))
@@ -299,7 +366,9 @@ final class PlayerBackdrop {
         // Resolve the start only after the preceding GPU write has completed.
         // An upload alone never makes an intermediate sleeve visible.
         var previous: MTLTexture?
+        var fromTone = ambient
         if t < 1, let published {
+            fromTone = published.current === art ? published.fromTone : published.shownTone
             if published.current === art || published.weight == 0 {
                 previous = published.previous
             } else if let old = published.previous, published.weight < 1 {
@@ -326,7 +395,9 @@ final class PlayerBackdrop {
             surfaces.blur.encode(commandBuffer: commands, sourceTexture: surfaces.layers,
                                  destinationTexture: surfaces.blurred)
         }
-        guard pass(device.grade, [surfaces.blurred, output.2], ambient)
+        var tone = previous == nil ? ambient : fromTone + (ambient - fromTone) * state.w
+        tone.w = ambient.w // The current viewport's safe inset is not a colour.
+        guard pass(device.grade, [surfaces.blurred, output.2], tone)
         else { ready?(nil); ready = nil; return }
         if let drawable = edr?.nextDrawable(),
             pass(device.highlight, [output.2, drawable.texture], limits) {
@@ -334,27 +405,45 @@ final class PlayerBackdrop {
         }
         blurredState = previous == nil ? state : nil
         // Steady motion reuses the same sleeve, without retaining a new snapshot.
-        let changed = previous != nil || published?.previous != nil || published?.current !== art
-        writing = (output.0, output.1, changed ? (previous, art, state.w) : nil)
+        let changed = previous != nil || published?.previous != nil ||
+            published?.current !== art || published?.shownTone != tone
+        writing = (output.0, output.1, changed ? (previous, art, state.w, fromTone, tone, t) : nil)
+        let revision = self.revision
         commands.addCompletedHandler { [self] finished in
             let ok = finished.status == .completed
             Task { @MainActor in
                 guard let writing = self.writing else { return }
                 self.writing = nil
                 guard !self.stopped else { return }
+                defer {
+                    if self.pending {
+                        self.pending = false
+                        self.requestFrame()
+                    }
+                }
+                // Do not publish a late write over a newer selection or
+                // complete the first-frame callback belonging to that request.
+                guard self.active, self.revision == revision else {
+                    self.blurredState = nil
+                    return
+                }
                 if ok {
                     self.texture.publish(writing.0)
-                    if let sleeve = writing.2 { self.published = sleeve }
-                    if self.active { self.registry?.textureFrameAvailable(self.textureID) }
+                    if let sleeve = writing.2 {
+                        self.published = sleeve
+                        if sleeve.previous == nil {
+                            self.fadeStart = nil
+                            self.schedule()
+                        } else if self.fadeStart == nil {
+                            self.fadeStart = CACurrentMediaTime() - sleeve.progress * Self.fadeSeconds
+                        }
+                    }
+                    self.registry?.textureFrameAvailable(self.textureID)
                 } else {
                     self.blurredState = nil
                 }
                 self.ready?(ok ? self.textureID : nil)
                 self.ready = nil
-                if self.pending {
-                    self.pending = false
-                    self.requestFrame()
-                }
             }
         }
         commands.commit()

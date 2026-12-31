@@ -283,9 +283,8 @@ extension _NormalSeamless on PlaybackEngine {
 
   Future<_MediaInput?> _localForSplice(_MediaInput input) async {
     final file = input.cacheFile ?? File(input.localPath!);
-    if (!await _cache.complete(file)) return null;
-    final stat = await file.stat();
-    if (stat.size <= 0) return null;
+    final stat = await _cache.completedStat(file);
+    if (stat == null) return null;
     // Keep variants separate, matching the lyric recording's structure key.
     final variant = input.cacheFile == null
         ? stat.modified.microsecondsSinceEpoch

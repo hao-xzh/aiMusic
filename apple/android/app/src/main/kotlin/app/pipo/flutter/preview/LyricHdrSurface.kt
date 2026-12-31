@@ -485,7 +485,7 @@ private class SweepInk {
         val saved = canvas.save()
         if (canvas.clipRect(clip)) {
             canvas.saveLayer(clip, null)
-            val local = canvas.save()
+            val local = if (rtl) canvas.save() else 0
             if (rtl) canvas.scale(-1f, 1f, clip.centerX(), 0f)
             // Include the already-sung part in the very same sample as the feather.
             // A long word can only cross the texture boundary in solid, identical ink.
@@ -503,7 +503,7 @@ private class SweepInk {
                 fadePaint.shader = front
                 canvas.drawRect(clip, fadePaint)
             }
-            canvas.restoreToCount(local)
+            if (rtl) canvas.restoreToCount(local)
             maskPaint.alpha = (opacity * 255f).roundToInt()
             canvas.drawBitmap(mask, null, bounds, maskPaint)
             if (placement.fade != null &&
@@ -519,7 +519,7 @@ private class SweepInk {
     private fun coat(canvas: Canvas, source: Rect?, emphasis: Float) {
         texture.alpha = 255
         canvas.drawBitmap(active.normal, source, destination, texture)
-        if (emphasis > 0f) {
+        if (emphasis * 255f >= .5f) {
             texture.alpha = (emphasis * 255f).roundToInt()
             canvas.drawBitmap(active.sustained, source, destination, texture)
         }

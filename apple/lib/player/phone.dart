@@ -45,6 +45,10 @@ extension _PhonePlayerLayout on _PlayerPageState {
         _menuTrackKey == null &&
         _hdrRouteReady &&
         PhoneRouteFocus.isCurrent(context);
+    final autoHide = wide && app.pref('landscapeAutoHideControls', false);
+    final VoidCallback? wake = autoHide && active
+        ? () => transition.phoneControls.currentState?.reveal()
+        : null;
     widget.onKeepScreenOn?.call(
       this,
       stageVisible && app.page == PageId.player && app.playing,
@@ -69,15 +73,13 @@ extension _PhonePlayerLayout on _PlayerPageState {
             (_coveringRoute?.isAnimating ?? false));
     final title = playlistQueueTitles[app.queue] ?? app.current?.album ?? '';
     final header = Padding(
-      padding: EdgeInsets.only(left: headerLeft, right: headerRight),
+      padding: EdgeInsets.only(
+        left: headerLeft,
+        right: wide ? math.max(headerRight, 26.0) : headerRight,
+      ),
       child: Row(
         children: [
-          _PlayerButton(
-            focused ? '退出歌词聚焦' : '收起播放器',
-            wide ? app.back : _collapse,
-            glyph: _Glyph.down,
-            color: ink,
-          ),
+          _PlayerButton('收起播放器', app.back, glyph: _Glyph.down, color: ink),
           if (wide)
             SizedBox(
               width: math.max(
@@ -97,12 +99,13 @@ extension _PhonePlayerLayout on _PlayerPageState {
           if (wide)
             _PlayerButton(
               '返回竖屏',
-              () => unawaited(app.returnToPortrait()),
+              () => unawaited(app.setPlayerOrientation(Orientation.portrait)),
               glyph: _Glyph.portrait,
               color: ink,
               glyphSize: 23,
-            ),
-          SizedBox.square(dimension: 44, child: phoneSettingsButton(app)),
+            )
+          else
+            SizedBox.square(dimension: 44, child: phoneSettingsButton(app)),
         ],
       ),
     );
@@ -162,30 +165,37 @@ extension _PhonePlayerLayout on _PlayerPageState {
                         width: lyricWidth,
                         top: -lyricLift,
                         bottom: 0,
-                        child: FractionalTranslation(
-                          translation: !wide && _lyrics.isEmpty
-                              ? Offset(0, -diameter * visible / (2 * h))
-                              : Offset.zero,
-                          child: _QueueLyricCover(
-                            motion:
-                                transition.previewMotion.value ??
-                                (inQueue() ? _coveringRoute : null),
-                            child: _lines(
-                              palette,
-                              wide,
-                              visible: stageVisible,
-                              focus: focus?.value ?? 0,
-                              typeWindow: wide
-                                  ? h / (h + lyricLift)
-                                  : (1 - diameter * visible / h).clamp(
-                                      0.0,
-                                      1.0,
-                                    ),
-                              settled: settled,
-                              foregroundDisc:
-                                  art != null && settled && clip.right > 0
-                                  ? clip
-                                  : null,
+                        child: Listener(
+                          // Keep even the spaces between lyric lines out of
+                          // the background tap target without claiming a drag.
+                          behavior: wake != null && _lyrics.isNotEmpty
+                              ? HitTestBehavior.opaque
+                              : HitTestBehavior.deferToChild,
+                          child: FractionalTranslation(
+                            translation: !wide && _lyrics.isEmpty
+                                ? Offset(0, -diameter * visible / (2 * h))
+                                : Offset.zero,
+                            child: _QueueLyricCover(
+                              motion:
+                                  transition.previewMotion.value ??
+                                  (inQueue() ? _coveringRoute : null),
+                              child: _lines(
+                                palette,
+                                wide,
+                                visible: stageVisible,
+                                focus: focus?.value ?? 0,
+                                typeWindow: wide
+                                    ? h / (h + lyricLift)
+                                    : (1 - diameter * visible / h).clamp(
+                                        0.0,
+                                        1.0,
+                                      ),
+                                settled: settled,
+                                foregroundDisc:
+                                    art != null && settled && clip.right > 0
+                                    ? clip
+                                    : null,
+                              ),
                             ),
                           ),
                         ),
@@ -208,18 +218,19 @@ extension _PhonePlayerLayout on _PlayerPageState {
                                   ? art.title
                                   : (focused ? '退出歌词聚焦' : '聚焦歌词'),
                               button: wide ? null : true,
-                              onTap: toggleFocus,
+                              onTap: toggleFocus ?? wake,
                               onLongPress: () => _discActions(art),
                               child: GestureDetector(
                                 key: ValueKey(art.key),
                                 excludeFromSemantics: true,
-                                onTap: toggleFocus,
+                                onTap: toggleFocus ?? wake,
                                 onDoubleTap: () => app.go(PageId.chat),
                                 onLongPress: () => _discActions(art),
                                 onSecondaryTap: () => _discActions(art),
                                 child: _PlayingDisc(
                                   key: transition.target,
                                   track: art,
+                                  diameter: diameter,
                                   tag: _discTag(art),
                                   visible: visible,
                                   playing: app.playing,
@@ -262,17 +273,18 @@ extension _PhonePlayerLayout on _PlayerPageState {
     );
     final controls = _layeredTransport(
       transition,
+      wrapPanel: autoHide
+          ? (panel, reveal) => _AutoHideTransport(
+              key: transition.phoneControls,
+              enabled: active && reveal >= 1,
+              restore: queue || reveal <= 0,
+              child: panel,
+            )
+          : null,
       child: _PhoneTransport(
         app: app,
         focused: focused,
         lyrics: _loadingLyrics ? null : _lyrics,
-        onMore: (track) {
-          if (queue) {
-            transition.playerCatalogue?._playingActions(track);
-          } else {
-            _discActions(track);
-          }
-        },
         onLyrics: queue && !wide
             ? () => transition.playerCatalogue?._returnToLyrics(!_immersive)
             : toggleFocus,
@@ -296,6 +308,13 @@ extension _PhonePlayerLayout on _PlayerPageState {
           playing: app.playing,
           clearance: Offset(wide ? columnLeft / width : .49, .4),
         ),
+        // Behind the interactive stage, never above the CD or the lyrics.
+        if (wake != null)
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            excludeFromSemantics: true,
+            onTap: wake,
+          ),
         SafeArea(
           // The landscape status bar is hidden. Ignore a stale status inset
           // while rotating, but keep any real cutout along the top edge.
@@ -332,6 +351,112 @@ extension _PhonePlayerLayout on _PlayerPageState {
   }
 }
 
+// Slide only the live panel. Keeping its layout slot fixed prevents a hide
+// from shifting lyric hit targets or changing the disc's queue landing frame.
+class _AutoHideTransport extends StatefulWidget {
+  const _AutoHideTransport({
+    required super.key,
+    required this.enabled,
+    required this.restore,
+    required this.child,
+  });
+
+  final bool enabled;
+  final bool restore;
+  final Widget child;
+
+  @override
+  State<_AutoHideTransport> createState() => _AutoHideTransportState();
+}
+
+class _AutoHideTransportState extends State<_AutoHideTransport> {
+  Timer? _timer;
+  final _pointers = <int>{};
+  bool _hidden = false;
+  bool _offscreen = false;
+  bool get fullyHidden => _hidden && _offscreen;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleHide();
+  }
+
+  @override
+  void didUpdateWidget(_AutoHideTransport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled == oldWidget.enabled &&
+        widget.restore == oldWidget.restore) {
+      return;
+    }
+    // Reset behind the closed panel, never as a menu or a full page opens.
+    // The queue also shares the controls and keeps them in view.
+    if (widget.restore) _hidden = false;
+    _scheduleHide();
+  }
+
+  void _scheduleHide() {
+    _timer?.cancel();
+    if (!widget.enabled || _hidden || _pointers.isNotEmpty) return;
+    _timer = Timer(const Duration(seconds: 1), () {
+      setState(() => _hidden = true);
+    });
+  }
+
+  void reveal() {
+    if (!widget.enabled) return;
+    if (_hidden) setState(() => _hidden = false);
+    _scheduleHide();
+  }
+
+  void _release(PointerEvent event) {
+    _pointers.remove(event.pointer);
+    _scheduleHide();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
+    tween: Tween(end: _hidden ? 1 : 0),
+    duration: !widget.enabled || MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 200),
+    curve: Curves.easeOutCubic,
+    onEnd: () {
+      _offscreen = _hidden;
+      _scheduleHide();
+    },
+    child: Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        _pointers.add(event.pointer);
+        _timer?.cancel();
+      },
+      onPointerUp: _release,
+      onPointerCancel: _release,
+      child: widget.child,
+    ),
+    builder: (_, offset, panel) => IgnorePointer(
+      ignoring: _hidden,
+      child: ExcludeSemantics(
+        excluding: _hidden,
+        child: FractionalTranslation(
+          translation: Offset(0, offset),
+          child: Visibility.maintain(
+            visible: offset < 1,
+            child: TickerMode(enabled: offset < 1, child: panel!),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 // Only mute the hidden source. The overlay follows the shared rotation above
 // this subtree, including while a long press or a queue preview is held.
 Widget _phoneDiscVisibility({required bool hidden, required Widget child}) =>
@@ -343,8 +468,7 @@ Widget _phoneDiscVisibility({required bool hidden, required Widget child}) =>
 // The dock shows a small, rotating print.
 // Measure the actual print on demand, outside any Hero or rotation transform.
 class _PhoneDiscActions extends StatefulWidget {
-  _PhoneDiscActions(this.app, this.track, {required this.child})
-    : super(key: ValueKey(track.key));
+  const _PhoneDiscActions(this.app, this.track, {required this.child});
   final Pipo app;
   final Track track;
   final Widget child;
@@ -355,10 +479,24 @@ class _PhoneDiscActions extends StatefulWidget {
 
 class _PhoneDiscActionsState extends State<_PhoneDiscActions> {
   bool _raised = false;
+  int _generation = 0;
+  int? _longPressGeneration, _secondaryGeneration;
+
+  @override
+  void didUpdateWidget(_PhoneDiscActions oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Keep the print mounted for a cover fade. A menu opened on the old
+    // song must still lose ownership of its origin on a track change.
+    if (oldWidget.track.key != widget.track.key) {
+      _generation++;
+      _raised = false;
+    }
+  }
 
   Future<void> _more() async {
     final app = widget.app;
     final track = widget.track;
+    final generation = _generation;
     if (_raised || app.current?.key != track.key) return;
     setState(() => _raised = true);
     try {
@@ -367,20 +505,37 @@ class _PhoneDiscActionsState extends State<_PhoneDiscActions> {
         app,
         track,
         phoneDisc: DiscMenuOrigin.cover(
-          () => mounted && app.current?.key == track.key ? context : null,
+          () =>
+              mounted &&
+                  generation == _generation &&
+                  app.current?.key == track.key
+              ? context
+              : null,
           turns: DiscRotation.of(context),
         ),
       );
     } finally {
-      if (mounted) setState(() => _raised = false);
+      if (mounted && generation == _generation) setState(() => _raised = false);
     }
   }
 
   @override
   Widget build(BuildContext context) => GestureDetector(
     behavior: HitTestBehavior.opaque,
-    onLongPress: _more,
-    onSecondaryTap: _more,
+    onLongPressDown: (_) => _longPressGeneration = _generation,
+    onLongPressCancel: () => _longPressGeneration = null,
+    onLongPress: () {
+      final pressed = _longPressGeneration;
+      _longPressGeneration = null;
+      if (pressed == null || pressed == _generation) unawaited(_more());
+    },
+    onSecondaryTapDown: (_) => _secondaryGeneration = _generation,
+    onSecondaryTapCancel: () => _secondaryGeneration = null,
+    onSecondaryTap: () {
+      final pressed = _secondaryGeneration;
+      _secondaryGeneration = null;
+      if (pressed == null || pressed == _generation) unawaited(_more());
+    },
     child: _phoneDiscVisibility(hidden: _raised, child: widget.child),
   );
 }
@@ -402,14 +557,12 @@ class _PhoneTransport extends StatelessWidget {
   const _PhoneTransport({
     required this.app,
     required this.onLyrics,
-    required this.onMore,
     required this.onQueue,
     required this.focused,
     required this.lyrics,
   });
 
   final Pipo app;
-  final ValueChanged<Track> onMore;
   final VoidCallback? onLyrics;
   final VoidCallback onQueue;
   final bool focused;
@@ -456,22 +609,16 @@ class _PhoneTransport extends StatelessWidget {
             ),
           ),
         ),
-        if (!wide && track != null) ...[
-          if (track.provider == 'netease' || track.provider == 'qq')
-            _PlayerButton(
-              liked ? '取消喜欢' : '喜欢',
-              () => _favorite(track),
-              glyph: _Glyph.heart,
-              filled: liked,
-              color: liked ? DesktopPalette.gold : ink,
-            ),
+        if (!wide &&
+            track != null &&
+            (track.provider == 'netease' || track.provider == 'qq'))
           _PlayerButton(
-            '歌曲操作',
-            () => onMore(track),
-            color: ink,
-            icon: Icons.more_horiz_rounded,
+            liked ? '取消喜欢' : '喜欢',
+            () => _favorite(track),
+            glyph: _Glyph.heart,
+            filled: liked,
+            color: liked ? DesktopPalette.gold : ink,
           ),
-        ],
       ],
     );
     final queueButton = _QueueHandle(
@@ -520,13 +667,16 @@ class _PhoneTransport extends StatelessWidget {
           );
     final hasTranslation = lyrics?.any(_hasPhoneTranslation) == true;
     final persistentActions = <Widget>[
-      if (wide) queueButton,
-      _PlayerButton(
-        '音乐口味',
-        () => app.go(PageId.taste),
-        color: ink,
-        glyph: _Glyph.taste,
-      ),
+      if (wide)
+        queueButton
+      else
+        _PlayerButton(
+          '横屏模式',
+          () => unawaited(app.setPlayerOrientation(Orientation.landscape)),
+          color: ink,
+          glyph: _Glyph.landscape,
+          glyphSize: 23,
+        ),
     ];
     final actions = Row(
       mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
@@ -716,18 +866,6 @@ extension _PhoneQueueLayout on _QueuePageState {
         padding: EdgeInsets.only(bottom: panel.height),
         child: catalogue,
       ),
-    );
-  }
-
-  void _playingActions(Track track) {
-    final app = widget.app;
-    if (app.page != PageId.queue || app.current?.key != track.key) return;
-    if (_list) _showList(false);
-    // The user can be browsing a different disc. Centre the playing
-    // occurrence before using its live rim as the action menu's origin.
-    _playerShelf.currentState?._discActions(
-      app.index,
-      displayedQueue: app.queue,
     );
   }
 

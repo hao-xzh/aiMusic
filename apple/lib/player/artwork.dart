@@ -104,6 +104,94 @@ class _ArtworkSampleEntry {
 
 final _artworkSamples = <String, _ArtworkSampleEntry>{};
 
+// Warm only the actual successor, using the player's original and the dock's
+// thumbnail keys. Do not create another video decoder or keep frames ticking.
+class _UpcomingPrint {
+  _UpcomingPrint({this.fullSize = true});
+
+  final bool fullSize;
+  Timer? _delay;
+  String? _source;
+  ImageStream? _stream;
+  ImageStreamListener? _listener;
+
+  void schedule(
+    BuildContext context,
+    String? source, {
+    required String? current,
+    required bool Function(String) stillNext,
+  }) {
+    if (source == null || source.isEmpty || source == current) {
+      clear();
+      return;
+    }
+    if (source == _source) return;
+    clear();
+    _source = source;
+    _delay = Timer(const Duration(milliseconds: 350), () {
+      _delay = null;
+      if (!context.mounted || !stillNext(source)) {
+        clear();
+        return;
+      }
+      final image = coverProvider(source);
+      final configuration = createLocalImageConfiguration(context);
+      if (fullSize) {
+        unawaited(
+          precacheImage(
+            image,
+            context,
+            onError: (_, _) {
+              // Failed original streams can otherwise be replayed as a cache hit
+              // when the track becomes current. Leave all thumbnail keys alone.
+              unawaited(image.evict(configuration: configuration));
+            },
+          ),
+        );
+        if (_artworkSamples.containsKey(source)) return;
+      }
+      final thumbnail = ResizeImage.resizeIfNeeded(128, null, image);
+      final stream = _stream = thumbnail.resolve(configuration);
+      late final ImageStreamListener listener;
+      listener = ImageStreamListener(
+        (frame, _) {
+          try {
+            if (!identical(listener, _listener)) return;
+            _detach();
+            if (stillNext(source)) {
+              unawaited(
+                _samplePlayerArtwork(source, frame.image).then((pixels) {
+                  if (pixels != null && stillNext(source)) pixels.roomPalette;
+                }),
+              );
+            }
+          } finally {
+            frame.dispose();
+          }
+        },
+        onError: (_, _) {
+          if (identical(listener, _listener)) _detach();
+        },
+      );
+      _listener = listener;
+      stream.addListener(listener);
+    });
+  }
+
+  void _detach() {
+    if (_listener != null) _stream?.removeListener(_listener!);
+    _stream = null;
+    _listener = null;
+  }
+
+  void clear() {
+    _delay?.cancel();
+    _delay = null;
+    _detach();
+    _source = null;
+  }
+}
+
 Future<_ArtworkPixels?> _samplePlayerArtwork(String url, ui.Image source) {
   final cached = _artworkSamples.remove(url);
   if (cached != null) {
@@ -293,77 +381,82 @@ class _PlayerArtwork extends StatelessWidget {
       shaderCallback: _coverGradient(horizontal).createShader,
       child: cover,
     );
-    final enhanced = source.isEmpty
-        ? art
-        : PipoHdrCover(
-            image: coverProvider(source),
-            horizontal: horizontal,
-            zoom: zoom,
-            exclude: hdrExclusions,
-            active: hdrActive && !showMotion,
-            child: art,
-          );
+    final enhanced = PipoHdrCover(
+      image: coverProvider(source),
+      horizontal: horizontal,
+      zoom: zoom,
+      exclude: hdrExclusions,
+      active: hdrActive && source.isNotEmpty && !showMotion,
+      child: art,
+    );
     return ClipRect(
       child: RepaintBoundary(
-        child: heroTag == null || track == null || source.isEmpty
-            ? enhanced
-            : Hero(
-                tag: heroTag!,
-                flightShuttleBuilder:
-                    (context, animation, direction, from, to) {
-                      final entering = direction == HeroFlightDirection.push;
-                      final image = Image(
-                        excludeFromSemantics: true,
-                        image: coverProvider(source),
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) =>
-                            Image.asset(defaultCover, fit: BoxFit.cover),
-                      );
-                      return AnimatedBuilder(
-                        animation: animation,
-                        child: image,
-                        builder: (_, child) {
-                          final mix = entering
-                              ? animation.value
-                              : 1 - animation.value;
-                          return ShaderMask(
-                            blendMode: BlendMode.dstIn,
-                            shaderCallback: (bounds) => LinearGradient(
-                              begin: horizontal
-                                  ? Alignment.centerLeft
-                                  : Alignment.topCenter,
-                              end: horizontal
-                                  ? Alignment.centerRight
-                                  : Alignment.bottomCenter,
-                              colors: [
-                                Colors.black,
-                                Colors.black,
-                                Colors.black.withValues(alpha: 1 - .72 * mix),
-                                Colors.black.withValues(alpha: 1 - mix),
-                              ],
-                              stops: const [0, .65, .91, 1],
-                            ).createShader(bounds),
-                            child: child,
-                          );
-                        },
-                      );
-                    },
-                child: enhanced,
-              ),
+        child: HeroMode(
+          enabled: heroTag != null && track != null && source.isNotEmpty,
+          child: Hero(
+            tag: heroTag ?? this,
+            flightShuttleBuilder: (context, animation, direction, from, to) {
+              final fromPlayer =
+                  from.findAncestorWidgetOfExactType<_PlayerArtwork>() != null;
+              final playerOnTop =
+                  fromPlayer == (direction == HeroFlightDirection.pop);
+              final image = Image(
+                excludeFromSemantics: true,
+                image: coverProvider(source),
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) =>
+                    Image.asset(defaultCover, fit: BoxFit.cover),
+              );
+              return AnimatedBuilder(
+                animation: animation,
+                child: image,
+                builder: (_, child) {
+                  final mix = playerOnTop
+                      ? animation.value
+                      : 1 - animation.value;
+                  return ShaderMask(
+                    blendMode: BlendMode.dstIn,
+                    shaderCallback: (bounds) => LinearGradient(
+                      begin: horizontal
+                          ? Alignment.centerLeft
+                          : Alignment.topCenter,
+                      end: horizontal
+                          ? Alignment.centerRight
+                          : Alignment.bottomCenter,
+                      colors: [
+                        Colors.black,
+                        Colors.black,
+                        Colors.black.withValues(alpha: 1 - .72 * mix),
+                        Colors.black.withValues(alpha: 1 - mix),
+                      ],
+                      stops: const [0, .65, .91, 1],
+                    ).createShader(bounds),
+                    child: child,
+                  );
+                },
+              );
+            },
+            child: enhanced,
+          ),
+        ),
       ),
     );
   }
 }
 
-class _PlayerPicture extends StatelessWidget {
+class _PlayerPicture extends StatefulWidget {
   const _PlayerPicture({
     required this.track,
     required this.horizontal,
     required this.playing,
     required this.motion,
+    this.disc = false,
+    this.mini = false,
+    this.onSettled,
   });
   final Track? track;
-  final bool horizontal, playing, motion;
+  final bool horizontal, playing, motion, disc, mini;
+  final ValueChanged<String>? onSettled;
 
   // Small dock and list thumbnails can hand off directly to the player's
   // network image. Preserve bounded shuttle decodes for local originals.
@@ -387,46 +480,222 @@ class _PlayerPicture extends StatelessWidget {
     ImageProvider image, {
     ImageFrameBuilder? observeFrame,
     ImageErrorListener? observeError,
+    VoidCallback? onReady,
+    int? width,
   }) {
-    final pending = phoneLayout(context) ? DiscFace.pendingPrint(source) : null;
+    final pending = phoneLayout(context)
+        ? DiscFace.pendingPrint(source, decodingWidth: width)
+        : null;
     return Image(
       key: ValueKey(source),
       excludeFromSemantics: true,
-      image: image,
+      image: ResizeImage.resizeIfNeeded(width, null, image),
       fit: BoxFit.cover,
-      frameBuilder: observeFrame == null
+      frameBuilder: observeFrame == null && onReady == null
           ? pending
           : (context, child, frame, sync) {
-              observeFrame(context, child, frame, sync);
+              if (frame != null) onReady?.call();
+              observeFrame?.call(context, child, frame, sync);
               return pending?.call(context, child, frame, sync) ?? child;
             },
       errorBuilder: (_, error, stack) {
         observeError?.call(error, stack);
-        return Image.asset(defaultCover, fit: BoxFit.cover);
+        return Image.asset(
+          defaultCover,
+          cacheWidth: width,
+          fit: BoxFit.cover,
+          frameBuilder: (_, child, frame, _) {
+            if (frame != null) onReady?.call();
+            return child;
+          },
+        );
       },
     );
   }
 
   @override
-  Widget build(BuildContext context) => ObservedPlaybackArtwork(
-    surface: 'player_cover:full',
-    trackKey: track?.key,
-    source: track?.cover ?? '',
-    builder: _picture,
-  );
+  State<_PlayerPicture> createState() => _PlayerPictureState();
+}
 
-  Widget _picture(
-    BuildContext context,
-    ImageFrameBuilder observeFrame,
-    ImageErrorListener observeError,
+// A Hero mutes or detaches its original child before it builds the shuttle.
+// Keep the last visible mix immediately above that Hero, local to its route.
+class _DiscHeroOrigin extends StatefulWidget {
+  const _DiscHeroOrigin(this.child);
+  final Widget child;
+
+  @override
+  State<_DiscHeroOrigin> createState() => _DiscHeroOriginState();
+}
+
+class _DiscHeroOriginState extends State<_DiscHeroOrigin> {
+  _DiscBlend? blend;
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+class _DiscBlend {
+  _DiscBlend(this.previous, this.target, this.opacity);
+  final Track previous;
+  final String target;
+  double opacity;
+}
+
+// Keep the previous print opaque and rotating until the first usable frame
+// of its replacement. The two layers share one disc plane and one spin clock.
+class _PlayerPictureState extends State<_PlayerPicture>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _fade;
+  late final _opacity = _fade.drive(CurveTween(curve: Curves.easeOut));
+  late Track? _base = widget.track;
+  Track? _incoming;
+  _DiscBlend? _flightBlend;
+  bool _swapping = false, _readyQueued = false, _visible = true;
+  int _revision = 0;
+
+  String get _source => widget.track?.cover ?? '';
+
+  @override
+  void initState() {
+    super.initState();
+    _fade = AnimationController(vsync: this, duration: _coverFade)
+      ..addListener(() => _flightBlend?.opacity = _opacity.value)
+      ..addStatusListener(_status);
+    _settled();
+  }
+
+  @override
+  void didUpdateWidget(_PlayerPicture oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(widget.track, oldWidget.track)) return;
+    _select();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    if (!_visible && _swapping) _select();
+  }
+
+  void _select() {
+    // A fully covered route can receive a new song too. Its first visible
+    // frame must match the returning Hero, without replaying a stale fade.
+    if (!_visible) {
+      _revision++;
+      _swapping = _readyQueued = false;
+      _flightBlend = null;
+      _fade.reset();
+      _base = widget.track;
+      _incoming = null;
+      _settled();
+      return;
+    }
+    if (_fade.isAnimating) {
+      if (_incoming?.cover == widget.track?.cover) {
+        _incoming = widget.track;
+      } else {
+        // Bound the number of retained prints on rapid Next taps. Finish
+        // the visible blend, then take only the latest requested artwork.
+        _fade.animateTo(1, duration: const Duration(milliseconds: 100));
+      }
+      return;
+    }
+    _revision++;
+    _readyQueued = false;
+    _swapping = (_base?.cover ?? '') != _source;
+    _incoming = _swapping ? widget.track : null;
+    if (!_swapping) {
+      _base = widget.track;
+      _settled();
+    } else if (_source.isEmpty && !widget.mini) {
+      _ready(_revision);
+    }
+  }
+
+  void _ready(int revision) {
+    if (revision != _revision || !_swapping || _readyQueued) return;
+    _readyQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || revision != _revision || !_swapping) return;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _status(AnimationStatus.completed);
+      } else {
+        _fade.forward(from: 0);
+      }
+    });
+  }
+
+  void _status(AnimationStatus status) {
+    if (status != AnimationStatus.completed || !_swapping) return;
+    setState(() {
+      _base = _incoming;
+      _incoming = null;
+      _swapping = false;
+      _flightBlend = null;
+      _fade.reset();
+      _select();
+    });
+  }
+
+  void _settled() {
+    if (widget.onSettled == null) return;
+    final revision = _revision;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && revision == _revision && !_swapping) {
+        widget.onSettled?.call(_source);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.disc && _visible) {
+      final origin = context.findAncestorStateOfType<_DiscHeroOriginState>();
+      final previous = _base;
+      if (origin != null) {
+        _flightBlend = _swapping && previous != null
+            ? _DiscBlend(previous, _incoming?.cover ?? '', _opacity.value)
+            : null;
+        origin.blend = _flightBlend;
+      }
+    }
+    return ObservedPlaybackArtwork(
+      surface: widget.mini ? 'player_cover:mini' : 'player_cover:full',
+      trackKey: widget.track?.key,
+      source: _source,
+      builder: (context, onFrame, onError) => Stack(
+        fit: StackFit.expand,
+        children: [
+          _layer(_base, false, onFrame, onError),
+          if (_swapping) _layer(_incoming, true, onFrame, onError),
+        ],
+      ),
+    );
+  }
+
+  Widget _layer(
+    Track? track,
+    bool incoming,
+    ImageFrameBuilder onFrame,
+    ImageErrorListener onError,
   ) {
     final source = track?.cover ?? '';
-    final zoom = horizontal ? 1.0 : 1.025;
-    final motionUrl = motion ? track?.extra['motionArtworkUrl'] : null;
-    return Stack(
+    final revision = _revision;
+    final zoom = widget.horizontal ? 1.0 : 1.025;
+    final selected = source == _source;
+    final playing = selected && widget.playing;
+    final motionUrl = widget.motion ? track?.extra['motionArtworkUrl'] : null;
+    final picture = Stack(
       fit: StackFit.expand,
       children: [
-        if (source.isEmpty)
+        if (source.isEmpty && !widget.mini)
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -448,23 +717,14 @@ class _PlayerPicture extends StatelessWidget {
         else
           Transform.scale(
             scale: zoom,
-            child: AnimatedSwitcher(
-              duration: _macPlayer && MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : _coverFade,
-              switchInCurve: Curves.easeOut,
-              switchOutCurve: Curves.easeIn,
-              layoutBuilder: (current, previous) => Stack(
-                fit: StackFit.expand,
-                children: [...previous, ?current],
-              ),
-              child: cover(
-                context,
-                source,
-                coverProvider(source),
-                observeFrame: observeFrame,
-                observeError: observeError,
-              ),
+            child: _PlayerPicture.cover(
+              context,
+              source,
+              coverProvider(source),
+              width: widget.mini ? 128 : null,
+              observeFrame: selected ? onFrame : null,
+              observeError: selected ? onError : null,
+              onReady: incoming ? () => _ready(revision) : null,
             ),
           ),
         if (motionUrl is String && Uri.tryParse(motionUrl)?.scheme == 'https')
@@ -475,6 +735,13 @@ class _PlayerPicture extends StatelessWidget {
             zoom: zoom,
           ),
       ],
+    );
+    return FadeTransition(
+      key: ValueKey(source),
+      opacity: incoming ? _opacity : kAlwaysCompleteAnimation,
+      child: widget.disc && track != null
+          ? DiscFace(track, artwork: picture)
+          : picture,
     );
   }
 }
@@ -495,14 +762,48 @@ class _MotionArtwork extends StatefulWidget {
   State<_MotionArtwork> createState() => _MotionArtworkState();
 }
 
-class _MotionArtworkState extends State<_MotionArtwork> {
+class _MotionArtworkState extends State<_MotionArtwork>
+    with WidgetsBindingObserver {
+  final _androidPhone =
+      defaultTargetPlatform == TargetPlatform.android && isPhoneDevice;
   VideoPlayerController? _video;
-  bool _ready = false;
+  bool _ready = false, _visible = true, _syncing = false;
+  bool _requestedPlay = false;
+
+  bool get _shouldPlay =>
+      widget.playing &&
+      _visible &&
+      playerWindowVisible(WidgetsBinding.instance.lifecycleState);
 
   @override
   void initState() {
     super.initState();
-    if (widget.playing) unawaited(_prepare());
+    if (_androidPhone) {
+      WidgetsBinding.instance.addObserver(this);
+    } else if (widget.playing) {
+      unawaited(_prepare());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_androidPhone) return;
+    _visible = TickerMode.valuesOf(context).enabled;
+    _updatePlayback();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The plugin restores its own pre-pause state on resume. Reconcile the
+    // current track's intent after all lifecycle observers have run.
+    if (state == AppLifecycleState.resumed) {
+      scheduleMicrotask(() {
+        if (mounted) _updatePlayback();
+      });
+    } else {
+      _updatePlayback();
+    }
   }
 
   Future<void> _prepare() async {
@@ -520,8 +821,13 @@ class _MotionArtworkState extends State<_MotionArtwork> {
       await video.initialize();
       if (!mounted || _video != video) return;
       await video.setVolume(0);
+      if (!mounted || _video != video) return;
       await video.setLooping(true);
       if (!mounted || _video != video) return;
+      if (_androidPhone) {
+        await _syncPhoneVideo(video);
+        return;
+      }
       var playing = widget.playing;
       if (playing) await video.play();
       // A desktop transport update can arrive before the video is ready.
@@ -535,6 +841,39 @@ class _MotionArtworkState extends State<_MotionArtwork> {
       if (mounted && _video == video) setState(() => _ready = true);
     } on Exception {
       // The existing static cover remains visible while artwork is unavailable.
+      if (_androidPhone && _video == video) {
+        _video = null;
+        unawaited(video.dispose());
+      }
+    }
+  }
+
+  // A pause can arrive while play() is still installing the plugin's
+  // position timer. Finish one command before applying the latest intent.
+  Future<void> _syncPhoneVideo(VideoPlayerController video) async {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      // A buffering event may report a stopped video before the pending
+      // play request finishes. A later pause must still reach the platform.
+      var playing = _requestedPlay || video.value.isPlaying;
+      while (mounted && _video == video && playing != _shouldPlay) {
+        _requestedPlay = playing = _shouldPlay;
+        await (playing ? video.play() : video.pause());
+      }
+      if (!_ready && mounted && _video == video) {
+        setState(() => _ready = true);
+      }
+    } on Exception {
+      // Keep the static cover if the platform rejects playback.
+      if (_video == video) {
+        _video = null;
+        _requestedPlay = false;
+        if (_ready) setState(() => _ready = false);
+      }
+    } finally {
+      _syncing = false;
+      if (_video != video) unawaited(video.dispose());
     }
   }
 
@@ -542,18 +881,29 @@ class _MotionArtworkState extends State<_MotionArtwork> {
   void didUpdateWidget(covariant _MotionArtwork oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.playing == widget.playing) return;
+    _updatePlayback();
+  }
+
+  void _updatePlayback() {
     final video = _video;
-    if (video == null && widget.playing) {
+    if (video == null && (_androidPhone ? _shouldPlay : widget.playing)) {
       unawaited(_prepare());
     } else if (video != null && _ready) {
-      unawaited(widget.playing ? video.play() : video.pause());
+      if (_androidPhone) {
+        unawaited(_syncPhoneVideo(video));
+      } else {
+        unawaited(widget.playing ? video.play() : video.pause());
+      }
     }
   }
 
   @override
   void dispose() {
+    if (_androidPhone) WidgetsBinding.instance.removeObserver(this);
     final video = _video;
-    if (video != null) unawaited(video.dispose());
+    _video = null;
+    // An in-flight command releases its own controller in finally.
+    if (video != null && !_syncing) unawaited(video.dispose());
     super.dispose();
   }
 
@@ -563,15 +913,23 @@ class _MotionArtworkState extends State<_MotionArtwork> {
     if (video == null || !_ready || video.value.size.isEmpty) {
       return const SizedBox.shrink();
     }
-    return Transform.scale(
-      scale: widget.zoom,
-      child: ClipRect(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: video.value.size.width,
-            height: video.value.size.height,
-            child: VideoPlayer(video),
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : _coverFade,
+      curve: Curves.easeOut,
+      builder: (_, opacity, child) => Opacity(opacity: opacity, child: child),
+      child: Transform.scale(
+        scale: widget.zoom,
+        child: ClipRect(
+          child: FittedBox(
+            fit: BoxFit.cover,
+            child: SizedBox(
+              width: video.value.size.width,
+              height: video.value.size.height,
+              child: VideoPlayer(video),
+            ),
           ),
         ),
       ),

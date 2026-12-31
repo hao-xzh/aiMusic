@@ -22,7 +22,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
     with TickerProviderStateMixin {
   late final _spin = AnimationController(vsync: this, duration: _spinPeriod);
   final _cover = ValueNotifier<String>('');
-  String? _printKey;
+  final _miniPrint = _UpcomingPrint(fullSize: false);
   bool _motion = false;
   bool _currentRoute = true;
   PhoneViewport? _viewport;
@@ -91,10 +91,9 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       previewing.value = null;
     }
     _cover.value = app.artworkTrack?.cover ?? '';
-    if (key != _printKey) {
-      _printKey = key;
-      _spin.reset();
-    }
+    // A new print dissolves on the same rotating disc. Reset only when
+    // playback has no current item, never halfway through a handoff.
+    if (key == null && !_spin.isDismissed) _spin.reset();
     final visible = switch (app.page) {
       PageId.home ||
       PageId.library ||
@@ -107,6 +106,18 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
       _ => false,
     };
     final rotate = _motion && visible && key != null && app.playing;
+    final dock =
+        visible && app.page != PageId.player && app.page != PageId.queue;
+    _miniPrint.schedule(
+      context,
+      dock && key != null ? app.nextArtworkTrack?.cover : null,
+      current: _cover.value,
+      stillNext: (source) =>
+          mounted &&
+          widget.app.page != PageId.player &&
+          widget.app.page != PageId.queue &&
+          widget.app.nextArtworkTrack?.cover == source,
+    );
     if (rotate && !_spin.isAnimating) {
       _spin.repeat();
     } else if (!rotate && _spin.isAnimating) {
@@ -118,6 +129,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   // The player is laid out before its transparent catalogue. Share the live
   // panel's laid-out extent, including its safe inset and compact wrapping.
   late final transportLink = LayerLink();
+  final phoneControls = GlobalKey<_AutoHideTransportState>();
   _QueuePageState? playerCatalogue;
   final previewing = ValueNotifier<String?>(null);
   Rect? previewStart;
@@ -356,6 +368,7 @@ class _DesktopQueueTransitionState extends State<DesktopQueueTransition>
   @override
   void dispose() {
     widget.app.removeListener(_updateSpin);
+    _miniPrint.clear();
     _cover.dispose();
     _spin.dispose();
     _progress.dispose();
@@ -454,34 +467,149 @@ bool _sharedTransportVisible(BuildContext context) =>
     context.findAncestorStateOfType<_TransportPlaneState>() != null &&
     _queueTransition(context)?.playerCatalogue?._inFront == true;
 
+const playerPanelExit = Duration(milliseconds: 240);
+
+// Hero, the stage and the panel must share the route clock. The player can
+// be either side of the transition: popped to the dock, or covered by a new
+// page with its own dock. Transparent routes (including the queue) opt out.
+mixin PlayerTransportRoute on PageRoute<void> {
+  bool get playerMotion;
+  bool get coversPlayer;
+
+  CurvedAnimation? _flight;
+  Curve _forwardCurve = Curves.linear;
+  Curve _reverseCurve = Curves.linear;
+  Animation<double>? _exit;
+  Animation<double>? _coverExit;
+
+  bool get _panelHidden =>
+      navigator?.context
+          .findAncestorStateOfType<_DesktopQueueTransitionState>()
+          ?.phoneControls
+          .currentState
+          ?.fullyHidden ??
+      false;
+
+  @override
+  Animation<double> createAnimation() {
+    final clock = super.createAnimation();
+    final duration = playerMotion
+        ? reverseTransitionDuration
+        : transitionDuration;
+    if ((!playerMotion && !coversPlayer) || duration <= playerPanelExit) {
+      return clock;
+    }
+    if (coversPlayer && _panelHidden) {
+      controller!.duration = duration - playerPanelExit;
+      _exit = kAlwaysCompleteAnimation;
+      return clock;
+    }
+    final lead = playerPanelExit.inMicroseconds / duration.inMicroseconds;
+    final slide = CurveTween(curve: Interval(0, lead, curve: filmEase));
+    _exit = (playerMotion ? ReverseAnimation(clock) : clock).drive(slide);
+    if (coversPlayer) _forwardCurve = Interval(lead, 1);
+    if (playerMotion) _reverseCurve = Interval(0, 1 - lead);
+    // Keep the original flight duration and curve after the panel clears.
+    return _flight = CurvedAnimation(
+      parent: clock,
+      curve: _forwardCurve,
+      reverseCurve: _reverseCurve,
+    );
+  }
+
+  @override
+  void didChangeNext(Route<dynamic>? nextRoute) {
+    if (playerMotion && nextRoute != null) {
+      _coverExit = null;
+      if (nextRoute is PlayerTransportRoute && nextRoute.coversPlayer) {
+        final exit = _coverExit = nextRoute._exit;
+        // didChangeNext(null) can precede the last frame of a pop.
+        nextRoute.completed.then((_) {
+          if (identical(_coverExit, exit)) _coverExit = null;
+        });
+      }
+    }
+    super.didChangeNext(nextRoute);
+  }
+
+  Animation<double>? get _coveringPanel =>
+      secondaryAnimation?.isDismissed == false ? _coverExit : null;
+
+  // If landscape auto-hide already finished, there is no panel to wait for.
+  // Sample once at departure; releasing a drag must not change its timeline.
+  void _preparePlayerExit() {
+    final flight = _flight;
+    if (!playerMotion || flight == null || !controller!.isCompleted) return;
+    final hidden = _panelHidden;
+    controller!.reverseDuration = hidden
+        ? reverseTransitionDuration - playerPanelExit
+        : reverseTransitionDuration;
+    flight.reverseCurve = hidden ? Curves.linear : _reverseCurve;
+  }
+
+  @override
+  bool didPop(void result) {
+    _preparePlayerExit();
+    return super.didPop(result);
+  }
+
+  // Writing AnimationController.value during a drag reports "forward" even
+  // though the route is being popped. Keep the reverse timeline on cancel.
+  void beginPlayerDrag() {
+    _preparePlayerExit();
+    final flight = _flight;
+    if (flight != null) flight.curve = flight.reverseCurve!;
+  }
+
+  void endPlayerDrag() {
+    final flight = _flight;
+    if (flight == null || flight.isDisposed) return;
+    flight.curve = _forwardCurve;
+  }
+
+  @override
+  void dispose() {
+    _flight?.dispose();
+    super.dispose();
+  }
+}
+
 // The player owns one live transport throughout a catalogue round trip.
 // Only route boundaries and gesture start/stop change its paint order.
 extension _PlayerTransportLayout on _PlayerPageState {
   Widget _layeredTransport(
-    _DesktopQueueTransitionState host, {
+    _DesktopQueueTransitionState? host, {
     required Widget child,
-    bool foldOnExit = false,
+    Widget Function(Widget panel, double reveal)? wrapPanel,
   }) {
     final route = _routeAnimation ?? kAlwaysCompleteAnimation;
+    final page = ModalRoute.of(context);
+    final motion = page is PlayerTransportRoute ? page : null;
+    final cover = motion?._coveringPanel;
+    final leaving = _enteredPlayer && !route.isCompleted;
+    final entrance = _TransportEntrance(
+      route: route,
+      moving: host?._moving ?? const AlwaysStoppedAnimation<String?>(null),
+      wrapPanel: wrapPanel,
+      covered: cover != null,
+      exit: cover ?? (leaving ? motion?._exit : null),
+      child: child,
+    );
+    // The tablet cover layout has no shared catalogue overlay.
+    if (host == null) return ClipRect(child: entrance);
     final gesture = Navigator.of(context).userGestureInProgressNotifier;
     return CompositedTransformTarget(
       link: host.transportLink,
       child: ListenableBuilder(
         listenable: Listenable.merge([host.previewMotion, gesture]),
-        child: _TransportEntrance(
-          route: route,
-          moving: host._moving,
-          folding:
-              foldOnExit &&
-              _enteredPlayer &&
-              route.status == AnimationStatus.reverse,
-          child: child,
-        ),
+        child: entrance,
         builder: (_, panel) {
           // app.page changes before a pop finishes. A drag can also return
           // to 1 while Hero still holds its shuttle until the pointer lifts.
           final opening =
-              _app.page == PageId.queue && _coveringRoute?.isCompleted != true;
+              defaultTargetPlatform != TargetPlatform.windows &&
+              _app.page == PageId.queue &&
+              _coveringRoute?.isCompleted != true;
           final catalogue = host.playerCatalogue;
           final returning =
               catalogue != null &&
@@ -489,7 +617,12 @@ extension _PlayerTransportLayout on _PlayerPageState {
                   (gesture.value && catalogue._inFront));
           return _TransportPlane(
             aboveFlight:
-                host.previewMotion.value != null || opening || returning,
+                host.previewMotion.value != null ||
+                opening ||
+                returning ||
+                leaving ||
+                (cover != null && cover.isAnimating) ||
+                (gesture.value && page?.isCurrent == true),
             child: panel!,
           );
         },
@@ -504,16 +637,22 @@ class _TransportEntrance extends StatusTransitionWidget {
   const _TransportEntrance({
     required Animation<double> route,
     required this.moving,
-    required this.folding,
+    required this.covered,
+    required this.exit,
+    required this.wrapPanel,
     required this.child,
   }) : super(animation: route);
   final ValueListenable<String?> moving;
-  final bool folding;
+  final bool covered;
+  final Animation<double>? exit;
+  final Widget Function(Widget panel, double reveal)? wrapPanel;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) return child;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return wrapPanel?.call(child, 1) ?? child;
+    }
     // Navigator measures the destination offstage with a completed animation.
     // That measurement is not the end of the incoming flight.
     final measuring = ModalRoute.of(context)?.offstage ?? false;
@@ -524,26 +663,41 @@ class _TransportEntrance extends StatusTransitionWidget {
       child: child,
       builder: (_, source, content) {
         final landed =
-            !measuring && source == null && (animation.isCompleted || folding);
+            !measuring && source == null && animation.isCompleted && !covered;
         return TweenAnimationBuilder<double>(
           tween: Tween(begin: 0, end: landed ? 1 : 0),
-          duration: Duration(milliseconds: landed ? 400 : 240),
+          duration: landed
+              ? const Duration(milliseconds: 400)
+              : playerPanelExit,
           curve: filmEase,
           child: content,
-          builder: (_, value, panel) => IgnorePointer(
-            ignoring: !landed || value < .96,
-            child: ExcludeSemantics(
-              excluding: !landed || value < .96,
-              child: FractionalTranslation(
-                translation: Offset(0, 1 - value),
-                // Keep the landing geometry while the panel is fully below
-                // the window. Resume the glass and clock on its first pixel.
-                child: Visibility.maintain(
-                  visible: value > 0,
-                  child: TickerMode(enabled: value > 0, child: panel!),
+          builder: (_, reveal, panel) => AnimatedBuilder(
+            animation: reveal > 0 && exit != null
+                ? exit!
+                : kAlwaysDismissedAnimation,
+            child: panel,
+            builder: (_, panel) {
+              // A quick drag may run ahead of the implicit slide.
+              final value = math.min(reveal, 1.0 - (exit?.value ?? 0.0));
+              return IgnorePointer(
+                ignoring: !landed || value < .96,
+                child: ExcludeSemantics(
+                  excluding: !landed || value < .96,
+                  child: FractionalTranslation(
+                    translation: Offset(0, 1 - value),
+                    // Keep the landing geometry while the panel is fully below
+                    // the window. Resume the glass and clock on its first pixel.
+                    child: Visibility.maintain(
+                      visible: value > 0,
+                      child: TickerMode(
+                        enabled: value > 0,
+                        child: wrapPanel?.call(panel!, value) ?? panel!,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         );
       },

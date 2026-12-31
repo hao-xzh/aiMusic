@@ -1363,12 +1363,17 @@ class _PlaybackCache {
     return _pendingClear.contains(file.path) ? null : file;
   }
 
-  Future<bool> complete(File file) async {
-    if (_pendingClear.contains(file.path)) return false;
+  Future<bool> complete(File file) async => await completedStat(file) != null;
+
+  Future<FileStat?> completedStat(File file) async {
+    if (_pendingClear.contains(file.path)) return null;
     final stat = await file.stat();
-    return stat.type == FileSystemEntityType.file &&
-        stat.size > 0 &&
-        !_pendingClear.contains(file.path);
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size <= 0 ||
+        _pendingClear.contains(file.path)) {
+      return null;
+    }
+    return stat;
   }
 
   Future<File?> lookup(

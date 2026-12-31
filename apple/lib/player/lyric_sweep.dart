@@ -46,7 +46,7 @@ class _SweepBand {
   final double feather;
   final List<_LyricInk> ink;
   final steps = <_SweepStep>[];
-  late final (int, int) _motion = _motionWindow();
+  late final _motion = _motionWindows();
 
   // Round outwards so fractional letter delays cannot trim the glow. The
   // longer lift is still sampled by placed() outside these intervals.
@@ -66,30 +66,43 @@ class _SweepBand {
     return false;
   }
 
-  // The sweep, the lift of an entire word and the staggered long-note
-  // emphasis have independent clocks. Bound all three, including the tail
-  // after the last syllable. Keep the original sampler inside that window.
-  (int, int) _motionWindow() {
-    var start = steps.first.start;
-    var end = steps.last.end;
-    for (final step in steps) {
-      end = math.max(end, step.end);
-    }
+  // A gap in the sweep is quiet only after all word lifts and staggered
+  // emphasis tails have settled. Merge once, including overlapping voices
+  // and pronunciation slices whose timing differs from the parent word.
+  List<(int, int)> _motionWindows() {
+    final windows = [for (final step in steps) (step.start, step.end)];
     for (final piece in ink) {
       final word = piece.word;
-      start = math.min(start, word.start);
-      end = math.max(end, math.max(word.start + 1000, word.end));
+      windows.add((word.start, math.max(word.start + 1000, word.end)));
       if (piece.slowStart case final slow?) {
-        start = math.min(start, slow);
         final tail = slow + piece.stagger + piece.duration * 1.4;
-        end = math.max(end, tail.ceil() + 1);
+        windows.add((slow, tail.ceil() + 1));
       }
     }
-    return (start, end);
+    windows.sort((a, b) => a.$1.compareTo(b.$1));
+    final merged = <(int, int)>[];
+    var (start, end) = windows.first;
+    for (var i = 1; i < windows.length; i++) {
+      final next = windows[i];
+      if (next.$1 > end) {
+        merged.add((start, end));
+        start = next.$1;
+      }
+      end = math.max(end, next.$2);
+    }
+    merged.add((start, end));
+    return merged;
   }
 
-  bool movesBetween(int before, int position) =>
-      before < _motion.$2 && position >= _motion.$1;
+  bool movesBetween(int before, int position) {
+    // Compare against the last painted time so a jump across a whole
+    // window still paints its final pose and submits the latest HDR mask.
+    for (final (start, end) in _motion) {
+      if (position < start) return false;
+      if (before < end) return true;
+    }
+    return false;
+  }
 
   double get rest => rtl ? -bounds.right : bounds.left;
   double get finish => rtl ? -bounds.left : bounds.right;
@@ -125,12 +138,14 @@ class _SweepBand {
     bool animate,
   ) {
     if (ink.length < 3 ||
-        (animate && position > _motion.$1 && position < _motion.$2)) {
+        (animate &&
+            position > _motion.first.$1 &&
+            position < _motion.last.$2)) {
       return false;
     }
     final phase = !animate
         ? 0
-        : position <= _motion.$1
+        : position <= _motion.first.$1
         ? -1
         : 1;
     final key = (origin, color, phase);
@@ -600,23 +615,34 @@ void _paintTimedLine(
       final atlasBounds =
           (dst.topLeft - piece.source.topLeft * ratio) &
           Size(image.width * ratio, image.height * ratio);
+      // Android draws exactly the same solid coat once the whole feather
+      // has passed. Use the existing completed-rect encoding, leaving a
+      // pixel of clearance for the platform's float clipping coordinates.
+      final solid =
+          _androidLyrics &&
+          !band.rtl &&
+          emphasis == 0 &&
+          start >= dst.right + 1;
+      final clip = hdrRect(dst);
       glyphs.add(
         PipoHdrLyricGlyph(
           id: id,
           mask: mask,
           bounds: hdrRect(atlasBounds),
           opacity: focus,
-          completed: const [],
-          sweeps: [
-            PipoHdrLyricSweep(
-              rect: hdrRect(dst),
-              edge: zoom == 1 ? edge : edge * zoom + shift.dx,
-              feather: zoom == 1 ? feather : feather * zoom,
-              rtl: band.rtl,
-              emphasis: emphasis,
-              tint: tint,
-            ),
-          ],
+          completed: solid ? [clip] : const [],
+          sweeps: solid
+              ? const []
+              : [
+                  PipoHdrLyricSweep(
+                    rect: clip,
+                    edge: zoom == 1 ? edge : edge * zoom + shift.dx,
+                    feather: zoom == 1 ? feather : feather * zoom,
+                    rtl: band.rtl,
+                    emphasis: emphasis,
+                    tint: tint,
+                  ),
+                ],
         ),
       );
     }

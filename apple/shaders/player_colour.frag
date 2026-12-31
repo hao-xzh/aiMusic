@@ -28,9 +28,13 @@ void main() {
     colour += low * (0.048 + 0.31 * uAmbient.rgb);
 
     // Keep the centre dark enough for the lyrics and transport.
-    float light = dot(linearRGB(colour), luma);
-    float x = abs(uv.x - 0.5);
-    float limit = mix(0.166, 0.255, smoothstep(uAmbient.w, 0.5, x));
-    colour *= min(1.0, pow(limit / max(0.0001, light), 0.46));
+    // sRGB 0.44 converts to less than 0.163 in linear light. When every
+    // channel is below it the original limiter (minimum 0.166) is exactly 1.
+    if (max(colour.r, max(colour.g, colour.b)) > 0.44) {
+        float light = dot(linearRGB(colour), luma);
+        float x = abs(uv.x - 0.5);
+        float limit = mix(0.166, 0.255, smoothstep(uAmbient.w, 0.5, x));
+        if (light > limit) colour *= pow(limit / light, 0.46);
+    }
     fragColor = vec4(colour, 1.0);
 }

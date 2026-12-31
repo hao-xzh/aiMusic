@@ -772,10 +772,11 @@ fn spectral_features(
         }
     }
 
-    let spectra = fft_mag_dft(&frames, control)?;
+    let bin_hz = sr as f32 / FFT_SIZE as f32;
+    let spectra = fft_mag_dft(&frames, centroid_frames, bin_hz, control)?;
     let (centroid, tonal) = spectra.split_at(centroid_frames);
     let hz = spectral_centroid(centroid, sr, control)?;
-    let (key, confidence) = estimate_tonal_key(tonal, sr, control)?;
+    let (key, confidence) = estimate_tonal_key(tonal, bin_hz, control)?;
     Ok((hz, key, confidence))
 }
 
@@ -798,9 +799,17 @@ fn spectral_centroid(spectra: &[Vec<f32>], sr: u32, control: &AnalysisControl) -
     }
 }
 
+fn tonal_bin_hz(bin: usize, bin_hz: f32) -> Option<f32> {
+    if bin < 5 {
+        return None;
+    }
+    let hz = bin as f32 * bin_hz;
+    (55.0..=5000.0).contains(&hz).then_some(hz)
+}
+
 fn estimate_tonal_key(
     spectra: &[Vec<f32>],
-    sr: u32,
+    bin_hz: f32,
     control: &AnalysisControl,
 ) -> Result<(Option<i32>, f32)> {
     if spectra.is_empty() {
@@ -809,12 +818,10 @@ fn estimate_tonal_key(
     let mut chroma = [0.0f64; 12];
     for bins in spectra {
         control.check("dsp tonal key")?;
-        let bin_hz = sr as f32 / FFT_SIZE as f32;
-        for (i, &mag) in bins.iter().enumerate().skip(5) {
-            let hz = i as f32 * bin_hz;
-            if !(55.0..=5000.0).contains(&hz) {
+        for (i, &mag) in bins.iter().enumerate() {
+            let Some(hz) = tonal_bin_hz(i, bin_hz) else {
                 continue;
-            }
+            };
             let midi = 69.0 + 12.0 * (hz / 440.0).log2();
             let pc = ((midi.round() as i32).rem_euclid(12)) as usize;
             // 低频基音更可信，高频泛音弱化。
@@ -840,7 +847,12 @@ fn estimate_tonal_key(
 
 /// 每次只保存一个频点的系数。各帧仍按原始样本顺序做 f32 累加，
 /// 结果按帧存放，保证后续谱重心和调性统计的归约顺序不变。
-fn fft_mag_dft(frames: &[&[f32]], control: &AnalysisControl) -> Result<Vec<Vec<f32>>> {
+fn fft_mag_dft(
+    frames: &[&[f32]],
+    centroid_frames: usize,
+    bin_hz: f32,
+    control: &AnalysisControl,
+) -> Result<Vec<Vec<f32>>> {
     let n = FFT_SIZE;
     let half = n / 2;
     let mut out = vec![vec![0.0f32; half]; frames.len()];
@@ -848,12 +860,21 @@ fn fft_mag_dft(frames: &[&[f32]], control: &AnalysisControl) -> Result<Vec<Vec<f
     let two_pi = std::f32::consts::TAU;
     for k in 0..half {
         control.check("dsp fft")?;
+        // 两组都跳过直流分量。调性频带外仅谱重心帧需要这个频点。
+        if k == 0 {
+            continue;
+        }
+        let count = if tonal_bin_hz(k, bin_hz).is_some() {
+            frames.len()
+        } else {
+            centroid_frames
+        };
         let coef = two_pi * (k as f32) / (n as f32);
         for (j, pair) in coefficients.iter_mut().enumerate() {
             let angle = coef * (j as f32);
             *pair = (angle.cos(), angle.sin());
         }
-        for (frame, bins) in frames.iter().zip(&mut out) {
+        for (frame, bins) in frames[..count].iter().zip(&mut out) {
             let mut re = 0.0f32;
             let mut im = 0.0f32;
             for (&x, &(cos, sin)) in frame.iter().zip(&coefficients) {

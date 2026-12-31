@@ -656,6 +656,8 @@ class PipoHdrBackdrop extends StatefulWidget {
     required this.active,
     required this.playing,
     required this.fallback,
+    this.fadingToFallback = false,
+    this.revealingFromFallback = false,
   });
 
   final ByteData pixels;
@@ -664,6 +666,7 @@ class PipoHdrBackdrop extends StatefulWidget {
   final Offset clearance;
   final Color shadowTone;
   final bool active, playing;
+  final bool fadingToFallback, revealingFromFallback;
   final Widget fallback;
 
   @override
@@ -720,8 +723,20 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
     final size = widget.viewport;
     final safe = widget.clearance;
     final tone = widget.shadowTone;
-    final next = (pixels, size, safe, tone, active, widget.playing, _reduce);
+    final next = (
+      pixels,
+      size,
+      safe,
+      tone,
+      active,
+      widget.playing,
+      _reduce,
+      widget.fadingToFallback,
+    );
     if (next == _settings) return;
+    // A completed fallback removes the renderer. Only its replacement needs
+    // an explicit starting opacity; a reversal keeps the same native layer.
+    final reveal = _settings == null && widget.revealingFromFallback;
     _settings = next;
     final revision = ++_revision;
     final send = !identical(pixels, _uploaded);
@@ -733,6 +748,8 @@ class _PipoHdrBackdropState extends State<PipoHdrBackdrop>
       'active': active,
       'moving': widget.playing,
       'reduce': _reduce,
+      'fadingToFallback': widget.fadingToFallback,
+      if (reveal) 'revealingFromFallback': true,
       if (send) ...{
         'width': widget.width,
         'height': widget.height,

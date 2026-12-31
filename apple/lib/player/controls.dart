@@ -11,6 +11,7 @@ enum _Glyph {
   together,
   down,
   portrait,
+  landscape,
   gear,
   heart,
   dolby,
@@ -152,7 +153,11 @@ class _PlayerGlyph extends CustomPainter {
           ..lineTo(19.68, 8.64);
         canvas.drawPath(chevron, stroke..strokeWidth = 1.46);
       case _Glyph.portrait:
-        // A quarter turn into an upright screen, in the player's line style.
+      case _Glyph.landscape:
+        if (glyph == _Glyph.landscape) {
+          canvas.translate(24, 0);
+          canvas.rotate(math.pi / 2);
+        }
         stroke.strokeWidth = 1.8;
         canvas.drawRRect(
           RRect.fromRectAndRadius(

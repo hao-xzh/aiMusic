@@ -291,7 +291,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
       );
     }
     // Android system Back must reach the inner navigator first, including
-    // the PopScopes for lyric focus and an open playlist on the root tab.
+    // an open playlist on the root tab.
     if (Platform.isAndroid) {
       navigator = NavigatorPopHandler<void>(
         onPopWithResult: (_) => _navigator.currentState?.maybePop(),
@@ -453,13 +453,13 @@ class _PipoRoutePage extends Page<void> {
     final entering = app.stack.length == 1;
     final player = id == PageId.player;
     final phone = phoneLayout(context);
-    final previous =
-        (usesDesktopLayout || phone) && player && app.stack.length > 1
+    final sharedMotion = usesDesktopLayout || phone;
+    final previous = app.stack.length > 1
         ? app.stack[app.stack.length - 2]
         : null;
     final entryHero =
         hero ??
-        switch (previous) {
+        switch (player && sharedMotion ? previous : null) {
           PageId.home when sharedDesktopStyle => 'case:${app.current?.key}',
           PageId.home => 'cover:${app.current?.key}',
           PageId.chat ||
@@ -474,15 +474,15 @@ class _PipoRoutePage extends Page<void> {
     final playerQueue =
         queue &&
         (Platform.isMacOS || isPadDevice || phone) &&
-        app.stack.length > 1 &&
-        app.stack[app.stack.length - 2] == PageId.player;
+        previous == PageId.player;
     final lifted = phone && queue ? QueuePage.takeLiftedKey(context) : null;
     final desktopTab = usesDesktopLayout && _hasNavigation(id);
     final sharedTab = desktopTab || (phone && _phoneTab(id));
-    final sharedMotion = usesDesktopLayout || phone;
     final room = id == PageId.together;
     final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
+    final opaque = !(chatOverlay || room || queue);
+    final coversPlayer = opaque && previous == PageId.player;
     final playerDuration = disabled ? 0 : (sharedMotion ? 700 : 460);
     const queueFlight = Duration(milliseconds: 740);
     if (phone && player && Platform.isAndroid && previous != null) {
@@ -508,7 +508,9 @@ class _PipoRoutePage extends Page<void> {
     return _PipoRoute(
       settings: this,
       // The full catalogue shares the live player transport below it.
-      opaque: !(chatOverlay || room || queue),
+      opaque: opaque,
+      playerMotion: player,
+      coversPlayer: coversPlayer,
       barrierDismissible: room,
       barrierLabel: room ? '关闭' : null,
       barrierColor: room ? Colors.black54 : null,
@@ -587,6 +589,10 @@ class _PipoRoutePage extends Page<void> {
         );
       },
       transitionsBuilder: (context, animation, secondary, child) {
+        if (coversPlayer) {
+          // The new page is still transparent while the panel slides out.
+          child = Offstage(offstage: animation.value == 0, child: child);
+        }
         if (phone && (player || queue)) {
           final route = ModalRoute.of(context)! as _PipoRoute;
           return _PhoneSheet(
@@ -1040,18 +1046,33 @@ class _Scene extends StatelessWidget {
 
 // The route owns the controller so a partial drag exposes the live previous
 // page without duplicating a widget tree, taking screenshots or redoing layout.
-class _PipoRoute extends PageRouteBuilder<void> {
+class _PipoRoute extends PageRouteBuilder<void> with PlayerTransportRoute {
   _PipoRoute({
     required super.settings,
     required super.opaque,
+    required this.playerMotion,
+    required this.coversPlayer,
     required super.barrierDismissible,
     required super.barrierLabel,
     required super.barrierColor,
-    required super.transitionDuration,
-    required super.reverseTransitionDuration,
+    required Duration transitionDuration,
+    required Duration reverseTransitionDuration,
     required super.pageBuilder,
     required super.transitionsBuilder,
-  });
+  }) : super(
+         transitionDuration: coversPlayer && transitionDuration > Duration.zero
+             ? transitionDuration + playerPanelExit
+             : transitionDuration,
+         reverseTransitionDuration:
+             playerMotion && reverseTransitionDuration > Duration.zero
+             ? reverseTransitionDuration + playerPanelExit
+             : reverseTransitionDuration,
+       );
+
+  @override
+  final bool playerMotion;
+  @override
+  final bool coversPlayer;
 
   @override
   Widget buildModalBarrier() {
@@ -1066,6 +1087,7 @@ class _PipoRoute extends PageRouteBuilder<void> {
   void startDrag() {
     if (!isCurrent || isFirst || !controller!.isCompleted || _tracking) return;
     _tracking = true;
+    beginPlayerDrag();
     navigator!.didStartUserGesture();
   }
 
@@ -1097,7 +1119,10 @@ class _PipoRoute extends PageRouteBuilder<void> {
         (settings.name == PageId.player.name ||
             settings.name == PageId.queue.name);
     final settle = motion
-        ? (closing ? reverseTransitionDuration.inMilliseconds : 325)
+        ? (closing
+              ? (animation.reverseDuration ?? reverseTransitionDuration)
+                    .inMilliseconds
+              : 325)
         : (closing ? 280 : 240);
     final duration = reverseTransitionDuration == Duration.zero
         ? Duration.zero
@@ -1106,6 +1131,7 @@ class _PipoRoute extends PageRouteBuilder<void> {
         ? animation.animateBack(0, duration: duration, curve: _pageCurve)
         : animation.animateTo(1, duration: duration, curve: _pageCurve);
     finish.whenCompleteOrCancel(() {
+      endPlayerDrag();
       if (nav.mounted) nav.didStopUserGesture();
     });
   }

@@ -77,7 +77,7 @@ class _SettingsState extends State<_Settings> {
       _loadCache(),
       () async {
         try {
-          await currentApp.refreshAccounts();
+          await currentApp.refreshAccounts(syncLibrary: false);
         } catch (_) {
           if (mounted) setState(() => _reply = '账号状态刷新失败，请重试');
         }
@@ -220,6 +220,8 @@ class _SettingsState extends State<_Settings> {
   ]);
 
   Widget _playback() => _entrySection('播放', [
+    if (phoneLayout(context))
+      _preferenceToggle('横屏自动隐藏控制条', 'landscapeAutoHideControls', false),
     _preferenceToggle(
       '智能无缝接歌',
       'smartSeamlessPlayback',

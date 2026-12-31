@@ -26,16 +26,20 @@ class _AlbumBackdrop extends StatefulWidget {
 class _AlbumBackdropState extends State<_AlbumBackdrop>
     with WidgetsBindingObserver {
   static const _period = Duration(microseconds: 66667);
+  static const _fadeSeconds = 1.66;
   final _clock = Stopwatch();
+  final _frames = ValueNotifier<ui.Image?>(null);
   Timer? _timer;
   ui.FragmentShader? _sleeves, _colour;
-  ui.Image? _current, _previous, _frame;
+  ui.Image? _current, _previous;
   bool _previousRendered = false;
   ByteData? _uploaded;
   Size? _viewport;
   late ui.ImageFilter _blur;
   late Rect _bounds;
-  double _elapsed = 0, _last = 0, _changed = 0, _shownMix = 0;
+  double _elapsed = 0, _last = 0, _shownProgress = 0, _shownMix = 0;
+  double? _fadeStart;
+  Color? _fromTone, _shownTone;
   bool _busy = false, _dirty = false, _failed = false;
 
   bool get _active => widget.active && _backdropForeground;
@@ -86,6 +90,7 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
     _timer?.cancel();
     _timer = null;
     _clock.stop();
+    _fadeStart = null;
   }
 
   // One render in flight. Timer ticks can be dropped, while a change of
@@ -126,9 +131,20 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
         _previous = start.$1;
         _previousRendered = start.$2;
         _current = next;
-        _shownMix = 0;
+        // Only a sleeve change or the end of its fade replaces these inputs.
+        // The colour pass still receives a fresh blur on every frame.
+        _sleeves!
+          ..setFloat(2, _previousRendered ? 1 : 0)
+          ..setImageSampler(0, next, filterQuality: FilterQuality.low)
+          ..setImageSampler(
+            1,
+            _previous ?? next,
+            filterQuality: FilterQuality.low,
+          );
+        _fromTone = _shownTone;
+        _shownProgress = _shownMix = 0;
         _uploaded = source.pixels;
-        _changed = _now;
+        _fadeStart = null;
       }
       if (_dirty) return;
       final size = source.viewport;
@@ -148,42 +164,48 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
           math.max(1.0, (size.width * scale).roundToDouble()),
           math.max(1.0, (size.height * scale).roundToDouble()),
         );
+        _sleeves!
+          ..setFloat(0, size.width)
+          ..setFloat(1, size.height)
+          ..setFloat(12, _bounds.width)
+          ..setFloat(13, _bounds.height);
+        _colour!
+          ..setFloat(4, _bounds.width)
+          ..setFloat(5, _bounds.height);
         _viewport = size;
       }
       final now = _now;
       if (_moving) _elapsed += math.min(.15, now - _last);
       _last = now;
+      final start = _fadeStart;
       final t = _previous == null || widget.reduce
           ? 1.0
-          : math.min(1.0, (now - _changed) / 1.66);
+          : start == null
+          ? _shownProgress
+          : ((now - start) / _fadeSeconds).clamp(0.0, 1.0);
       final mix = t * t * (3 - 2 * t);
-      final sleeve = _sleeves!
-        ..setFloat(0, size.width)
-        ..setFloat(1, size.height)
-        ..setFloat(2, _elapsed)
-        ..setFloat(3, mix)
-        ..setFloat(4, _bounds.width)
-        ..setFloat(5, _bounds.height)
-        ..setFloat(6, _previousRendered ? 1 : 0)
-        ..setImageSampler(0, _current!, filterQuality: FilterQuality.low)
-        ..setImageSampler(
-          1,
-          _previous ?? _current!,
-          filterQuality: FilterQuality.low,
-        );
+      final sleeve = _sleeves!..setFloat(3, mix);
+      // Uniform rotations are identical across the entire render target.
+      // Keep the same rates as the Metal renderer. The final sleeve uses
+      // the opposite angle of the first orbit, so it can reuse that pair.
+      _direction(sleeve, 4, .09 * _elapsed);
+      _direction(sleeve, 6, -.135 * _elapsed);
+      _direction(sleeve, 8, .12 * _elapsed);
+      _direction(sleeve, 10, -.18 * _elapsed);
+      _direction(sleeve, 14, .24 * _elapsed);
       // Keep the intermediate on the raster thread. Await only the final
       // colour pass, so a slow device cannot queue up a series of frames.
       final w = _bounds.width.toInt(), h = _bounds.height.toInt();
       final blurred = _texture(_pass(sleeve, filter: _blur), w, h);
       try {
-        final tone = source.shadowTone;
+        final tone = t == 1 || _fromTone == null
+            ? source.shadowTone
+            : Color.lerp(_fromTone, source.shadowTone, mix)!;
         final grade = _colour!
           ..setFloat(0, tone.r)
           ..setFloat(1, tone.g)
           ..setFloat(2, tone.b)
           ..setFloat(3, source.clearance.dx)
-          ..setFloat(4, _bounds.width)
-          ..setFloat(5, _bounds.height)
           ..setImageSampler(0, blurred);
         final picture = _pass(grade);
         final ui.Image frame;
@@ -196,14 +218,39 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
           frame.dispose();
           return;
         }
+        _shownTone = tone;
+        _shownProgress = t;
         _shownMix = mix;
-        if (t == 1) {
-          _previous?.dispose();
-          _previous = null;
-        }
-        final last = _frame;
-        setState(() => _frame = frame);
+        final last = _frames.value;
+        _frames.value = frame;
+        // Only the first frame changes the tree. Later arrivals invalidate
+        // paint directly, without rebuilding or laying out the viewport.
+        if (last == null) setState(() {});
         last?.dispose();
+        if (t < 1 && start == null) {
+          // Upload and GPU work do not consume the fade. After a hidden
+          // interval resume at the last published weight, even while paused.
+          final sleeveImage = _current;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                _active &&
+                identical(_current, sleeveImage) &&
+                _previous != null) {
+              _fadeStart ??= _now - _shownProgress * _fadeSeconds;
+            }
+          });
+        }
+        if (t == 1 && _previous != null) {
+          sleeve.setImageSampler(
+            1,
+            _current!,
+            filterQuality: FilterQuality.low,
+          );
+          _previous!.dispose();
+          _previous = null;
+          _fromTone = null;
+          _fadeStart = null;
+        }
       } finally {
         blurred.dispose();
       }
@@ -215,15 +262,22 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
     } catch (error) {
       if (!mounted || _dirty || !_active) return;
       // A backend without runtime effects can still display the album wash.
-      _failed = true;
       _stop();
-      _release();
-      setState(() => _frame = null);
+      // The switcher's outgoing painter can still need the last low-res
+      // frame. Retire the GPU passes now, and the frozen frame with the view.
+      _releasePasses();
+      setState(() => _failed = true);
       debugPrint('Player backdrop unavailable: $error');
     } finally {
       _busy = false;
       if (mounted && _dirty) _request();
     }
+  }
+
+  static void _direction(ui.FragmentShader shader, int offset, double angle) {
+    shader
+      ..setFloat(offset, math.cos(angle))
+      ..setFloat(offset + 1, math.sin(angle));
   }
 
   ui.Picture _pass(ui.FragmentShader shader, {ui.ImageFilter? filter}) {
@@ -249,7 +303,9 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
   // intermediate target. Only this case needs an extra thumbnail-sized draw.
   (ui.Image?, bool) _transitionStart() {
     final a = _previous, b = _current;
-    if (_frame == null || widget.reduce || b == null) return (null, false);
+    if (_frames.value == null || widget.reduce || b == null) {
+      return (null, false);
+    }
     if (a == null || _shownMix == 1) return (b.clone(), false);
     if (_shownMix == 0) return (a.clone(), _previousRendered);
     final w = math.max(a.width, b.width), h = math.max(a.height, b.height);
@@ -300,21 +356,22 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
     }
   }
 
-  void _release() {
+  void _releasePasses() {
     _sleeves?.dispose();
     _colour?.dispose();
     _current?.dispose();
     _previous?.dispose();
-    _frame?.dispose();
     _sleeves = _colour = null;
-    _current = _previous = _frame = null;
+    _current = _previous = null;
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _stop();
-    _release();
+    _releasePasses();
+    _frames.value?.dispose();
+    _frames.dispose();
     super.dispose();
   }
 
@@ -326,13 +383,32 @@ class _AlbumBackdropState extends State<_AlbumBackdrop>
           : const Duration(milliseconds: 320),
       layoutBuilder: (current, outgoing) =>
           Stack(fit: StackFit.expand, children: [...outgoing, ?current]),
-      child: _frame == null
+      child: _failed || _frames.value == null
           ? widget.source.fallback
-          : RawImage(
-              image: _frame,
-              fit: BoxFit.fill,
-              filterQuality: FilterQuality.low,
-            ),
+          : CustomPaint(painter: _BackdropFramePainter(_frames)),
     ),
   );
+}
+
+class _BackdropFramePainter extends CustomPainter {
+  _BackdropFramePainter(this.frames) : super(repaint: frames);
+
+  final ValueListenable<ui.Image?> frames;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final frame = frames.value;
+    if (frame == null || size.isEmpty) return;
+    paintImage(
+      canvas: canvas,
+      rect: Offset.zero & size,
+      image: frame,
+      fit: BoxFit.fill,
+      filterQuality: FilterQuality.low,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_BackdropFramePainter oldDelegate) =>
+      frames != oldDelegate.frames;
 }
