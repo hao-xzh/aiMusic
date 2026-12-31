@@ -79,7 +79,7 @@ flutter build apk --release --target-platform android-arm64 --no-pub \
 ## 维护边界
 
 - `lib/core.dart` 定义共用数据及接口。账号、播放源、歌单和导航由 `lib/app_state.dart` 汇总。大歌单在 `lib/catalog_cache.dart` 分开存储，按需加载。
-- `lib/main.dart` 和 `lib/navigation.dart` 负责视口、路由与迷你播放条。iPad 宽度达到 760 逻辑像素显示侧栏，达到 1020 展开文字。iPad 横屏或宽度达到 680 时播放页分栏。Mac 使用固定左侧栏，窄窗口播放页将进度条移到控制区第一行。
+- `lib/main.dart` 和 `lib/navigation.dart` 负责视口、路由与迷你播放条。iPad 和 Mac 共用固定左侧栏、唱片墙、资料库、播放器和队列。iPad 缩窄分屏窗口时保留侧栏，控件按可用空间和安全区调整，长按唱片可打开菜单。Mac 窄窗口播放页将进度条移到控制区第一行。
 - `lib/player/` 共用歌词时序解析、封面取色与唱片架渲染。播放时钟只通知需要更新的组件。Apple 平台 HDR 通过 `darwin/PipoHDR.swift` 合成，Android 逐字高光通过 [LyricHdrSurface.kt](android/app/src/main/kotlin/app/pipo/flutter/preview/LyricHdrSurface.kt) 合成。两端在亮度余量不足时保留 Flutter 图层。
 - `lib/engine/` 处理音频、缓存、推荐、智能衔接与历史作品回放。`lib/assistant/` 和 `lib/room/` 接入会话、工具、语音和一起听。原生接口位于 `darwin/PipoChannels.swift` 与 `native/src/lib.rs`。
 - iOS 实机需要对应的 Rust 切片、签名、应用标识及实际使用的能力配置。模拟器和本机调试结果不代表真机 HDR、受订阅约束的播放、后台恢复和发行签名已通过。
