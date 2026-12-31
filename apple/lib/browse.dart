@@ -33,7 +33,9 @@ part 'browse/disc_actions.dart';
 
 const _pageEase = Cubic(.2, .76, .22, 1);
 bool get _recordMenus =>
-    sharedDesktopStyle && defaultTargetPlatform != TargetPlatform.macOS;
+    sharedDesktopStyle &&
+    !isPadDevice &&
+    defaultTargetPlatform != TargetPlatform.macOS;
 Color get _browseSheet => _recordMenus ? discPanel : const Color(0xff191f26);
 Color get _sheetMuted => _recordMenus ? DesktopPalette.muted : muted;
 TextStyle _sheetHeading(double size) =>
@@ -379,7 +381,7 @@ class _EmptyArtwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-    child: isDesktop || phoneLayout(context)
+    child: usesDesktopLayout || phoneLayout(context)
         ? SizedBox(
             width: size * 1.48,
             height: size,

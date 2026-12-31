@@ -583,6 +583,64 @@ extension _DesktopHome on _HomePageState {
           ],
         );
       }
+      final actions = <Widget>[
+        Semantics(
+          key: _moreAnchor,
+          label: '${actionsTrack.title}的歌曲操作',
+          excludeSemantics: true,
+          enabled: openMenu != null,
+          onTap: openMenu,
+          button: true,
+          child: _toolbarButton(
+            Icons.more_horiz_rounded,
+            '${actionsTrack.title}的歌曲操作',
+            openMenu,
+            glass: true,
+          ),
+        ),
+        if (app.accounts.isEmpty)
+          _toolbarButton(
+            Icons.login_rounded,
+            '登录',
+            () => app.go(PageId.login),
+            glass: true,
+          ),
+        if (_refreshing)
+          const SizedBox.square(
+            dimension: 40,
+            child: Center(
+              child: SizedBox.square(
+                dimension: 15,
+                child: CircularProgressIndicator(
+                  color: ink,
+                  strokeWidth: 1.6,
+                  semanticsLabel: '正在获取推荐',
+                ),
+              ),
+            ),
+          )
+        else
+          _toolbarButton(Icons.refresh_rounded, '换一批', _refresh, glass: true),
+        _playButton(
+          _selecting
+              ? null
+              : () => _playTile(
+                  lead,
+                  grid == null ? null : _wallCellFor(grid, lead),
+                ),
+          size: 42,
+          label: '播放本批推荐',
+        ),
+      ];
+      if (isPadDevice) {
+        return Wrap(
+          alignment: WrapAlignment.end,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 6,
+          runSpacing: 6,
+          children: actions,
+        );
+      }
       return Row(
         spacing: 6,
         children: [
@@ -599,53 +657,7 @@ extension _DesktopHome on _HomePageState {
             )
           else
             const Spacer(),
-          Semantics(
-            key: _moreAnchor,
-            label: '${actionsTrack.title}的歌曲操作',
-            excludeSemantics: true,
-            enabled: openMenu != null,
-            onTap: openMenu,
-            button: true,
-            child: _toolbarButton(
-              Icons.more_horiz_rounded,
-              '${actionsTrack.title}的歌曲操作',
-              openMenu,
-              glass: true,
-            ),
-          ),
-          if (app.accounts.isEmpty)
-            _toolbarButton(
-              Icons.login_rounded,
-              '登录',
-              () => app.go(PageId.login),
-              glass: true,
-            ),
-          if (_refreshing)
-            const SizedBox.square(
-              dimension: 40,
-              child: Center(
-                child: SizedBox.square(
-                  dimension: 15,
-                  child: CircularProgressIndicator(
-                    color: ink,
-                    strokeWidth: 1.6,
-                    semanticsLabel: '正在获取推荐',
-                  ),
-                ),
-              ),
-            )
-          else
-            _toolbarButton(Icons.refresh_rounded, '换一批', _refresh, glass: true),
-          _playButton(
-            _selecting
-                ? null
-                : () => _playTile(
-                    lead,
-                    grid == null ? null : _wallCellFor(grid, lead),
-                  ),
-            size: 42,
-            label: '播放本批推荐',
-          ),
+          ...actions,
         ],
       );
     },

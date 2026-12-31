@@ -110,6 +110,19 @@ class _DesktopRail extends StatelessWidget {
                     },
                   ),
                 )
+              : isPadDevice
+              ? SafeArea(
+                  right: false,
+                  child: CustomScrollView(
+                    primary: false,
+                    slivers: [
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: buttons(5),
+                      ),
+                    ],
+                  ),
+                )
               : buttons(5),
         ),
       ],

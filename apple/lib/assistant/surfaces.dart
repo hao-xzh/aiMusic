@@ -78,7 +78,7 @@ class _AssistantPageState extends State<AssistantPage>
     super.initState();
     _owner = _assistant(widget.app);
     _inputEpoch = _owner._loadEpoch;
-    if (!isDesktop && !widget.phone) {
+    if (!usesDesktopLayout && !widget.phone) {
       _wake = AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 1080),
@@ -112,7 +112,9 @@ class _AssistantPageState extends State<AssistantPage>
 
   void _preferencesChanged() {
     final page = widget.app.page;
-    if ((isDesktop || widget.phone) && page != PageId.chat && _dictation.busy) {
+    if ((usesDesktopLayout || widget.phone) &&
+        page != PageId.chat &&
+        _dictation.busy) {
       unawaited(_dictation.cancel());
     }
     if (page == PageId.aiSettings) _visitedAiSettings = true;
@@ -374,7 +376,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Iterable<Widget> _results(_Turn turn) sync* {
-    final desktop = isDesktop || widget.phone;
+    final desktop = usesDesktopLayout || widget.phone;
     for (final mix in turn.mixes) {
       if (_owner._mixtape.hasUnavailableSource(mix.id)) continue;
       if (desktop) {
@@ -433,7 +435,9 @@ class _AssistantPageState extends State<AssistantPage>
     final call = _owner.live;
     final wake = _wake;
     final body = Material(
-      color: isDesktop || widget.phone ? DesktopPalette.background : _chatBg,
+      color: usesDesktopLayout || widget.phone
+          ? DesktopPalette.background
+          : _chatBg,
       child: SafeArea(
         bottom: !widget.phone,
         child: call.active && !_callMinimized
@@ -444,7 +448,7 @@ class _AssistantPageState extends State<AssistantPage>
                   _followLatest();
                 },
               )
-            : widget.phone
+            : widget.phone || isPadDevice
             ? LayoutBuilder(
                 builder: (context, box) =>
                     _conversation(context, compact: box.maxHeight < 216),
@@ -483,29 +487,31 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Widget _conversation(BuildContext context, {bool compact = false}) {
-    final desktop = isDesktop;
+    final desktop = usesDesktopLayout;
     final phone = widget.phone;
     final landscape = phone && phoneLandscape(context);
     final empty = _owner.hydrated && _owner.messages.isEmpty && !_owner.pending;
     final centered = (desktop || phone) && empty;
     final notice = _owner.live.notice != null || _owner.notice != null;
-    // The phone viewport keeps the footer mounted throughout the IME animation.
-    final keyboard = phone && MediaQuery.viewInsetsOf(context).bottom > 0;
+    // The phone viewport keeps the footer mounted. The iPad Scaffold
+    // consumes its inset, so the iPad still reads the underlying view.
+    final keyboard = phone
+        ? MediaQuery.viewInsetsOf(context).bottom > 0
+        : isPadDevice && View.of(context).viewInsets.bottom > 0;
     final tight = compact || (landscape && keyboard);
 
-    Widget thread({BoxConstraints? phoneArea}) {
-      // The bottom gap must not switch at the compact header breakpoint.
-      // On a very short keyboard viewport, yield it to the input row first.
-      final gap = phoneArea == null
-          ? (desktop ? 16.0 : 8.0)
-          : (phoneArea.maxHeight - _composerActionSize - 2 * _composerInset)
-                .clamp(0.0, 8.0);
+    Widget thread({BoxConstraints? controlsArea}) {
+      // Only the phone adjusts its bottom gap during keyboard transitions.
+      final gap = phone && controlsArea != null
+          ? (controlsArea.maxHeight - _composerActionSize - 2 * _composerInset)
+                .clamp(0.0, 8.0)
+          : (desktop ? 16.0 : 8.0);
       final beside =
-          phoneArea != null &&
+          controlsArea != null &&
           landscape &&
           centered &&
           !keyboard &&
-          phoneArea.maxWidth >= 490;
+          controlsArea.maxWidth >= 490;
       final controls = [
         if (tight && notice) _notices(),
         _composer(),
@@ -513,33 +519,35 @@ class _AssistantPageState extends State<AssistantPage>
           if (phone) SizedBox(height: landscape ? 8 : 14),
           _suggested(),
         ],
-        SizedBox(height: gap),
+        if (phone || !tight) SizedBox(height: gap),
       ];
       return Flex(
         direction: beside ? Axis.horizontal : Axis.vertical,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (!desktop && !phone) _header(),
-          if (!phone && notice) _notices(),
+          if (!phone && notice && !compact) _notices(),
           Flexible(
             // The first accepted message must not relocate a focused field.
-            fit: centered && !keyboard ? FlexFit.loose : FlexFit.tight,
+            fit: centered && !(phone && keyboard)
+                ? FlexFit.loose
+                : FlexFit.tight,
             child: landscape && keyboard && empty
                 ? const SizedBox.shrink()
                 : _transcript(),
           ),
           if (empty && !centered) _suggested(),
-          if (phoneArea == null)
+          if (controlsArea == null)
             ...controls
           else
             // Keep the input and voice controls reachable even when a
             // landscape keyboard leaves less room than a notice and a row.
             ConstrainedBox(
               constraints: BoxConstraints(
-                maxHeight: phoneArea.maxHeight,
+                maxHeight: controlsArea.maxHeight,
                 maxWidth: beside
-                    ? phoneArea.maxWidth * .68
-                    : phoneArea.maxWidth,
+                    ? controlsArea.maxWidth * .68
+                    : controlsArea.maxWidth,
               ),
               child: SingleChildScrollView(
                 primary: false,
@@ -566,7 +574,7 @@ class _AssistantPageState extends State<AssistantPage>
                     if (!tight && notice) _notices(),
                     Expanded(
                       child: LayoutBuilder(
-                        builder: (_, area) => thread(phoneArea: area),
+                        builder: (_, area) => thread(controlsArea: area),
                       ),
                     ),
                   ],
@@ -579,11 +587,15 @@ class _AssistantPageState extends State<AssistantPage>
     final textWidth = MediaQuery.sizeOf(context).width * .8;
     return Column(
       children: [
-        _header(),
+        if (!compact || !keyboard) _header(),
         Expanded(
           child: SizedBox(
             width: textWidth + 2 * _desktopInset,
-            child: thread(),
+            child: isPadDevice
+                ? LayoutBuilder(
+                    builder: (_, area) => thread(controlsArea: area),
+                  )
+                : thread(),
           ),
         ),
       ],
@@ -591,7 +603,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Widget _header({bool landscape = false}) => Padding(
-    padding: EdgeInsets.symmetric(horizontal: isDesktop ? 24 : 12),
+    padding: EdgeInsets.symmetric(horizontal: usesDesktopLayout ? 24 : 12),
     child: Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -612,7 +624,7 @@ class _AssistantPageState extends State<AssistantPage>
               ),
             ),
           )
-        else if (isDesktop)
+        else if (usesDesktopLayout)
           const Text(
             '音乐助手',
             style: TextStyle(
@@ -676,7 +688,7 @@ class _AssistantPageState extends State<AssistantPage>
   );
 
   Widget _transcript() {
-    final desktop = isDesktop;
+    final desktop = usesDesktopLayout;
     final turns = _owner.messages;
     if (turns.isEmpty && !_owner.pending) {
       return _owner.hydrated
@@ -694,7 +706,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Widget _messageList(double height) {
-    final desktop = isDesktop;
+    final desktop = usesDesktopLayout;
     final turns = _owner.messages;
     final thinking = _owner.pending;
     return Stack(
@@ -807,7 +819,7 @@ class _AssistantPageState extends State<AssistantPage>
   }
 
   Widget _suggested() => Padding(
-    padding: isDesktop
+    padding: usesDesktopLayout
         ? const EdgeInsets.only(top: 14)
         : const EdgeInsets.fromLTRB(14, 0, 14, 8),
     child: SingleChildScrollView(
@@ -853,7 +865,7 @@ class _AssistantPageState extends State<AssistantPage>
       final canSend = !_owner.starting && (hasDraft || stopping);
       final listening = _dictation.busy;
       final inputHint = _owner.messages.isEmpty ? '想听什么，直接告诉我' : '输入消息…';
-      final desktop = isDesktop;
+      final desktop = usesDesktopLayout;
       final border = BorderSide(color: _accent.withValues(alpha: .42));
       final micColor = widget.phone
           ? DesktopPalette.paper

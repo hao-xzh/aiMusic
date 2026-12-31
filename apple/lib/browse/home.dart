@@ -56,7 +56,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   int? _openingIndex;
   _WallGrid? _latestGrid;
   bool _phone = false;
-  bool get _cases => _phone || isDesktop;
+  bool get _cases => _phone || usesDesktopLayout;
   late bool _hasWall = _canFillWall(_tracks);
   final _hover = ValueNotifier<Track?>(null);
 
@@ -78,7 +78,7 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _flip.addListener(_repaint);
-    if (isDesktop) {
+    if (usesDesktopLayout) {
       _hover.addListener(_updateTicker);
     }
     app.addListener(_recommendationsChanged);
@@ -946,9 +946,15 @@ class _HomePageState extends State<_HomePage> with TickerProviderStateMixin {
                 onLongPressStart: (event) {
                   final hit = _hit(grid, event.localPosition);
                   if (hit == null) return;
-                  if (_phone) {
+                  if (_phone || isPadDevice) {
                     _pointerDown = false;
-                    unawaited(_more(hit.$1, cell: hit.$2));
+                    unawaited(
+                      _more(
+                        hit.$1,
+                        at: isPadDevice ? event.globalPosition : null,
+                        cell: hit.$2,
+                      ),
+                    );
                     return;
                   }
                   setState(() {

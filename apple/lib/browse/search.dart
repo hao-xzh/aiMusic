@@ -139,7 +139,7 @@ class _SearchPageState extends State<_SearchPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (isDesktop) {
+    if (usesDesktopLayout) {
       return _desktopContent(context);
     }
     if (phoneLayout(context)) {
@@ -169,7 +169,7 @@ class _SearchPageState extends State<_SearchPage> {
         final landscape = phoneLandscape(context);
         final keyboard = landscape && View.of(context).viewInsets.bottom > 0;
         final wide = width >= (landscape ? 480 : 720);
-        final short = landscape || (phone && height < 280);
+        final short = landscape || ((phone || isPadDevice) && height < 280);
         final inset = landscape
             ? (width * .035).clamp(14.0, 28.0)
             : (width * 84 / 1258).clamp(18.0, 108.0);
@@ -268,7 +268,7 @@ class _SearchPageState extends State<_SearchPage> {
                 width: queryWidth,
                 child: SingleChildScrollView(
                   primary: false,
-                  keyboardDismissBehavior: phone
+                  keyboardDismissBehavior: phone || isPadDevice
                       ? ScrollViewKeyboardDismissBehavior.onDrag
                       : ScrollViewKeyboardDismissBehavior.manual,
                   padding: EdgeInsets.only(top: short ? 0 : 21, bottom: 20),

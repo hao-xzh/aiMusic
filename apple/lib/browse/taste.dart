@@ -109,7 +109,7 @@ class _TastePage extends StatelessWidget {
     ).take(8).map((e) => e.$1).toList();
     final tasteArtists = libraryArtists.isNotEmpty ? libraryArtists : recent;
     final phone = phoneLayout(context);
-    if (isDesktop || phone) {
+    if (usesDesktopLayout || phone) {
       final page = _DesktopTastePage(
         profile: profile,
         genres: displayGenres,

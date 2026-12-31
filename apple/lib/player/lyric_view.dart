@@ -1218,7 +1218,8 @@ class _LyricsViewState extends State<_LyricsView>
         }
         final scale = density.clamp(1.0, 2.5);
         final onDesktop =
-            isDesktop || Theme.of(context).platform == TargetPlatform.macOS;
+            usesDesktopLayout ||
+            Theme.of(context).platform == TargetPlatform.macOS;
         final topFade = widget.centered
             ? viewportHeight * .05
             : onDesktop

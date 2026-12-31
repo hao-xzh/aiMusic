@@ -22,7 +22,7 @@ class _LoginState extends State<_Login> {
   final _captcha = TextEditingController();
   late final _formKey = GlobalKey();
   _LoginProvider? _provider;
-  bool _showQr = false;
+  bool _showQr = isPadDevice;
   bool _sending = false;
   bool _loggingIn = false;
   bool _openingQq = false;
@@ -37,7 +37,6 @@ class _LoginState extends State<_Login> {
   bool get _phoneOk => _validPhone.hasMatch(_phone.text);
   bool get _captchaOk => _captcha.text.length >= 4 && _captcha.text.length <= 6;
   bool get _busy => _sending || _loggingIn || _openingQq;
-  bool get _desktop => isDesktop;
 
   int _remaining(DateTime? expiry) => expiry == null
       ? 0
@@ -299,7 +298,7 @@ class _LoginState extends State<_Login> {
     final changed = _provider != _LoginProvider.netease;
     setState(() {
       _provider = _LoginProvider.netease;
-      if (_desktop) _showQr = true;
+      if (isDesktop) _showQr = true;
       if (changed) _status = '';
     });
     if (changed && _showQr) unawaited(_qrFlow());
@@ -328,6 +327,7 @@ class _LoginState extends State<_Login> {
       child: LayoutBuilder(
         builder: (context, viewport) {
           final phone = phoneLayout(context);
+          final supportsPhoneLogin = phone || isPadDevice;
           final landscape = phoneLandscape(context);
           final wide =
               viewport.maxWidth >=
@@ -383,7 +383,7 @@ class _LoginState extends State<_Login> {
             landscape: landscape,
           );
           final feature = _provider == _LoginProvider.netease
-              ? phone
+              ? supportsPhoneLogin
                     ? ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 400),
                         child: _neteaseForm(
@@ -405,7 +405,7 @@ class _LoginState extends State<_Login> {
                   ),
                 );
           return SingleChildScrollView(
-            keyboardDismissBehavior: phone
+            keyboardDismissBehavior: supportsPhoneLogin
                 ? ScrollViewKeyboardDismissBehavior.onDrag
                 : null,
             padding: EdgeInsets.fromLTRB(inset, 8, inset, gutter),
@@ -520,7 +520,7 @@ class _LoginState extends State<_Login> {
         ],
       ),
       if (_provider == null ||
-          (_status.isNotEmpty && (_desktop || _provider == _LoginProvider.qq)))
+          (_status.isNotEmpty && (isDesktop || _provider == _LoginProvider.qq)))
         Padding(
           padding: EdgeInsets.only(top: landscape ? 6 : 14),
           child: Text(
@@ -557,7 +557,7 @@ class _LoginState extends State<_Login> {
           padding: EdgeInsets.symmetric(
             horizontal: landscape
                 ? 10
-                : _desktop
+                : usesDesktopLayout
                 ? 22
                 : 14,
             vertical: landscape ? 6 : 8,
@@ -596,7 +596,7 @@ class _LoginState extends State<_Login> {
       image: qr == null ? null : _qrImage(qr, size: null),
       status: _qrStatus == _qrAwaitingScan ? _qrInstruction : _qrStatus,
       onRefresh: _busy ? null : _qrFlow,
-      desktop: _desktop,
+      desktop: isDesktop,
       imageWidth: landscapeHeight == null
           ? 200
           : (landscapeHeight - 166).clamp(168.0, 200.0),

@@ -7,6 +7,10 @@ Future<void> _showSongMenu(
   _SongMenuAnchor anchor,
   Widget content,
 ) async {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final overlay = isPadDevice
+      ? navigator.overlay?.context.findRenderObject() as RenderBox?
+      : null;
   final route = RawDialogRoute<void>(
     barrierColor: Colors.transparent,
     barrierLabel: '关闭歌曲操作',
@@ -17,7 +21,11 @@ Future<void> _showSongMenu(
     transitionBuilder: (context, animation, secondary, child) {
       final enter = animation.drive(CurveTween(curve: _pageEase));
       return CustomSingleChildLayout(
-        delegate: _SongMenuPosition(anchor),
+        delegate: _SongMenuPosition(
+          anchor,
+          overlay,
+          isPadDevice ? MediaQuery.paddingOf(context) : EdgeInsets.zero,
+        ),
         child: FadeTransition(
           opacity: enter,
           child: ScaleTransition(
@@ -31,52 +39,73 @@ Future<void> _showSongMenu(
       );
     },
   );
-  await Navigator.of(context, rootNavigator: true).push(route);
+  await navigator.push(route);
   await route.completed;
 }
 
 class _SongMenuPosition extends SingleChildLayoutDelegate {
-  const _SongMenuPosition(this.anchor);
+  const _SongMenuPosition(this.anchor, this.overlay, this.safe);
   final _SongMenuAnchor anchor;
+  final RenderBox? overlay;
+  final EdgeInsets safe;
+
+  EdgeInsets get _insets => EdgeInsets.fromLTRB(
+    math.max(12.0, safe.left),
+    math.max(34.0, safe.top),
+    math.max(12.0, safe.right),
+    math.max(12.0, safe.bottom),
+  );
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
-    final width = (constraints.maxWidth - 24).clamp(0.0, 290.0);
+    final insets = _insets;
+    final width = (constraints.maxWidth - insets.horizontal).clamp(0.0, 290.0);
     return BoxConstraints(
       minWidth: width,
       maxWidth: width,
-      maxHeight: (constraints.maxHeight - 48).clamp(0.0, 466.0),
+      maxHeight: (constraints.maxHeight - insets.vertical - 2).clamp(
+        0.0,
+        466.0,
+      ),
     );
   }
 
   @override
   Offset getPositionForChild(Size size, Size childSize) {
+    final insets = _insets;
     final box = anchor.button.mounted
         ? anchor.button.findRenderObject() as RenderBox?
         : null;
     final button = box != null && box.attached && box.hasSize
-        ? box.localToGlobal(Offset(box.size.width / 2, 0))
+        ? box.localToGlobal(Offset(box.size.width / 2, 0), ancestor: overlay)
         : size.bottomRight(Offset.zero);
-    final pointer = anchor.point;
+    final point = anchor.point;
+    final pointer = point == null
+        ? null
+        : overlay?.globalToLocal(point) ?? point;
+    final right = size.width - insets.right;
+    final bottom = size.height - insets.bottom;
     final left = pointer == null
         ? button.dx - childSize.width * .82
-        : pointer.dx + childSize.width + 12 <= size.width
+        : pointer.dx + childSize.width <= right
         ? pointer.dx
         : pointer.dx - childSize.width;
     final top = pointer == null
         ? button.dy - childSize.height - 9
-        : pointer.dy + childSize.height + 12 <= size.height
+        : pointer.dy + childSize.height <= bottom
         ? pointer.dy
         : pointer.dy - childSize.height;
     return Offset(
-      left.clamp(12.0, math.max(12.0, size.width - childSize.width - 12)),
-      top.clamp(34.0, math.max(34.0, size.height - childSize.height - 12)),
+      left.clamp(insets.left, math.max(insets.left, right - childSize.width)),
+      top.clamp(insets.top, math.max(insets.top, bottom - childSize.height)),
     );
   }
 
   @override
   bool shouldRelayout(_SongMenuPosition oldDelegate) =>
-      oldDelegate.anchor != anchor;
+      oldDelegate.anchor != anchor ||
+      oldDelegate.overlay != overlay ||
+      oldDelegate.safe != safe;
 }
 
 extension _DesktopSongActions on _TrackActionsState {

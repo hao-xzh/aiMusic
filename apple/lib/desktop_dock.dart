@@ -430,6 +430,7 @@ class DesktopDock extends StatelessWidget {
       builder: (context, box) {
         final width = box.maxWidth;
         final stacked = stackedDesktopDock(width);
+        final narrowPad = isPadDevice && width < 368;
         final height = desktopDockExtent(width);
         final commands = ConstrainedBox(
           constraints: BoxConstraints(maxWidth: width * .34),
@@ -473,7 +474,41 @@ class DesktopDock extends StatelessWidget {
                       type: MaterialType.transparency,
                       child: Padding(
                         padding: const EdgeInsets.only(left: 12, right: 9),
-                        child: stacked
+                        child: narrowPad
+                            ? Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(child: info),
+                                      const SizedBox(width: 8),
+                                      Expanded(child: progress()),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: [
+                                      transport,
+                                      Expanded(
+                                        child: Align(
+                                          alignment: Alignment.centerRight,
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: 88,
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                for (final action in actions)
+                                                  Expanded(child: action),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              )
+                            : stacked
                             ? Column(
                                 children: [
                                   SizedBox(

@@ -75,7 +75,7 @@ class _LibraryPage extends StatefulWidget {
 class _LibraryPageState extends State<_LibraryPage>
     with TickerProviderStateMixin {
   Pipo get app => widget.app;
-  bool get _cases => isDesktop || phoneLayout(context);
+  bool get _cases => usesDesktopLayout || phoneLayout(context);
   final _root = GlobalKey();
   final _positions = <String, GlobalKey>{};
   bool _sortByTitle = false;
@@ -370,7 +370,7 @@ class _LibraryPageState extends State<_LibraryPage>
         : groups.where((group) => group.key == detailKey).firstOrNull ??
               _detail;
     return PopScope(
-      canPop: !showing || (!isDesktop && app.page != PageId.library),
+      canPop: !showing || (!usesDesktopLayout && app.page != PageId.library),
       onPopInvokedWithResult: (popped, _) {
         if (!popped && showing && app.page == PageId.library) {
           unawaited(_close());
@@ -522,7 +522,7 @@ class _LibraryPageState extends State<_LibraryPage>
   }
 
   Widget _detailFocus(Widget detail) =>
-      isDesktop ? FocusScope(autofocus: true, child: detail) : detail;
+      usesDesktopLayout ? FocusScope(autofocus: true, child: detail) : detail;
 
   Widget _library(List<_PlaylistGroup> groups, double width) {
     final filter = _filter;
@@ -573,7 +573,7 @@ class _LibraryPageState extends State<_LibraryPage>
         ),
       );
     }
-    if (isDesktop) {
+    if (usesDesktopLayout) {
       return _desktopLibrary(visible, width, connected: connected);
     }
     final selected = _selections[filter] ?? visible.firstOrNull?.key;
@@ -755,6 +755,9 @@ class _LibraryPageState extends State<_LibraryPage>
     final phone = phoneLayout(context);
     final small = MediaQuery.sizeOf(context).height < 620;
     final syncLabel = cloud ? '刷新云盘' : '同步资料库';
+    final sources = [
+      for (final source in _LibrarySource.values) _sourceTab(source, width),
+    ];
     Widget header(Widget child) => _landscape && width < 264
         ? SingleChildScrollView(
             scrollDirection: Axis.horizontal,
@@ -776,9 +779,17 @@ class _LibraryPageState extends State<_LibraryPage>
             child: header(
               Row(
                 children: [
-                  for (final source in _LibrarySource.values)
-                    _sourceTab(source, width),
-                  const Spacer(),
+                  if (isPadDevice)
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(children: sources),
+                      ),
+                    )
+                  else ...[
+                    ...sources,
+                    const Spacer(),
+                  ],
                   if (!cloud && groups.length > 1)
                     DesktopHint(
                       message: '歌单排序',

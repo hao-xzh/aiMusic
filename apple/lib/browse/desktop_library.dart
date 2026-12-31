@@ -302,7 +302,9 @@ class _RecordShelfState extends State<_RecordShelf>
             });
           }
           final compact = height < 460;
-          if (phone && height < 110) return const SizedBox.shrink();
+          if ((phone || isPadDevice) && height < 110) {
+            return const SizedBox.shrink();
+          }
           final rulerSpace = !inline && widget.groups.length > 1
               ? (compact ? 42.0 : 48.0)
               : 0.0;
@@ -559,9 +561,15 @@ class _RecordShelfState extends State<_RecordShelf>
                   child: SizedBox(height: height, child: shelf),
                 )
               : shelf;
-          if (!phone || items.length < 2) return strip;
+          if ((!phone && !isPadDevice) || items.length < 2) return strip;
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
+            supportedDevices: isPadDevice
+                ? const {
+                    ui.PointerDeviceKind.touch,
+                    ui.PointerDeviceKind.stylus,
+                  }
+                : null,
             onHorizontalDragStart: (_) {
               if (widget.active) _scrub(_position);
             },

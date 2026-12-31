@@ -283,8 +283,14 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
   Future<void> _openIndex() async {
     if (!_interactive) return;
     if (widget.tracks.isEmpty || _request != null) return;
+    final overlay = isPadDevice
+        ? Navigator.of(
+            context,
+            rootNavigator: true,
+          ).overlay?.context.findRenderObject()
+        : null;
     final box = context.findRenderObject() as RenderBox;
-    final anchor = box.localToGlobal(Offset.zero) & box.size;
+    final anchor = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
     final tracks = widget.tracks;
     final result = await showGeneralDialog<int>(
       context: context,
@@ -296,21 +302,40 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
           : const Duration(milliseconds: 260),
       pageBuilder: (context, animation, _) => LayoutBuilder(
         builder: (_, constraints) {
-          final compact = constraints.maxWidth - desktopRailWidth < 665;
           final phone = phoneLayout(context);
-          final safe = phone ? MediaQuery.paddingOf(context) : EdgeInsets.zero;
+          final pad = isPadDevice;
+          final safe = phone || pad
+              ? MediaQuery.paddingOf(context)
+              : EdgeInsets.zero;
+          final keyboard = phone || pad
+              ? MediaQuery.viewInsetsOf(context).bottom
+              : 0.0;
+          final viewport = pad
+              ? Rect.fromLTRB(
+                  safe.left,
+                  safe.top,
+                  constraints.maxWidth - safe.right,
+                  math.max(
+                    safe.top,
+                    constraints.maxHeight - math.max(safe.bottom, keyboard),
+                  ),
+                )
+              : Offset.zero & constraints.biggest;
+          final compact =
+              (pad ? anchor.width : constraints.maxWidth - desktopRailWidth) <
+              665;
           final available = phone
               ? constraints.maxWidth - safe.horizontal
-              : math.min(anchor.width, constraints.maxWidth);
+              : math.min(anchor.width, viewport.width);
           final width = DiscIndexSurface.widthFor(available);
           final left =
               ((phone ? safe.left + available / 2 : anchor.center.dx) -
                       width / 2)
-                  .clamp(0.0, math.max(0.0, constraints.maxWidth - width));
+                  .clamp(
+                    viewport.left,
+                    math.max(viewport.left, viewport.right - width),
+                  );
           final searchable = widget.group == null || phone;
-          final keyboard = phone
-              ? MediaQuery.viewInsetsOf(context).bottom
-              : 0.0;
           final height = math.min(
             (tracks.length * discIndexRowHeight + (searchable ? 135 : 70))
                 .clamp(166.0, 478.0),
@@ -318,6 +343,8 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
               1.0,
               phone
                   ? constraints.maxHeight - safe.vertical - keyboard - 16
+                  : pad
+                  ? math.min(anchor.height - 62, viewport.height)
                   : math.min(anchor.height, constraints.maxHeight) - 62,
             ),
           );
@@ -327,7 +354,10 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                       : compact
                       ? anchor.bottom - height - 55
                       : anchor.top + 46)
-                  .clamp(0.0, math.max(0.0, constraints.maxHeight - height));
+                  .clamp(
+                    viewport.top,
+                    math.max(viewport.top, viewport.bottom - height),
+                  );
           final reveal = animation.drive(CurveTween(curve: _pageEase));
           return Stack(
             children: [
@@ -350,7 +380,7 @@ class _DesktopPlaylistState extends State<_DesktopPlaylist>
                         compact: compact,
                         searchable: searchable,
                         cloud: widget.group == null,
-                        hideHeader: phone && height < 155,
+                        hideHeader: (phone || pad) && height < 155,
                       ),
                     ),
                   ),

@@ -420,7 +420,7 @@ class AppState extends PlaybackEngine {
     await _restoreCollection(rerankHome: false);
     if (accounts.isNotEmpty) stack[0] = PageId.home;
     listening.correctionCaption.addListener(_showCorrection);
-    if (!sharedDesktopStyle) room.addListener(_roomChanged);
+    if (supportsListeningRoom) room.addListener(_roomChanged);
     await initEngine();
     addListener(_onArtworkTrackChanged);
     if (migrated || migrateSources) {
@@ -586,9 +586,9 @@ class AppState extends PlaybackEngine {
     bool syncFollows = false,
     bool fromQueue = false,
   }) {
-    if (sharedDesktopStyle && destination == PageId.together) return;
+    if (!supportsListeningRoom && destination == PageId.together) return;
     if (page == destination) return;
-    if ((isDesktop || fromQueue) &&
+    if ((usesDesktopLayout || fromQueue) &&
         stack.length > 1 &&
         page == PageId.queue &&
         destination == PageId.player) {

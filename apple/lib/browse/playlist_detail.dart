@@ -186,7 +186,7 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
 
   Widget _actions(_PlaylistGroup group, {Color color = ink}) =>
       PopupMenuButton<String>(
-        tooltip: isDesktop ? '' : '歌单操作',
+        tooltip: usesDesktopLayout ? '' : '歌单操作',
         icon: Icon(Icons.more_vert_rounded, color: color),
         onSelected: (value) {
           switch (value) {
@@ -293,7 +293,7 @@ class _PlaylistDetailState extends State<_PlaylistDetail> {
       onChanged: () => _load(refresh: true),
     );
 
-    if (isDesktop || phone) {
+    if (usesDesktopLayout || phone) {
       return _DesktopPlaylist(
         group: group,
         cover: cover,

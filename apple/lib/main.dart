@@ -189,7 +189,7 @@ class _PipoAppState extends State<PipoApp> with WidgetsBindingObserver {
       dialogTheme: (Platform.isWindows || phoneLayout(context))
           ? DesktopPalette.dialog
           : null,
-      tooltipTheme: phoneLayout(context)
+      tooltipTheme: isPadDevice || phoneLayout(context)
           ? const TooltipThemeData(
               decoration: BoxDecoration(
                 color: DesktopPalette.panel,
@@ -380,7 +380,7 @@ class _TopToastState extends State<_TopToast>
       child: SafeArea(
         bottom: false,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(16, isDesktop ? 5 : 14, 16, 12),
+          padding: EdgeInsets.fromLTRB(16, usesDesktopLayout ? 5 : 14, 16, 12),
           child: Align(
             alignment: Alignment.topCenter,
             child: FadeTransition(
@@ -436,7 +436,7 @@ bool _hasNavigation(PageId page) => switch (page) {
   PageId.search ||
   PageId.taste ||
   PageId.settings => true,
-  PageId.chat => isDesktop,
+  PageId.chat => usesDesktopLayout,
   _ => false,
 };
 
@@ -477,10 +477,9 @@ class _PipoRoutePage extends Page<void> {
         app.stack.length > 1 &&
         app.stack[app.stack.length - 2] == PageId.player;
     final lifted = phone && queue ? QueuePage.takeLiftedKey(context) : null;
-    final desktopTab = isDesktop && _hasNavigation(id);
+    final desktopTab = usesDesktopLayout && _hasNavigation(id);
     final sharedTab = desktopTab || (phone && _phoneTab(id));
-    final sharedMotion =
-        isDesktop || phone || (isPadDevice && (player || queue));
+    final sharedMotion = usesDesktopLayout || phone;
     final room = id == PageId.together;
     final chatOverlay = id == PageId.chat && !desktopTab && !phone;
     final disabled = MediaQuery.disableAnimationsOf(context);
@@ -783,7 +782,7 @@ class _Scene extends StatelessWidget {
   Widget build(BuildContext context) {
     if (page == PageId.together) return RoomDialog(app.room);
     final phone = phoneLayout(context);
-    if (page == PageId.chat && !isDesktop && !phone) {
+    if (page == PageId.chat && !usesDesktopLayout && !phone) {
       // The tablet overlay bypasses the phone/desktop Scaffold below.
       return Padding(
         padding: EdgeInsets.only(
@@ -854,7 +853,7 @@ class _Scene extends StatelessWidget {
                 : null,
           ),
         };
-    if (isDesktop && page != PageId.home && page != PageId.player) {
+    if (usesDesktopLayout && page != PageId.home && page != PageId.player) {
       content = Padding(
         padding: EdgeInsets.only(
           top: desktopTitleInset,
@@ -863,13 +862,16 @@ class _Scene extends StatelessWidget {
         child: content,
       );
     }
-    if (tabs && isDesktop) {
+    if (tabs && usesDesktopLayout) {
       final library = page == PageId.library;
       final home = page == PageId.home;
       if (!library && !home) {
         content = HeroMode(enabled: false, child: content);
       }
-      final bar = !keyboard && app.current != null ? _MiniDock(app) : null;
+      final dockBar = !keyboard && app.current != null ? _MiniDock(app) : null;
+      final bar = isPadDevice && dockBar != null
+          ? SafeArea(top: false, child: dockBar)
+          : dockBar;
       final scene = Stack(
         fit: StackFit.expand,
         children: [
@@ -892,7 +894,11 @@ class _Scene extends StatelessWidget {
         color: DesktopPalette.background,
         child: Column(
           children: [
-            Expanded(child: scene),
+            Expanded(
+              child: isPadDevice && !home && bar == null
+                  ? SafeArea(top: false, child: scene)
+                  : scene,
+            ),
             if (!home && bar != null)
               Padding(
                 padding: EdgeInsets.only(left: library ? desktopRailWidth : 0),
@@ -988,7 +994,10 @@ class _Scene extends StatelessWidget {
     }
     // Keep the page mounted when the keyboard or a player covers it.
     // Back gestures also stay disabled while chat handles its own inset.
-    if (!isDesktop && page != PageId.player && app.stack.indexOf(page) > 0) {
+    if (!isDesktop &&
+        !(isPadDevice && tabs) &&
+        page != PageId.player &&
+        app.stack.indexOf(page) > 0) {
       content = _BackEdge(
         enabled: !keyboard,
         watchKeyboard: phoneChat,
@@ -1047,9 +1056,7 @@ class _PipoRoute extends PageRouteBuilder<void> {
   @override
   Widget buildModalBarrier() {
     // Both the dock panel and the phone catalogue leave the controls live.
-    if ((sharedDesktopStyle || isPadDevice) &&
-        !opaque &&
-        settings.name == PageId.queue.name) {
+    if (sharedDesktopStyle && !opaque && settings.name == PageId.queue.name) {
       return const SizedBox.shrink();
     }
     return super.buildModalBarrier();

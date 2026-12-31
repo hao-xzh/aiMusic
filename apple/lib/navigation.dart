@@ -248,7 +248,7 @@ class _MiniDockState extends State<_MiniDock> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!widget.phone && !isDesktop) return;
+    if (!widget.phone && !usesDesktopLayout) return;
     final enabled = TickerMode.valuesOf(context).enabled;
     if (enabled == _visible) return;
     _visible = enabled;
@@ -363,7 +363,7 @@ class _MiniDockState extends State<_MiniDock> {
     final owner = app;
     final track = owner.current;
     final clock = owner.clock;
-    if (isDesktop || widget.phone) {
+    if (usesDesktopLayout || widget.phone) {
       final timing = DesktopLyricClock.of(owner);
       if (_timing != timing) {
         _timing?.removeListener(_advanceLine);
@@ -425,7 +425,7 @@ class _MiniDockState extends State<_MiniDock> {
       app.go(target, showLyrics: showLyrics);
     }
 
-    if (isDesktop || widget.phone) {
+    if (usesDesktopLayout || widget.phone) {
       return DesktopDock(
         app,
         track: track,

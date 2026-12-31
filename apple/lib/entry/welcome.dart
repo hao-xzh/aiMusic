@@ -324,7 +324,7 @@ class _DesktopWelcome extends StatelessWidget {
         final w = view.maxWidth - safe.horizontal;
         final h = view.maxHeight - safe.vertical;
         final landscape = phoneLandscape(context) && w >= 440;
-        final portrait = phone && !landscape;
+        final portrait = (phone && !landscape) || (isPadDevice && w < 520);
         final short = h < 650;
         final inset = landscape
             ? (w * .05).clamp(16.0, 44.0)
